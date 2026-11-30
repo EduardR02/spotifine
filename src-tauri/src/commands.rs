@@ -1474,15 +1474,36 @@ pub async fn select_output(
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn get_state(state: State<'_, Mutex<AppState>>, router: State<'_, Arc<PlaybackRouter>>) -> Result<AppStateSnapshot, String> {
+pub async fn get_state(
+    state: State<'_, Mutex<AppState>>,
+    client: State<'_, Arc<EngineClient>>,
+    router: State<'_, Arc<PlaybackRouter>>,
+) -> Result<AppStateSnapshot, String> {
+    let wait_preview = {
+        let guard = state.lock();
+        guard.library_visible()
+            && guard.playback.auth_state == "authenticating"
+            && guard.playback.queue.is_empty()
+    };
+    if wait_preview {
+        client.wait_for_startup_restore().await;
+    }
     let guard = state.lock();
     // A cache selected during held playback restoration must not be paired
     // with the previous account's still-published transport identity.
     let library_visible = guard.library_visible();
+    let mut playback = router
+        .snapshot()
+        .filter(|remote| {
+            remote.username == guard.playback.username
+                && !matches!(guard.playback.auth_state.as_str(), "logged_out" | "needs_login")
+        })
+        .unwrap_or_else(|| guard.playback.clone());
+    if library_visible {
+        client.apply_startup_playback_preview(&mut playback);
+    }
     Ok(AppStateSnapshot {
-        playback: router.snapshot().filter(|remote| remote.username == guard.playback.username
-            && !matches!(guard.playback.auth_state.as_str(), "logged_out" | "needs_login"))
-            .unwrap_or_else(|| guard.playback.clone()),
+        playback,
         playlists: if library_visible { guard.playlists.clone() } else { Vec::new() },
         playlist_tree: if library_visible { guard.playlist_tree.clone() } else { Vec::new() },
         settings: load_app_settings(),
@@ -2289,7 +2310,18 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
         }
 
         // Restoration is handled before identity and AppState projection
-        // above, so no blank-ready state reaches either consumer.
+        // above, so no blank-ready state reaches either consumer. While the
+        // engine is still authenticating on cold start, keep the cached
+        // playback preview visible instead of blanking the bar with an empty
+        // authenticating frame.
+        let mut state = state;
+        if state.auth_state == "authenticating" && state.queue.is_empty() {
+            let visible = app.state::<Mutex<AppState>>().lock().library_visible();
+            if visible {
+                client.wait_for_startup_restore().await;
+                client.apply_startup_playback_preview(&mut state);
+            }
+        }
 
         {
             let guard = app.state::<Mutex<AppState>>();

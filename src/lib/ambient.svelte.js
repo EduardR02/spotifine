@@ -55,17 +55,6 @@
                      that picture is shown — never per frame, and never
                      read back on this thread.
 
-   haze.awaiting     written by the panel.
-                     true from a record change until the panel has decided
-                     what that record's light comes from (lib/canvas.js):
-                     its Canvas's first frame, or its cover — at once when
-                     it is known to have none, and at most 1.5 s after the
-                     change otherwise. While it is true the haze holds the
-                     previous record's light instead of lighting from the
-                     cover and then changing again for the Canvas, and the
-                     panel holds the previous record's picture, so a change
-                     of record is one crossfade of each, together.
-
    haze.lightTop     written here. Read by the panel's type.
    haze.lightBottom  How bright the ground under the panel's type is, as
                      WCAG relative luminance (0 black, 0.18 mid grey,
@@ -140,7 +129,6 @@
 export const haze = $state({
   video: null,
   anchor: null,
-  awaiting: false,
   lightTop: 1,
   lightBottom: 1,
   tone: "",

@@ -2,29 +2,17 @@
    CANVAS — what the panel shows, and what lights the haze
 
    The panel (NowPlayingPanel.svelte) shows a record's Canvas when it has
-   one, and the haze (Ambient.svelte) is lit once per record: from that
-   Canvas's first frame, or from the cover. Lit from the cover and then lit
-   again a second later for the Canvas is two changes of the whole window
-   for one change of record, so the source is decided once:
+   one, and the haze (Ambient.svelte) follows the active picture: the
+   Canvas while it is shown, and the cover otherwise.
 
-     known to have none   "cover", at once.
-     known to have one    "hold" (the haze keeps the last record's light)
-                          until its first frame is decoded, then "video";
-                          "cover" if that has not happened FRAME_WAIT_MS
-                          after the change.
-     not known yet        "hold" while it is asked, then as above; "cover"
-                          if the answer takes longer than LOOKUP_WAIT_MS.
-
-   The panel's picture follows the same decision, so the two change in one
-   moment. While the haze holds, the panel keeps exactly what it showed —
-   the last record's loop, or its cover — and then goes once: straight to
-   the new loop, or to the new cover. The copy under the picture is the
-   new record's from the start. Whatever the haze settles on stays for the
-   record; a Canvas decoded after the cover was settled on crossfades in
-   over the cover in the panel, and the haze is left alone.
-
-   An empty panel holds an empty picture until this decision settles, rather
-   than flashing the new cover before a fast Canvas arrives.
+   Record changes never hold the previous picture or haze behind a network
+   round-trip:
+     - If the new record's Canvas is already decoded (warmed ahead during
+       gapless preload or already held in the panel), it switches straight
+       to that loop and lights the haze from it immediately.
+     - Otherwise it switches immediately to the new record's cover and
+       lights the haze from that cover, then crossfades both to the Canvas
+       if and when its first frame decodes.
 
    A lookup is asked for the record playing, and for the one the engine is
    fetching ahead in the last seconds of a track (its gapless preload,
@@ -34,13 +22,8 @@
    to the next and the haze is lit from the new one in the same moment.
 
    Every answer is taken only for the record it was asked for: a skip in
-   the middle of a lookup, a wait or a warm-up leaves nothing behind.
+   the middle of a lookup or a warm-up leaves nothing behind.
    ===================================================================== */
-
-/** How long an unknown record's lookup is waited for. */
-export const LOOKUP_WAIT_MS = 600;
-/** How long after a change of record its Canvas's first frame is waited for. */
-export const FRAME_WAIT_MS = 1500;
 
 /**
  * The Canvas lookups made this session, by track id: a URL, or "" for none.
@@ -89,12 +72,6 @@ export function createCanvasLookups(load, max = 256) {
   };
 }
 
-const realClock = {
-  now: () => performance.now(),
-  wait: (fn, ms) => setTimeout(fn, ms),
-  unwait: (id) => clearTimeout(id),
-};
-
 /**
  * The panel's Canvas and picture, one record at a time.
  *
@@ -104,15 +81,14 @@ const realClock = {
  * update:
  *   url    the playing record's Canvas; "" while unknown, or for none
  *   ready  its first frame is decoded
- *   haze   "hold" | "cover" | "video": what the haze is lit from
+ *   haze   "cover" | "video": what the haze is lit from
  *   warm   the loop to load ahead, for the record the engine fetches ahead
  *   shown  what the panel shows: { loop, cover, swap } — the loop on screen
  *          ("" for none), the cover under it (the `cover` its record was
  *          given), and whether that record offers the cover/Canvas choice.
- *          The same object until it changes; while the haze holds, the
- *          last record's.
+ *          The same object until it changes.
  */
-export function createCanvasOwner({ lookups, decoded, changed, clock = realClock }) {
+export function createCanvasOwner({ lookups, decoded, changed }) {
   let disposed = false;
   let key = "";
   let cover = null;
@@ -120,13 +96,10 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
   let visible = false;
   /** Bumped by every change of record; an answer for an older one is dropped. */
   let generation = 0;
-  /** The record's decision has begun. It waits for the window to be seen. */
+  /** The record's lookup has begun. It waits for the window to be seen. */
   let started = false;
-  let since = 0;
-  let timer = 0;
   let url = "";
   let ready = false;
-  let haze = "cover";
   /** A look at this record's cover; the next record arrives on its Canvas. */
   let preferCover = false;
   let shown = { loop: "", cover: null, swap: false };
@@ -134,66 +107,40 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
   let aheadTicket = 0;
   let warm = "";
 
-  /** Keep the last picture, or an empty panel, while the source is decided. */
   function settle() {
-    if (!visible || haze === "hold") return;
+    if (!visible) return;
     const swap = Boolean(url && ready);
     const loop = swap && !preferCover ? url : "";
-    if (loop !== shown.loop || cover !== shown.cover || swap !== shown.swap) shown = { loop, cover, swap };
+    if (loop !== shown.loop || cover !== shown.cover || swap !== shown.swap) {
+      shown = { loop, cover, swap };
+    }
   }
   function publish() {
     if (disposed) return;
     settle();
+    const haze = url && ready && !preferCover ? "video" : "cover";
     changed({ url, ready, haze, warm, shown });
-  }
-  function stop() {
-    if (timer) clock.unwait(timer);
-    timer = 0;
-  }
-  /** The haze and the picture stop holding; a record is lit once. */
-  function light(source) {
-    if (haze !== "hold") return;
-    stop();
-    haze = source;
-  }
-  /** Lit from the cover `ms` from now, unless it is lit by then. */
-  function until(ms) {
-    stop();
-    const ticket = generation;
-    timer = clock.wait(() => {
-      timer = 0;
-      if (ticket !== generation || haze !== "hold") return;
-      haze = "cover";
-      publish();
-    }, Math.max(0, ms));
   }
   function none() {
     url = "";
     ready = false;
     preferCover = false;
-    light("cover");
   }
   function found(source) {
     url = source;
     ready = decoded(source);
-    if (ready) light("video");
-    else if (haze === "hold") until(since + FRAME_WAIT_MS - clock.now());
   }
   function begin() {
     generation++;
-    stop();
     started = false;
     url = "";
     ready = false;
     preferCover = false;
-    haze = allowed && key ? "hold" : "cover";
   }
   function start() {
     started = true;
-    since = clock.now();
     const known = lookups.peek(key);
     if (known !== undefined) return known ? found(known) : none();
-    until(LOOKUP_WAIT_MS);
     const ticket = generation;
     const answer = (source) => {
       if (disposed || ticket !== generation) return;
@@ -234,17 +181,15 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
       begin();
     }
     visible = seen;
-    /* Closing keeps the displayed picture, not a decision still downloading
-       behind it. Its answer may fill the lookup cache, but is adopted only
-       when visible again, with a fresh bounded wait. */
+    /* Closing keeps the displayed picture, not a lookup/decode still running
+       behind it. Its answer may fill the lookup cache, and is adopted when
+       visible again. */
     if (!visible && started && !ready) {
       generation++;
-      stop();
       started = false;
       url = "";
-      haze = allowed && key ? "hold" : "cover";
     }
-    if (haze === "hold" && !started && visible) start();
+    if (allowed && key && !started && visible) start();
     prepare(next);
     publish();
   }
@@ -252,22 +197,19 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
   function arrive(source) {
     if (disposed || !visible || !source || source !== url || ready) return;
     ready = true;
-    light("video");
     publish();
   }
   /** A loop could not be loaded. The record's own means the cover from now
-      on; a held one gives way to the cover it covered; and one warmed for
-      nothing is not loaded again for this preload. */
+      on; one warmed for nothing is not loaded again for this preload. */
   function fail(source) {
     if (disposed || !source) return;
     if (source === warm) warm = "";
     if (source === url) none();
-    if (haze === "hold" && source === shown.loop) shown = { ...shown, loop: "", swap: false };
     publish();
   }
   /** The cover/Canvas choice, for a record whose loop is on offer. */
   function swap() {
-    if (disposed || haze === "hold" || !(url && ready)) return;
+    if (disposed || !(url && ready)) return;
     preferCover = !preferCover;
     publish();
   }
@@ -275,7 +217,6 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
     disposed = true;
     generation++;
     aheadTicket++;
-    stop();
   }
   return { update, arrive, fail, swap, dispose };
 }

@@ -93,7 +93,6 @@
     ui.immersive = false;
     haze.video = null;
     haze.anchor = null;
-    haze.awaiting = false;
   });
 
   $effect(() => {
@@ -118,11 +117,8 @@
      hidden is asked about when the window comes back. The one record asked
      about ahead is the one the engine itself is fetching ahead, in the last
      seconds of a track; its loop is loaded then too, so the advance goes
-     straight from this Canvas to that one.
-
-     `haze.awaiting` holds the haze on the last record's light while this
-     record's source is decided, briefly and once (canvas.js), so a change
-     of record is one change of the window's light. */
+     straight from this Canvas to that one. Record changes show the new cover
+     immediately rather than holding on a Canvas network lookup. */
   const canvasOwner = createCanvasOwner({
     lookups: canvasLookups,
     decoded: (source) => (loops[source]?.readyState ?? 0) >= 2,
@@ -143,7 +139,6 @@
         }, CROSSFADE_MS) : 0;
       }
       shown = next;
-      haze.awaiting = open && picture.haze === "hold";
     },
   });
   $effect(() => {

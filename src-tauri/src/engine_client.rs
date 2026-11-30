@@ -1161,6 +1161,59 @@ impl EngineClient {
         self.startup_restore_load.wait().await;
     }
 
+    /// Overlays the pending startup `playback_state.json` snapshot onto an
+    /// empty authenticating `PlaybackState` so the UI paints the last track,
+    /// queue, position, and transport settings on frame 1 instead of staying
+    /// blank until Spotify authentication and restore finish.
+    pub fn apply_startup_playback_preview(&self, target: &mut PlaybackState) -> bool {
+        if target.auth_state != "authenticating" || !target.queue.is_empty() {
+            return false;
+        }
+        let pending = self.restore_pending.lock();
+        let Some(plan) = pending.as_ref().filter(|plan| !plan.only_if_preview) else {
+            return false;
+        };
+        let snapshot = &plan.snapshot;
+        target.playing = false;
+        target.volume = snapshot.volume;
+        target.shuffle = snapshot.shuffle;
+        target.repeat = snapshot.repeat.clone();
+        target.track_speed = snapshot.track_speed;
+        target.episode_speed = snapshot.episode_speed;
+        target.current_index = snapshot.current_index;
+        target.queue = Arc::from(snapshot.queue.clone());
+        if let Some(track) = snapshot.current_index.and_then(|idx| snapshot.queue.get(idx)) {
+            target.current_uri = track.uri.clone();
+            target.context = track.context.clone();
+            target.duration_ms = track.duration_ms;
+            let speed = if track.uri.starts_with("spotify:episode:") {
+                snapshot.episode_speed
+            } else {
+                snapshot.track_speed
+            };
+            target.playback_speed = speed;
+            target.audible_playback_speed = speed;
+            target.position_ms = if track.duration_ms > 0 {
+                snapshot.position_ms.min(track.duration_ms)
+            } else {
+                snapshot.position_ms
+            };
+            if !snapshot.shuffle {
+                if let Some(idx) = snapshot.current_index {
+                    let next: Vec<usize> = ((idx + 1)..snapshot.queue.len())
+                        .filter(|&i| !snapshot.queue[i].unavailable)
+                        .collect();
+                    target.upcoming = Arc::from(next);
+                }
+            }
+        } else {
+            target.playback_speed = snapshot.track_speed;
+            target.audible_playback_speed = snapshot.track_speed;
+            target.position_ms = snapshot.position_ms;
+        }
+        true
+    }
+
     fn wait_for_startup_restore_blocking(&self) {
         self.startup_restore_load.wait_blocking();
     }
@@ -5793,6 +5846,84 @@ $request = [Console]::ReadLine() | ConvertFrom-Json
             written.try_recv().expect("a fitting request is written")
         });
         assert!(request.line.contains("\"type\":\"play_queue\""));
+    }
+
+    #[test]
+    fn startup_playback_preview_hydrates_authenticating_state_until_engine_restores() {
+        let client = client_with_last_state(PlaybackState::default());
+        let song = Track {
+            id: "song-1".into(),
+            uri: "spotify:track:song-1".into(),
+            duration_ms: 180_000,
+            context: "playlist:fav".into(),
+            ..Track::default()
+        };
+        let skipped = Track {
+            id: "song-2".into(),
+            uri: "spotify:track:song-2".into(),
+            unavailable: true,
+            ..Track::default()
+        };
+        let next = Track {
+            id: "song-3".into(),
+            uri: "spotify:track:song-3".into(),
+            duration_ms: 200_000,
+            ..Track::default()
+        };
+        *client.restore_pending.lock() = Some(RestorePlan {
+            snapshot: RestoreSnapshot {
+                queue: vec![song.clone(), skipped, next],
+                current_index: Some(0),
+                position_ms: 42_000,
+                volume: 72,
+                shuffle: false,
+                repeat: "context".into(),
+                track_speed: 1.25,
+                episode_speed: 1.5,
+                resume_playing: false,
+            },
+            sent: false,
+            attempts: 0,
+            only_if_preview: false,
+            preview_lease_id: None,
+        });
+
+        let mut auth = PlaybackState {
+            auth_state: "authenticating".into(),
+            username: "alice".into(),
+            ..PlaybackState::default()
+        };
+        assert!(client.apply_startup_playback_preview(&mut auth));
+        assert!(!auth.ready);
+        assert!(!auth.playing);
+        assert_eq!(auth.current_index, Some(0));
+        assert_eq!(auth.current_uri, song.uri);
+        assert_eq!(auth.context, "playlist:fav");
+        assert_eq!(auth.position_ms, 42_000);
+        assert_eq!(auth.duration_ms, 180_000);
+        assert_eq!(auth.volume, 72);
+        assert_eq!(auth.repeat, "context");
+        assert_eq!(auth.playback_speed, 1.25);
+        assert_eq!(auth.audible_playback_speed, 1.25);
+        assert_eq!(auth.queue.len(), 3);
+        assert_eq!(auth.upcoming.as_ref(), &[2]);
+
+        // Non-authenticating states never receive the startup preview.
+        let mut logged_out = PlaybackState {
+            auth_state: "needs_login".into(),
+            ..PlaybackState::default()
+        };
+        assert!(!client.apply_startup_playback_preview(&mut logged_out));
+        assert!(logged_out.queue.is_empty());
+
+        // Preview-only restore plans are never exposed as cold-start state.
+        client.restore_pending.lock().as_mut().unwrap().only_if_preview = true;
+        let mut auth2 = PlaybackState {
+            auth_state: "authenticating".into(),
+            ..PlaybackState::default()
+        };
+        assert!(!client.apply_startup_playback_preview(&mut auth2));
+        assert!(auth2.queue.is_empty());
     }
 
     /// Polls `future` once, answering its output if it was already done.

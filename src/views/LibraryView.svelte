@@ -43,14 +43,15 @@
   });
 
   /*
-   * Provisional shelves stay empty until the fresh rootlist lands. The cached
-   * snapshot can carry stale `last_played` rows; deriving shelves from it
-   * would mount a listening-history band that the fresh answer immediately
-   * reshuffles. Until then Home renders one skeleton frame that reserves the
-   * settled hierarchy — no cached row mounts early enough to be reordered.
+   * Render Home immediately from the cached on-disk library on cold start
+   * so startup feels instant; the fresh rootlist updates rows in place when
+   * it lands. Keep the skeleton frame only when there is no cached library
+   * yet (first login, presentation bootstrap, or account switch).
    */
+  const homeReady = $derived(libraryState.fresh || (libraryState.loaded && uniqueLibrary.length > 0));
+
   const recentlyPlayed = $derived.by(() => {
-    if (!libraryState.fresh) return [];
+    if (!homeReady) return [];
     return uniqueLibrary
       .filter((playlist) => Number.isFinite(Number(playlist?.last_played)))
       .slice()
@@ -79,10 +80,10 @@
     untrack(() => ensurePersonalizedDiscovery(library));
   });
 
-  /* Same gate: personalized cards join only once the rootlist is
-     authoritative, so the band mounts already final instead of refilling. */
+  /* Same gate: personalized cards render immediately from cached library rows
+     and refine in place when the fresh rootlist or discovery query arrives. */
   const madeForYouCandidates = $derived.by(() => {
-    if (!libraryState.fresh) return [];
+    if (!homeReady) return [];
     return mergePersonalizedPlaylists(uniqueLibrary).filter(
       (playlist) => !recentIds.has(playlist.id),
     );
@@ -196,7 +197,7 @@
   });
 
   const tonePlaylist = $derived(
-    libraryState.fresh ? (recentShelf[0] ?? uniqueLibrary[0] ?? null) : null,
+    homeReady ? (recentShelf[0] ?? uniqueLibrary[0] ?? null) : null,
   );
   const tone = $derived(
     coverTone(
@@ -298,13 +299,8 @@
     <h1 class="page-title">{greeting}</h1>
   </div>
 
-{#if !libraryState.fresh}
-  <!-- One coherent home loading frame. The cached snapshot still hydrates the
-       sidebar and detail views, but Home itself waits for the authoritative
-       rootlist so nothing real mounts ahead of shelves the fresh answer may
-       reorder. The frame reserves the settled hierarchy — Recently played,
-       Made for you, Your library — at real card geometry and no cached art;
-       the fresh event then replaces it exactly once, atomically. -->
+{#if !homeReady}
+  <!-- Loading frame while no cached or fresh library has landed yet. -->
   <div class="section home-shelf-section" style="margin-top:0">
     <div class="section-head"><h2 class="section-title">Recently played</h2></div>
     <div class="grid home-shelf" style={`--shelf-columns:${cardsPerRow}`}>

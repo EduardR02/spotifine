@@ -1,7 +1,7 @@
 <script>
   import { untrack } from "svelte";
   import { playback, session, ui, coverUrl as imageUrl } from "../lib/state.svelte.js";
-  import { coverTone, toneSettled, warmCoverTone } from "../lib/covertone.svelte.js";
+  import { coverTone, warmCoverTone } from "../lib/covertone.svelte.js";
   import { haze, publishLight, publishHazeBackdrop, frost, watchFrost, watchShift } from "../lib/ambient.svelte.js";
   import { rgbOf, parseFrost, parseEdge, RESTRAINED } from "../lib/haze.js";
   import { layoutEdges, drawStrip, holdTwin } from "../lib/edges.js";
@@ -48,14 +48,11 @@
       a layout change a touch slower; and the loop's settling is not meant
       to be watched. */
   const FADES = {
-    first: { ms: 1600, easing: "cubic-bezier(0.4, 0, 0.2, 1)" },
+    first: { ms: 500, easing: "cubic-bezier(0.2, 0, 0, 1)" },
     track: { ms: 600, easing: "cubic-bezier(0.2, 0, 0, 1)" },
     layout: { ms: 900, easing: "cubic-bezier(0.4, 0, 0.2, 1)" },
     settle: { ms: 10000, easing: "cubic-bezier(0.45, 0, 0.55, 1)" },
   };
-  /** How long after a change of record its colour (coverTone, the tint) is
-      waited for, so a picture is not drawn again for it a moment later. */
-  const TONE_WAIT_MS = 500;
   /** The type's light over a picture it cannot measure: the brightest. */
   const UNKNOWN_LIGHT = { top: 1, bottom: 1 };
   /** A black first frame (a Canvas fading up) is skipped this many times. */
@@ -80,7 +77,6 @@
   const coverUrl = $derived(current?.cover_url ?? "");
   const tone = $derived(enabled && pageVisible ? coverTone(coverUrl, current?.album_id || current?.uri || "") : null);
   const tint = $derived(rgbOf(tone?.glow ?? "#000000"));
-  const toneFinal = $derived(enabled && pageVisible && toneSettled(coverUrl));
 
   let enabled = $state(true);
   let reducedMotion = $state(false);
@@ -413,7 +409,7 @@
   let lit = false;
   let blankTries = 0;
   let timer = 0;
-  let toneUntil = 0;
+  let scheduleToken = 0;
   let lastTrack = "";
   let lastDiscrete = "";
   /** The source the type's light was last measured on. */
@@ -443,6 +439,7 @@
       stopPass();
       clearTimeout(timer);
       timer = 0;
+      scheduleToken++;
       discardQueued();
       for (const entry of stack) retire(entry);
       stack = [];
@@ -556,12 +553,9 @@
       frames can be read. */
   const video = $derived(haze.video && haze.video.currentSrc !== unreadable ? haze.video : null);
   /** The panel shows a Canvas this haze is not drawn from — one whose
-      frames cannot be read, or one that arrived after the record's light
-      was taken from the cover: its brightness is unknown, and nothing
-      measured on the haze speaks for it. Not while the panel holds the
-      last record's picture (haze.awaiting): the light measured on it,
-      under this haze, still stands. */
-  const foreign = $derived(ui.immersive && !video && !haze.awaiting);
+      frames cannot be read: its brightness is unknown, and nothing
+      measured on the haze speaks for it. */
+  const foreign = $derived(ui.immersive && !video);
   /** The type's light as last measured on the picture shown. */
   let lastLight = null;
   function measured(light) {
@@ -605,24 +599,17 @@
   }
 
   /** What the haze should be made of now, or that it should wait. */
-  function desired(geo) {
-    /* The record's colour tints the picture, so the first one waits for it
-       (briefly) rather than being drawn again when it lands. */
-    if (!toneFinal && performance.now() < toneUntil) return { kind: "wait", until: toneUntil };
+  function desired() {
     const el = video;
     if (el && el.readyState >= 2) return { kind: "video", key: `video:${el.currentSrc}`, el };
-    /* While the panel decides what this record's light comes from (a
-       bounded wait, lib/canvas.js), the haze holds the last record's. */
-    if (haze.awaiting && geo.left != null) return { kind: "wait" };
     if (still && still.url === coverUrl && still.epoch === session.accountEpoch) return still;
     return { kind: "wait" };
   }
 
   /* Everything the picture depends on. A discrete change — the record, the
-     source, the layout's shape, the colour — is answered at once, in the
-     next task, once whatever changed with it has landed; the continuous
-     ones (a window being resized, the panel's edge moving with it) wait
-     until they stop. */
+     source, the layout's shape, the colour — is answered immediately in the
+     current microtask turn once Svelte's effects settle; continuous changes
+     (window resize, panel edge) wait until they stop. */
   $effect(() => {
     const deps = [
       worker,
@@ -632,15 +619,12 @@
       haze.anchor?.left ?? null,
       haze.anchor?.video ?? null,
       ui.immersive,
-      haze.awaiting,
       resized,
       tint.join(","),
       pageVisible,
-      toneFinal,
     ];
     untrack(() => {
       if (trackKey !== lastTrack) {
-        toneUntil = performance.now() + TONE_WAIT_MS;
         blankTries = 0;
       }
       lastTrack = trackKey;
@@ -650,7 +634,7 @@
         return;
       }
       armPass();
-      const discrete = [deps[1], deps[2], deps[3], deps[4] == null, deps[5] == null, deps[6], deps[7], deps[9], deps[11]].join("|");
+      const discrete = [deps[1], deps[2], deps[3], deps[4] == null, deps[5] == null, deps[6], deps[8]].join("|");
       schedule(discrete !== lastDiscrete ? 0 : 250);
       lastDiscrete = discrete;
     });
@@ -658,18 +642,26 @@
 
   function schedule(delay) {
     clearTimeout(timer);
-    timer = setTimeout(flush, Math.max(0, delay));
+    timer = 0;
+    const token = ++scheduleToken;
+    if (delay <= 0) {
+      queueMicrotask(() => {
+        if (token === scheduleToken) flush();
+      });
+    } else {
+      timer = setTimeout(() => {
+        timer = 0;
+        if (token === scheduleToken) flush();
+      }, delay);
+    }
   }
 
   function flush() {
     timer = 0;
     if (!worker || !pageVisible) return;
     const geo = geometry();
-    const want = desired(geo);
-    if (want.kind === "wait") {
-      if (want.until) schedule(want.until - performance.now());
-      return;
-    }
+    const want = desired();
+    if (want.kind === "wait") return;
     const tintKey = tint.join(",");
     const newSource = want.key !== asked?.key;
     const newGeo = !sameGeo(geo, asked?.geo);
@@ -743,7 +735,7 @@
       } else {
         const bitmap = await createImageBitmap(want.source).catch(() => null);
         if (id !== seq || worker !== owner) return bitmap?.close();
-        if (!pageVisible || desired(geo) !== want) {
+        if (!pageVisible || desired() !== want) {
           bitmap?.close();
           asked = null;
           return;

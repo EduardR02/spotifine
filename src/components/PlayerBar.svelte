@@ -31,35 +31,13 @@
   import { frost, haze } from "../lib/ambient.svelte.js";
   import { panel as nowPlayingPanel, nowPlayingShown } from "../lib/panel.svelte.js";
   import { scrollbar } from "../lib/scrollbar.js";
+  import { CONTROL_OPTIONS, readControlProfiles, writeControlProfiles } from "../lib/player-bar-controls.js";
   import { listen } from "@tauri-apps/api/event";
 
-  const CONTROLS_KEY = "sr.player-bar-controls";
-  const CONTROL_OPTIONS = [
-    { key: "speed", label: "Speed controls", icon: "clock" },
-    { key: "mute", label: "Mute button", icon: "volume" },
-    { key: "artwork", label: "Cover artwork", icon: "album" },
-    { key: "metadata", label: "Title and artist", icon: "artist" },
-    { key: "library", label: "Library checkmark / heart", icon: "heart" },
-  ];
-
-  // Restore before first paint, like the now-playing panel preferences.
-  function readControls() {
-    let saved;
-    try {
-      saved = JSON.parse(localStorage.getItem(CONTROLS_KEY));
-    } catch {
-      // Unavailable or invalid storage leaves every control visible.
-    }
-    return {
-      speed: saved?.speed !== false,
-      mute: saved?.mute !== false,
-      artwork: saved?.artwork !== false,
-      metadata: saved?.metadata !== false,
-      library: saved?.library !== false,
-    };
-  }
-
-  const controls = $state(readControls());
+  // Restore before first paint, with separate implicit presets for when the
+  // right-hand Now Playing panel is open vs closed.
+  const controlProfiles = $state(readControlProfiles());
+  const controls = $derived(nowPlayingShown() ? controlProfiles.open : controlProfiles.closed);
   let playerBar = $state(null);
   let barMenu = $state(null);
   // The library mark: the check for anything saved, the heart for any other song.
@@ -85,14 +63,15 @@
   }
 
   function toggleControl(key) {
-    controls[key] = !controls[key];
-    if (key === "speed" && !controls.speed) speedOpen = false;
-    try {
-      localStorage.setItem(CONTROLS_KEY, JSON.stringify(controls));
-    } catch {
-      // Like panel width, the preference stays session-local without storage.
-    }
+    const profile = nowPlayingShown() ? controlProfiles.open : controlProfiles.closed;
+    profile[key] = !profile[key];
+    if (key === "speed" && !profile.speed) speedOpen = false;
+    writeControlProfiles(controlProfiles);
   }
+
+  $effect(() => {
+    if (!controls.speed) speedOpen = false;
+  });
 
   let dragPos = $state(null);
 
