@@ -105,9 +105,21 @@ impl AudioLimit {
     }
 }
 
+const STAGING_DIR: &str = "staging";
+
 fn cache_root(cache: &Cache) -> Option<std::path::PathBuf> {
     let sample = cache.file_path(FileId::from_raw(&[0; 20]))?;
     Some(sample.parent()?.parent()?.to_path_buf())
+}
+
+fn clean_staging_dir(root: &std::path::Path) {
+    let staging = root.join(STAGING_DIR);
+    let Ok(entries) = fs::read_dir(&staging) else { return };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Runs `apply` on the bound of `cache`'s root, if one is installed there.
@@ -144,6 +156,7 @@ fn prune_over_limit(cache: &Cache, epoch: u64) -> Vec<FileId> {
 /// first so the startup prunes are announced too.
 pub fn install_audio_cache(cache: &Cache, limit: Option<u64>) -> Vec<FileId> {
     let Some(root) = cache_root(cache) else { return Vec::new() };
+    clean_staging_dir(&root);
     let mut found = Vec::new();
     if let Ok(shards) = fs::read_dir(&root) {
         for shard in shards.flatten() {
@@ -220,6 +233,10 @@ fn clear_audio_directory(cache: &Cache, root: &std::path::Path, directory: &std:
         let entry = entry?;
         let path = entry.path();
         if directory == root && entry.file_name() == "cache-version" { continue; }
+        if directory == root && entry.file_name() == STAGING_DIR {
+            clean_staging_dir(root);
+            continue;
+        }
         let kind = entry.file_type()?;
         if kind.is_dir() && !kind.is_symlink() {
             clear_audio_directory(cache, root, &path, fs::read_dir(&path)?)?;
@@ -650,30 +667,70 @@ async fn cache_completed_download(
     complete_rx: oneshot::Receiver<NamedTempFile>,
     epoch: u64,
 ) {
-    let Ok(mut file) = complete_rx.await else {
+    let Ok(file) = complete_rx.await else {
         return;
     };
     debug!("Downloading file {file_id} complete");
 
     // Always consume completion, even for episodes, so the temporary file is
     // dropped normally rather than causing the downloader's send to fail.
-    let active = CACHE_COMMIT_EPOCH.lock().expect("cache commit mutex poisoned");
-    if *active != epoch { return; }
-    if let Some(cache) = cache {
-        if let Some(cache_id) = cache.file_path(file_id) {
-            // The bound is this crate's (see `AUDIO_LIMIT`): the core cache
-            // has none, so a failed save prunes nothing and needs no report.
-            let size = file.as_file().metadata().map(|metadata| metadata.len());
-            if let Err(e) = cache.save_file(file_id, &mut file) {
-                error!("Error caching file {file_id} to {cache_id:?}: {e}");
-            } else {
-                debug!("File {file_id} cached to {cache_id:?}");
-                send_cache_event(&track_uri, file_id, true, epoch);
-                if let Ok(size) = size {
-                    with_limit(&cache, |limit| limit.insert(file_id, size, std::time::SystemTime::now()));
-                    prune_over_limit(&cache, epoch);
-                }
+    let Some(cache) = cache else {
+        return;
+    };
+    let _ = tokio::task::spawn_blocking(move || {
+        commit_completed_download(file_id, track_uri, &cache, file, epoch);
+    })
+    .await;
+}
+
+fn commit_staged_file(cache: &Cache, file_id: FileId, file: NamedTempFile) -> io::Result<()> {
+    let Some(dest) = cache.file_path(file_id) else {
+        return Ok(());
+    };
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match file.persist(&dest) {
+        Ok(_) => Ok(()),
+        Err(mut persist_err) => {
+            if dest.is_file() {
+                return Ok(());
             }
+            cache
+                .save_file(file_id, &mut persist_err.file)
+                .map(|_| ())
+                .map_err(|error| io::Error::other(error.to_string()))
+        }
+    }
+}
+
+fn commit_completed_download(
+    file_id: FileId,
+    track_uri: SpotifyUri,
+    cache: &Cache,
+    file: NamedTempFile,
+    epoch: u64,
+) {
+    let active = CACHE_COMMIT_EPOCH.lock().expect("cache commit mutex poisoned");
+    if *active != epoch {
+        return;
+    }
+    let Some(cache_id) = cache.file_path(file_id) else {
+        return;
+    };
+    // The bound is this crate's (see `AUDIO_LIMIT`): the core cache
+    // has none, so a failed save prunes nothing and needs no report.
+    let size = file.as_file().metadata().map(|metadata| metadata.len());
+    if let Err(e) = commit_staged_file(cache, file_id, file) {
+        error!("Error caching file {file_id} to {cache_id:?}: {e}");
+    } else {
+        debug!("File {file_id} cached to {cache_id:?}");
+        send_cache_event(&track_uri, file_id, true, epoch);
+        if let Ok(size) = size {
+            with_limit(cache, |limit| {
+                limit.insert(file_id, size, std::time::SystemTime::now())
+            });
+            prune_over_limit(cache, epoch);
         }
     }
 }
@@ -704,8 +761,17 @@ impl AudioFile {
 
         let (complete_tx, complete_rx) = oneshot::channel();
 
-        let streaming =
-            AudioFileStreaming::open(session.clone(), file_id, complete_tx, bytes_per_second);
+        let staging_dir = cache
+            .as_deref()
+            .and_then(cache_root)
+            .map(|root| root.join(STAGING_DIR));
+        let streaming = AudioFileStreaming::open_with_staging(
+            session.clone(),
+            file_id,
+            complete_tx,
+            bytes_per_second,
+            staging_dir,
+        );
 
         session.spawn(cache_completed_download(
             file_id,
@@ -746,6 +812,16 @@ impl AudioFileStreaming {
         file_id: FileId,
         complete_tx: oneshot::Sender<NamedTempFile>,
         bytes_per_second: usize,
+    ) -> Result<AudioFileStreaming, Error> {
+        Self::open_with_staging(session, file_id, complete_tx, bytes_per_second, None).await
+    }
+
+    async fn open_with_staging(
+        session: Session,
+        file_id: FileId,
+        complete_tx: oneshot::Sender<NamedTempFile>,
+        bytes_per_second: usize,
+        staging_dir: Option<std::path::PathBuf>,
     ) -> Result<AudioFileStreaming, Error> {
         let cdn_url = CdnUrl::new(file_id).resolve_audio(&session).await?;
 
@@ -829,10 +905,22 @@ impl AudioFileStreaming {
             throughput: AtomicUsize::new(0),
         });
 
-        let write_file = NamedTempFile::new_in(session.config().tmp_dir.clone())?;
-        write_file.as_file().set_len(file_size as u64)?;
-
-        let read_file = write_file.reopen()?;
+        let fallback_dir = session.config().tmp_dir.clone();
+        let (write_file, read_file) =
+            tokio::task::spawn_blocking(move || -> io::Result<(NamedTempFile, fs::File)> {
+                let write_file = match staging_dir {
+                    Some(dir) if fs::create_dir_all(&dir).is_ok() => {
+                        NamedTempFile::new_in(&dir)
+                            .or_else(|_| NamedTempFile::new_in(&fallback_dir))?
+                    }
+                    _ => NamedTempFile::new_in(&fallback_dir)?,
+                };
+                write_file.as_file().set_len(file_size as u64)?;
+                let read_file = write_file.reopen()?;
+                Ok((write_file, read_file))
+            })
+            .await
+            .map_err(|error| Error::aborted(format!("audio staging worker failed: {error}")))??;
 
         let (stream_loader_command_tx, stream_loader_command_rx) =
             mpsc::unbounded_channel::<StreamLoaderCommand>();
@@ -1334,5 +1422,25 @@ mod cache_event_tests {
         cache_completed_download(third, song_uri.clone(), audio_cache(&limited, &song_uri), completed_file(), cache_epoch()).await;
         assert!(exists(second) && exists(third));
         assert!(drain_removals(&mut receiver).is_empty(), "removed files no longer count against the bound");
+
+        // Staged files inside the audio cache dir commit via atomic rename even
+        // while a streaming reader handle is still open, and stale staging files
+        // are swept on startup.
+        let staging_dir = cache_root(limited_cache).unwrap().join(STAGING_DIR);
+        fs::create_dir_all(&staging_dir).unwrap();
+        let stale = staging_dir.join("stale-temp");
+        fs::write(&stale, b"stale").unwrap();
+        let _ = install_audio_cache(limited_cache, Some(48));
+        assert!(!stale.exists(), "startup sweeps stale staging files");
+        let staged_id = FileId::from_raw(&[214; 20]);
+        let mut staged = NamedTempFile::new_in(&staging_dir).unwrap();
+        staged.write_all(b"zero-copy staged payload").unwrap();
+        staged.rewind().unwrap();
+        let mut reader = staged.reopen().unwrap();
+        commit_staged_file(limited_cache, staged_id, staged).unwrap();
+        assert_eq!(fs::read(limited_cache.file_path(staged_id).unwrap()).unwrap(), b"zero-copy staged payload");
+        let mut read_back = Vec::new();
+        reader.read_to_end(&mut read_back).unwrap();
+        assert_eq!(read_back, b"zero-copy staged payload");
     }
 }

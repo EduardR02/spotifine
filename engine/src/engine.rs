@@ -19,6 +19,7 @@ use crate::auth::{
     connect_cached, create_playback, percent_to_volume, prepare_oauth, session_is_premium,
     stored_volume_percent,
 };
+use crate::browse::FILE_IDS_CAPACITY;
 use crate::customization::{EditTimeline, TrackEditStore, validate_definition};
 use crate::history::ListeningHistory;
 use crate::spotify_listening::LoadId;
@@ -113,6 +114,63 @@ const KEY_RETRY_LADDER: [Duration; 4] = [
 /// How many rungs of [`KEY_RETRY_LADDER`] a held row climbs before it is held
 /// paused instead: 5 + 10 + 20 + 7 × 30 s, about four minutes of backoff.
 const KEY_RETRY_LIMIT: usize = 10;
+
+/// Maximum Previous-navigation entries retained per queue.
+const MAX_NAV_HISTORY: usize = 1_000;
+
+/// Clear account-level message surfaced when Spotify refuses legacy audio keys
+/// before the session has ever decoded audio.
+const LEGACY_AUDIO_KEY_REFUSED_MESSAGE: &str = "Spotify isn't issuing legacy playback keys to this account. Spotify restricts these keys for accounts that haven't played on a legacy Connect/librespot device in the last year.";
+
+/// Cached per-queue automatic-playback eligibility for `upcoming_indices()`.
+struct EligibilityCache {
+    rows_revision: u64,
+    preview_mode: bool,
+    queue_len: usize,
+    eligible: Vec<bool>,
+}
+
+fn bound_cache_set(set: &mut HashSet<String>, incoming: &str) {
+    if set.len() >= FILE_IDS_CAPACITY && !set.contains(incoming) {
+        let mut drop = FILE_IDS_CAPACITY / 8;
+        set.retain(|_| {
+            if drop > 0 {
+                drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+fn trim_cache_set(set: &mut HashSet<String>) {
+    if set.len() > FILE_IDS_CAPACITY {
+        let mut drop = set.len() - FILE_IDS_CAPACITY + FILE_IDS_CAPACITY / 8;
+        set.retain(|_| {
+            if drop > 0 {
+                drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+fn bound_cache_map<V>(map: &mut HashMap<String, V>, incoming: &str) {
+    if map.len() >= FILE_IDS_CAPACITY && !map.contains_key(incoming) {
+        let mut drop = FILE_IDS_CAPACITY / 8;
+        map.retain(|_, _| {
+            if drop > 0 {
+                drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
 
 /// The key service's last observable answer, retained across automatic loads
 /// until this row produces audio or the user replaces it. A player `Loading`
@@ -340,6 +398,14 @@ pub struct Engine {
     failure_retried: bool,
     key_retries: usize,
     key_hold: Option<KeyHold>,
+    /// Whether the current session has decoded at least one audio packet.
+    /// Once proven, key refusals always keep the full retry ladder; before it,
+    /// refusals across 2+ distinct tracks (or retry exhaustion) fast-stop with
+    /// [`LEGACY_AUDIO_KEY_REFUSED_MESSAGE`].
+    session_decoded_audio: bool,
+    /// Distinct track URIs refused with `AudioKeyFailure::Refused` before this
+    /// session has decoded any audio.
+    session_refused_key_tracks: HashSet<SpotifyUri>,
     /// Whether librespot has said the current track is close enough to its end
     /// for the next one to be worth fetching. See [`Engine::preload_next`].
     preload_armed: bool,
@@ -354,9 +420,12 @@ pub struct Engine {
     /// health tick to find, and "no session" already means the pre-auth state.
     awaiting_transport_retry: bool,
     shuffle_pool: Vec<usize>,
-    /// Queue navigation history used by Previous; local listening rows live
-    /// in `listening_history`.
-    history: Vec<usize>,
+    /// Per-queue eligibility cache for `upcoming_indices()`, invalidated on
+    /// queue or track-edit mutations.
+    eligibility_cache: Mutex<Option<EligibilityCache>>,
+    /// Queue navigation history used by Previous (capped at `MAX_NAV_HISTORY`);
+    /// local listening rows live in `listening_history`.
+    history: VecDeque<usize>,
     listening_history: ListeningHistory,
     spotify_listening: crate::spotify_listening::SpotifyListening,
     random_state: u64,
@@ -681,13 +750,16 @@ impl Engine {
             failure_retried: false,
             key_retries: 0,
             key_hold: None,
+            session_decoded_audio: false,
+            session_refused_key_tracks: HashSet::new(),
             preload_armed: false,
             next_reconnect: None,
             reconnect_backoff: RECONNECT_BACKOFF_MIN,
             awaiting_transport_retry: false,
             shuffle_pool: Vec::new(),
-            history: Vec::new(),
-            listening_history: ListeningHistory::new(history_root),
+            eligibility_cache: Mutex::new(None),
+            history: VecDeque::new(),
+            listening_history: ListeningHistory::new_deferred(history_root),
             spotify_listening,
             random_state,
             generation: 0,
@@ -784,12 +856,14 @@ impl Engine {
         loop_range: Option<LoopRange>,
     ) -> Result<TrackEditDefinition, String> {
         self.playlist_install = None;
+        self.invalidate_eligibility_cache();
         self.track_edits
             .save_definition(track_id, duration_ms, cuts, loop_range)
     }
 
     pub fn delete_track_edit(&mut self, track_id: &str) -> Result<(), String> {
         self.playlist_install = None;
+        self.invalidate_eligibility_cache();
         self.track_edits.delete_definition(track_id)
     }
 
@@ -800,6 +874,7 @@ impl Engine {
         enabled: bool,
     ) -> Result<(), String> {
         self.playlist_install = None;
+        self.invalidate_eligibility_cache();
         self.track_edits.set_enabled(playlist_id, track_id, enabled)
     }
     pub fn playlist_excluded_track_ids(&self, playlist_id: &str) -> Result<Vec<String>, String> {
@@ -831,6 +906,7 @@ impl Engine {
     ) -> Result<(), String> {
         self.track_edits
             .set_excluded(playlist_id, track_id, excluded)?;
+        self.invalidate_eligibility_cache();
         // Exclusion changes never stop or reload the current track. They do
         // change every future choice, including a pending shuffle/preload
         // decision, so fix up those cheap plans immediately.
@@ -839,11 +915,23 @@ impl Engine {
         Ok(())
     }
 
+    fn invalidate_eligibility_cache(&self) {
+        *self.eligibility_cache.lock() = None;
+    }
+
+    fn push_history(&mut self, index: usize) {
+        if self.history.len() >= MAX_NAV_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(index);
+    }
+
     /// Marks the queue rows as moved: an install, an append, a removal or a
     /// move. The play order indexes the rows, so it moves with them.
     fn rows_changed(&mut self) {
         self.rows_revision = self.rows_revision.wrapping_add(1);
         self.playlist_install = None;
+        self.invalidate_eligibility_cache();
         self.order_changed();
     }
 
@@ -937,6 +1025,7 @@ impl Engine {
             self.positive_cache_ids.extend(self.state.queue.iter()
                 .filter(|track| track.cached && track.uri.starts_with("spotify:track:"))
                 .map(|track| track.id.clone()));
+            trim_cache_set(&mut self.positive_cache_ids);
             // The rows just sent carry every mark this list held.
             self.cached_marks.clear();
         }
@@ -1245,6 +1334,7 @@ impl Engine {
             return;
         }
         for id in crate::browse::cached_track_ids(&candidates, Some(&self.cache)) {
+            bound_cache_set(&mut self.positive_cache_ids, &id);
             self.positive_cache_ids.insert(id.clone());
             self.uncached_marks.retain(|held| held != &id);
             for track in &mut self.state.queue {
@@ -1592,6 +1682,8 @@ impl Engine {
 
     pub fn start_authentication(&mut self, sender: mpsc::UnboundedSender<AuthSignal>) {
         self.start_cached_authentication(sender, false);
+        // Load the listening archive off the boot path in parallel with auth.
+        self.listening_history.start_loading();
     }
 
     fn start_cached_authentication(
@@ -1667,6 +1759,8 @@ impl Engine {
         self.audio_unavailable = None;
         self.audio_probe_backoff = AUDIO_PROBE_BACKOFF_MIN;
         self.account_premium = true;
+        self.session_decoded_audio = false;
+        self.session_refused_key_tracks.clear();
         self.shuffle_pool.clear();
         self.history.clear();
         self.state.error = None;
@@ -1851,6 +1945,8 @@ impl Engine {
                         self.pending_auth = None;
                         self.account_premium =
                             connected.is_premium && session_is_premium(&connected.session);
+                        self.session_decoded_audio = false;
+                        self.session_refused_key_tracks.clear();
                         // The session is live in both arms below, and stays
                         // live: a machine with no output device can browse,
                         // search and edit playlists, and the player is the only
@@ -2324,7 +2420,7 @@ impl Engine {
             | Command::EditAddPlaylistTracks { .. }
             | Command::EditRemovePlaylistTracks { .. }
             | Command::EditReorderPlaylistTracks { .. } => unreachable!(),
-            Command::PlayPlaylistRow { selection, index, context, output } => {
+            Command::PlayPlaylistRow { selection, index, context, output, automatic_start } => {
                 let queue = match selection {
                     PlaylistRows::Rows(mut rows) => {
                         fill_queue_context(&mut rows, &context);
@@ -2335,9 +2431,9 @@ impl Engine {
                 };
                 let installing = queue.is_some();
                 let changed = if output.is_empty() {
-                    self.play_resolved_queue(queue, index, 0, PositionSpace::Transport, false, 0, false, true)?
+                    self.play_resolved_queue(queue, index, 0, PositionSpace::Transport, false, 0, automatic_start, true)?
                 } else {
-                    self.restore_resolved_queue(queue, index, 0, false, false)?
+                    self.restore_resolved_queue(queue, index, 0, false, automatic_start)?
                 };
                 if installing {
                     let receipt = QueueReceipt { install: uuid::Uuid::new_v4().to_string(), revision: self.rows_revision };
@@ -2531,6 +2627,7 @@ impl Engine {
             return false;
         }
         let Ok(id) = track_uri.to_id() else { return false; };
+        bound_cache_map(&mut self.selected_cache_files, &id);
         self.selected_cache_files.insert(id.clone(), file_id);
         crate::browse::remember_cached_file(&id, file_id);
         if self.invalidated_cache_ids.contains(&id)
@@ -2540,6 +2637,7 @@ impl Engine {
             return false;
         }
         crate::cache_index::record(&id, file_id);
+        bound_cache_set(&mut self.positive_cache_ids, &id);
         self.positive_cache_ids.insert(id.clone());
         let held_mark = self.cached_marks.contains(&id);
         let mut known = held_mark;
@@ -2615,6 +2713,7 @@ impl Engine {
         self.positive_cache_ids.extend(self.state.queue.iter()
             .filter(|track| track.cached && track.uri.starts_with("spotify:track:"))
             .map(|track| track.id.clone()));
+        trim_cache_set(&mut self.positive_cache_ids);
         let ids: Vec<String> = self.positive_cache_ids.iter().cloned().collect();
         let missing = crate::browse::missing_cached_track_ids(&ids, &self.cache);
         for id in &missing {
@@ -2624,6 +2723,7 @@ impl Engine {
     }
 
     fn invalidate_cache_mark(&mut self, id: &str) {
+        bound_cache_set(&mut self.invalidated_cache_ids, id);
         self.invalidated_cache_ids.insert(id.to_owned());
         self.remove_cache_mark(id);
     }
@@ -2814,6 +2914,8 @@ impl Engine {
                     return false;
                 }
                 self.current_load_produced_audio = true;
+                self.session_decoded_audio = true;
+                self.session_refused_key_tracks.clear();
                 if let Some(hold) = self.key_hold.take() {
                     let track = self.state.current_uri().unwrap_or("<no current row>");
                     eprintln!(
@@ -3440,7 +3542,7 @@ impl Engine {
         self.leave_preview_mode();
         if let Some(current) = self.state.current_index {
             if current != index {
-                self.history.push(current);
+                self.push_history(current);
             }
         }
         self.state.current_index = Some(index);
@@ -3474,7 +3576,7 @@ impl Engine {
                 // observe multiple phone Next actions in one poll.
                 for _ in 0..=offset {
                     if let Some(previous) = self.state.current_index {
-                        self.history.push(previous);
+                        self.push_history(previous);
                     }
                     let next = self.take_next_index_with_skip(false, true)
                         .ok_or_else(|| "canonical queue plan was exhausted".to_owned())?;
@@ -3484,7 +3586,7 @@ impl Engine {
                 // Returning through history makes the departed rows upcoming
                 // again, in the same order as local Previous.
                 while self.history.len() > offset {
-                    let previous = self.history.pop().expect("history offset exists");
+                    let previous = self.history.pop_back().expect("history offset exists");
                     if let Some(departed) = self.state.current_index {
                         if self.state.shuffle && departed != previous
                             && self.automatic_track_eligible(departed)
@@ -3498,7 +3600,7 @@ impl Engine {
                 }
             } else {
                 if let Some(previous) = current {
-                    self.history.push(previous);
+                    self.push_history(previous);
                 }
                 self.state.current_index = Some(index);
                 self.repair_shuffle_pool(|candidate| Some(candidate));
@@ -3754,7 +3856,7 @@ impl Engine {
         {
             return None;
         }
-        while let Some(index) = self.history.pop() {
+        while let Some(index) = self.history.pop_back() {
             if self.automatic_track_eligible(index) {
                 return Some(index);
             }
@@ -3809,7 +3911,7 @@ impl Engine {
         match next {
             Some(index) => {
                 if index != current {
-                    self.history.push(current);
+                    self.push_history(current);
                 }
                 self.state.current_index = Some(index);
                 self.state.duration_ms = self.state.queue[index].duration_ms;
@@ -4367,6 +4469,9 @@ impl Engine {
     /// A missing key isn't evidence of a bad track or cache entry. Keep the
     /// row and the session, with a bounded retry only while the user wants play.
     /// Non-Premium accounts fail fast with zero retries on key refusal.
+    /// Sessions that have never decoded audio and get refused on 2+ distinct
+    /// tracks (or exhaust retries without ever decoding) stop retrying and
+    /// surface a clear account-level explanation.
     fn hold_current_for_key(&mut self, request: u64, track_id: SpotifyUri, failure: AudioKeyFailure) -> bool {
         self.end_failed_load();
         self.clear_error();
@@ -4381,8 +4486,26 @@ impl Engine {
             );
             return true;
         }
+        if failure == AudioKeyFailure::Refused && !self.session_decoded_audio {
+            self.session_refused_key_tracks.insert(track_id.clone());
+        }
         let attempt = self.key_retries + 1;
         let exhausted = self.key_retries >= KEY_RETRY_LIMIT;
+        let account_legacy_refused = failure == AudioKeyFailure::Refused
+            && !self.session_decoded_audio
+            && (self.session_refused_key_tracks.len() >= 2 || exhausted);
+        if account_legacy_refused {
+            self.state.playing = false;
+            self.retry_current_at = None;
+            self.key_retries = 0;
+            self.key_hold = None;
+            self.state.error = Some(LEGACY_AUDIO_KEY_REFUSED_MESSAGE.to_owned());
+            eprintln!(
+                "transport: audio key track={track_id} request={request} reason={failure} key_attempt={attempt} outcome=account_legacy_refused distinct_tracks={} exhausted={exhausted}",
+                self.session_refused_key_tracks.len(),
+            );
+            return true;
+        }
         self.key_hold = Some(KeyHold { failure, exhausted });
         if exhausted || !self.state.playing {
             self.state.playing = false;
@@ -4593,11 +4716,31 @@ impl Engine {
     /// is set, which is a transport detail of the current track rather than a
     /// different plan for the queue behind it.
     fn upcoming_indices(&self) -> Vec<usize> {
+        let mut cache = self.eligibility_cache.lock();
+        let fresh = cache.as_ref().is_some_and(|entry| {
+            entry.rows_revision == self.rows_revision
+                && entry.preview_mode == self.preview_mode
+                && entry.queue_len == self.state.queue.len()
+        });
+        if !fresh {
+            let eligible = (0..self.state.queue.len())
+                .map(|index| self.automatic_track_eligible(index))
+                .collect();
+            *cache = Some(EligibilityCache {
+                rows_revision: self.rows_revision,
+                preview_mode: self.preview_mode,
+                queue_len: self.state.queue.len(),
+                eligible,
+            });
+        }
+        let eligible = &cache.as_ref().expect("eligibility cache populated").eligible;
+        let is_eligible = |index: usize| eligible.get(index).copied().unwrap_or(false);
+
         let Some(current) = self.state.current_index else {
             // Removals can leave a populated queue with no current row. Listing
             // every eligible row keeps the view honest instead of blank.
             return (0..self.state.queue.len())
-                .filter(|index| self.automatic_track_eligible(*index))
+                .filter(|index| is_eligible(*index))
                 .collect();
         };
         if self.state.shuffle {
@@ -4611,11 +4754,11 @@ impl Engine {
                 .iter()
                 .rev()
                 .copied()
-                .filter(|index| self.automatic_track_eligible(*index))
+                .filter(|index| is_eligible(*index))
                 .collect();
         }
         let mut upcoming: Vec<usize> = (current.saturating_add(1)..self.state.queue.len())
-            .filter(|index| self.automatic_track_eligible(*index))
+            .filter(|index| is_eligible(*index))
             .collect();
         if self.state.repeat == RepeatMode::Context {
             // Inclusive of `current`, matching `sequential_automatic_index`'s
@@ -4623,7 +4766,7 @@ impl Engine {
             // zero and may legitimately land back on the row playing now.
             upcoming.extend(
                 (0..=current.min(self.state.queue.len().saturating_sub(1)))
-                    .filter(|index| self.automatic_track_eligible(*index)),
+                    .filter(|index| is_eligible(*index)),
             );
         }
         upcoming
@@ -5277,6 +5420,7 @@ fn track_change_wait(last: Option<Instant>, now: Instant, interval: Duration) ->
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::{
         Arc,
@@ -5287,7 +5431,7 @@ mod tests {
     use super::{
         AUDIO_BLOCKED_PROBE_BACKOFF_MAX, AUDIO_PROBE_BACKOFF_MAX, AUDIO_PROBE_BACKOFF_MIN,
         AudioKeyFailure, AudioSignal, AuthFailure, AuthSignal, ConnectedSession, Engine,
-        KEY_RETRY_LADDER, KEY_RETRY_LIMIT, LOAD_RETRY_BACKOFF,
+        KEY_RETRY_LADDER, KEY_RETRY_LIMIT, LEGACY_AUDIO_KEY_REFUSED_MESSAGE, LOAD_RETRY_BACKOFF,
         PRELOAD_WATERMARK_MS, PlaybackHandles, PlaybackSpeeds, PlaybackState, PlayerSignal,
         RECONNECT_BACKOFF_MAX,
         RECONNECT_BACKOFF_MIN, TRACK_CHANGE_BURST_WINDOW, TRACK_CHANGE_MIN_INTERVAL,
@@ -6348,7 +6492,7 @@ mod tests {
         engine.state.shuffle = true;
         let (auth, _) = mpsc::unbounded_channel();
         let cmd = |selection, index, context: &str, output: &str| Command::PlayPlaylistRow {
-            selection, index, context: context.into(), output: output.into(),
+            selection, index, context: context.into(), output: output.into(), automatic_start: false,
         };
         let source = "playlist:p";
         let mut rows = two_track_state().queue;
@@ -6357,7 +6501,7 @@ mod tests {
         assert_eq!(engine.process_command(cmd(PlaylistRows::Rows(rows), 0, source, ""), &auth).await, Ok(true));
         let receipt = engine.playlist_row_reply(true).receipt.unwrap().clone();
         let rows_ptr = engine.state.queue.as_ptr();
-        engine.history.push(1);
+        engine.history.push_back(1);
         engine.shuffle_pool.clear();
         for (context, output) in [("playlist:other", ""), (source, "phone")] {
             assert_eq!(engine.process_command(cmd(PlaylistRows::Reuse(receipt.clone()), 2, context, output), &auth).await, Ok(false));
@@ -6706,17 +6850,17 @@ mod tests {
         let rows = engine.rows_revision;
         engine.set_queue_cursor(2, 12_000).unwrap();
         assert_eq!(engine.state.current_index, Some(2));
-        assert_eq!(engine.history, vec![0, 1]);
+        assert_eq!(engine.history, [0, 1]);
         assert_eq!(engine.upcoming_indices(), vec![3]);
         assert_eq!(engine.rows_revision, rows);
         assert_eq!(engine.state.position_ms, 12_000);
         assert!(engine.current_needs_load);
         engine.set_queue_cursor(1, 1_000).unwrap();
-        assert_eq!(engine.history, vec![0]);
+        assert_eq!(engine.history, [0]);
         assert_eq!(engine.upcoming_indices(), vec![2, 3]);
         engine.state.repeat = RepeatMode::Context;
         engine.set_queue_cursor(3, 0).unwrap();
-        assert_eq!(engine.history, vec![0, 1, 2]);
+        assert_eq!(engine.history, [0, 1, 2]);
         assert_eq!(engine.upcoming_indices().len(), 3);
         assert!(!engine.upcoming_indices().contains(&3));
         let current = engine.state.current_index;
@@ -7863,16 +8007,16 @@ mod tests {
     fn moving_rows_preserves_repeat_visits_for_shuffle_previous() {
         let (directory, store) = store_with_exclusions(&[]);
         let mut engine = shuffling_engine(store, 3, &[1]);
-        engine.history = vec![1, 0, 1];
+        engine.history = VecDeque::from([1, 0, 1]);
 
         assert_eq!(engine.move_queue(0, 2), Ok(true));
-        assert_eq!(engine.history, vec![0, 2, 0]);
+        assert_eq!(engine.history, [0, 2, 0]);
         assert_eq!(engine.state.current_index, Some(3));
         assert_shuffle_pool_invariants(&engine);
 
         engine.state.position_ms = 5_000;
         assert_eq!(engine.previous_index(), None, "a late press restarts");
-        assert_eq!(engine.history, vec![0, 2, 0]);
+        assert_eq!(engine.history, [0, 2, 0]);
         engine.state.position_ms = 0;
         for (target, track_id) in [(0, QUEUE_IDS[1]), (2, QUEUE_IDS[0]), (0, QUEUE_IDS[1])] {
             assert!(
@@ -7896,10 +8040,10 @@ mod tests {
     fn removing_a_row_drops_its_visits_and_shifts_later_visits() {
         let (directory, store) = store_with_exclusions(&[]);
         let mut engine = shuffling_engine(store, 3, &[2, 1, 0]);
-        engine.history = vec![0, 1, 2, 1, 3, 2];
+        engine.history = VecDeque::from([0, 1, 2, 1, 3, 2]);
 
         assert_eq!(engine.remove_queue(1), Ok(true));
-        assert_eq!(engine.history, vec![0, 1, 2, 1]);
+        assert_eq!(engine.history, [0, 1, 2, 1]);
         assert_eq!(engine.state.current_index, Some(2));
         assert_shuffle_pool_invariants(&engine);
         assert!(
@@ -7916,7 +8060,7 @@ mod tests {
     fn appending_one_or_a_lazy_batch_keeps_previous_visits() {
         let (directory, store) = store_with_exclusions(&[]);
         let mut engine = shuffling_engine(store, 2, &[3]);
-        engine.history = vec![0, 1];
+        engine.history = VecDeque::from([0, 1]);
 
         assert_eq!(
             engine.add_queue(
@@ -7925,7 +8069,7 @@ mod tests {
             ),
             Ok(true)
         );
-        assert_eq!(engine.history, vec![0, 1]);
+        assert_eq!(engine.history, [0, 1]);
         assert_eq!(
             engine.add_queue_batch(
                 vec![
@@ -7936,7 +8080,7 @@ mod tests {
             ),
             Ok(true)
         );
-        assert_eq!(engine.history, vec![0, 1]);
+        assert_eq!(engine.history, [0, 1]);
         assert_eq!(engine.state.current_index, Some(2));
         assert_shuffle_pool_invariants(&engine);
         for (target, track_id) in [(1, QUEUE_IDS[1]), (0, QUEUE_IDS[0])] {
@@ -8225,7 +8369,7 @@ mod tests {
 
         // History is newest-first in the vector's pop order here: it first
         // offers the excluded row, then the eligible earlier row.
-        engine.history = vec![1, 0];
+        engine.history = VecDeque::from([1, 0]);
         assert_eq!(engine.previous_index(), Some(1));
         engine.history.clear();
         assert_eq!(
@@ -8369,13 +8513,13 @@ mod tests {
     #[test]
     fn same_value_setters_are_no_ops() {
         let (mut engine, _) = test_engine();
-        engine.history.push(3);
+        engine.history.push_back(3);
         engine.shuffle_pool.push(4);
 
         assert_eq!(engine.set_volume(50), Ok(false));
         assert_eq!(engine.set_shuffle(false), Ok(false));
         assert_eq!(engine.set_repeat(RepeatMode::Off), Ok(false));
-        assert_eq!(engine.history, vec![3]);
+        assert_eq!(engine.history, [3]);
         assert_eq!(engine.shuffle_pool, vec![4]);
     }
 
@@ -8647,7 +8791,7 @@ mod tests {
     #[test]
     fn changed_shuffle_and_repeat_values_still_update_state() {
         let (mut engine, _) = test_engine();
-        engine.history.push(3);
+        engine.history.push_back(3);
 
         assert_eq!(engine.set_shuffle(true), Ok(true));
         assert!(engine.state.shuffle);
@@ -9233,10 +9377,12 @@ mod tests {
     }
 
     /// Whatever the user picks replaces a row held for its key at once, and
-    /// the held row's retry goes with it. The new row starts the ladder over.
+    /// the held row's retry goes with it. The new row starts the ladder over
+    /// once the session has proven it can decode audio.
     #[tokio::test(flavor = "current_thread")]
     async fn the_newest_click_replaces_a_row_held_for_its_key() {
         let (mut engine, _probe) = engine_with_player();
+        engine.session_decoded_audio = true;
         engine.state = five_track_state();
         engine.state.playing = true;
         assert!(withhold_key(&mut engine, 7, AudioKeyFailure::Refused));
@@ -9295,6 +9441,62 @@ mod tests {
         assert!(engine.retry_current_at.is_none(), "no retry timer is armed");
         assert_eq!(engine.key_retries, 0, "retry ladder is not climbed");
         assert_eq!(engine.playback_error(), Some(PREMIUM_REQUIRED_MESSAGE));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unproven_session_refused_on_two_distinct_tracks_surfaces_legacy_key_message() {
+        let (mut engine, _probe) = engine_with_player();
+        engine.state = five_track_state();
+        engine.state.playing = true;
+
+        // First track refusal retries normally in case it's a single bad track.
+        assert!(withhold_key(&mut engine, 7, AudioKeyFailure::Refused));
+        assert!(engine.state.playing);
+        assert!(engine.retry_current_at.is_some());
+        assert_eq!(
+            engine.playback_error(),
+            Some("Spotify refused this track's audio key. Retrying.")
+        );
+
+        // Selecting a second distinct track that is also refused without ever
+        // decoding audio stops retrying and surfaces the legacy-key explanation.
+        assert_eq!(engine.play_queue_index(2), Ok(true));
+        assert!(withhold_key(&mut engine, 9, AudioKeyFailure::Refused));
+        assert!(!engine.state.playing);
+        assert!(engine.retry_current_at.is_none());
+        assert_eq!(engine.key_retries, 0);
+        assert_eq!(engine.playback_error(), Some(LEGACY_AUDIO_KEY_REFUSED_MESSAGE));
+
+        // Once a session proves it can decode audio, the full retry ladder
+        // applies again across distinct tracks.
+        assert_eq!(engine.play_queue_index(1), Ok(true));
+        note_audio(&mut engine);
+        assert!(engine.session_decoded_audio);
+        assert!(engine.session_refused_key_tracks.is_empty());
+        assert_eq!(engine.play_queue_index(3), Ok(true));
+        assert!(withhold_key(&mut engine, 11, AudioKeyFailure::Refused));
+        assert!(engine.state.playing);
+        assert!(engine.retry_current_at.is_some());
+        assert_eq!(
+            engine.playback_error(),
+            Some("Spotify refused this track's audio key. Retrying.")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unproven_session_exhausting_refused_retries_surfaces_legacy_key_message() {
+        let (mut engine, _probe) = engine_with_player();
+        engine.state = five_track_state();
+        engine.state.playing = true;
+
+        for attempt in 0..KEY_RETRY_LIMIT {
+            assert!(withhold_key(&mut engine, 800 + attempt as u64, AudioKeyFailure::Refused));
+            fire_due_retry(&mut engine);
+        }
+        assert!(withhold_key(&mut engine, 900, AudioKeyFailure::Refused));
+        assert!(!engine.state.playing);
+        assert!(engine.retry_current_at.is_none());
+        assert_eq!(engine.playback_error(), Some(LEGACY_AUDIO_KEY_REFUSED_MESSAGE));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -9459,6 +9661,7 @@ mod tests {
             let (player, session) = probe_player(&probe);
             engine.player = Some(player);
             engine.session = Some(session);
+            engine.session_decoded_audio = true;
             engine.state = five_track_state();
             engine.state.playing = true;
             let mut waited = Duration::ZERO;
@@ -9862,7 +10065,7 @@ mod tests {
         engine.loop_pass = 2;
         engine.loop_decoder_eof = true;
         engine.loop_jump_pending = true;
-        engine.history.push(0);
+        engine.history.push_back(0);
         let queue = serde_json::to_value(&engine.state.queue).unwrap();
         for speed in [0.5, 3.0, 4.0, 1.0] {
             assert_eq!(engine.set_playback_speed(speed), Ok(true));
@@ -9871,7 +10074,7 @@ mod tests {
             assert_eq!(engine.loop_pass, 2);
             assert!(engine.loop_decoder_eof);
             assert!(engine.loop_jump_pending);
-            assert_eq!(engine.history, vec![0]);
+            assert_eq!(engine.history, [0]);
             assert_eq!(serde_json::to_value(&engine.state.queue).unwrap(), queue);
         }
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.499, 4.001] {
@@ -10821,20 +11024,20 @@ mod tests {
     fn previous_pops_history_with_bounds_guard() {
         let mut engine = playing_engine();
         engine.state.current_index = Some(1);
-        engine.history.push(0);
+        engine.history.push_back(0);
         assert_eq!(engine.previous_index(), Some(0));
 
         // Stale history entries (indices that no longer index the queue) are
         // dropped instead of panicking; the fallback still applies.
         engine.history.clear();
-        engine.history.push(99);
+        engine.history.push_back(99);
         assert_eq!(
             engine.previous_index(),
             Some(0),
             "falls back to current - 1"
         );
         engine.state.current_index = Some(0);
-        engine.history.push(99);
+        engine.history.push_back(99);
         assert_eq!(
             engine.previous_index(),
             None,

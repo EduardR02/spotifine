@@ -46,7 +46,9 @@
      archive of fifty thousand rows costs a handful of object keys instead of
      fifty thousand reactive slots.
      ===================================================================== */
-  let pages = $state({});
+  const MAX_CACHED_PAGES = 20;
+  const pages = new Map();
+  let pagesVersion = $state(0);
   let total = $state(0);
   let recorded = $state(0);
   let loaded = $state(false);
@@ -80,12 +82,33 @@
   function entryKey(entry, index) {
     return JSON.stringify([entry.started_at, entry.track_id ?? entry.track.uri, entry.context, index]);
   }
+  function touchPage(pageIndex) {
+    const entries = pages.get(pageIndex);
+    if (!entries) return;
+    pages.delete(pageIndex);
+    pages.set(pageIndex, entries);
+  }
+  function evictOldPages() {
+    if (pages.size <= MAX_CACHED_PAGES) return;
+    const keep = new Set();
+    const firstKeep = Math.floor(Math.max(0, curFirst - 1) / PAGE);
+    const lastKeep = Math.floor(Math.max(0, curLast) / PAGE);
+    for (let p = firstKeep; p <= lastKeep; p++) keep.add(p);
+    keep.add(Math.floor(Math.max(0, topRow) / PAGE));
+    const focused = untrack(() => focusedRow);
+    if (focused >= 0) keep.add(Math.floor(focused / PAGE));
+    for (const pageIndex of pages.keys()) {
+      if (pages.size <= MAX_CACHED_PAGES) break;
+      if (!keep.has(pageIndex)) pages.delete(pageIndex);
+    }
+  }
   // Only loaded pages participate; retaining focus never fetches the archive.
   const focusedRow = $derived.by(() => {
+    pagesVersion;
     if (focusedKey === null) return -1;
-    for (const [page, entries] of Object.entries(pages)) {
-      const offset = entries.findIndex((entry, offset) => entryKey(entry, Number(page) * PAGE + offset) === focusedKey);
-      if (offset >= 0) return Number(page) * PAGE + offset;
+    for (const [page, entries] of pages) {
+      const offset = entries.findIndex((entry, offset) => entryKey(entry, page * PAGE + offset) === focusedKey);
+      if (offset >= 0) return page * PAGE + offset;
     }
     return -1;
   });
@@ -199,8 +222,9 @@
   }
 
   function entryAt(index) {
+    pagesVersion;
     if (index < 0 || index >= total) return null;
-    const page = pages[Math.floor(index / PAGE)];
+    const page = pages.get(Math.floor(index / PAGE));
     return page ? (page[index % PAGE] ?? null) : null;
   }
 
@@ -310,7 +334,7 @@
      checked against the generation that asked for it.
      ===================================================================== */
   async function fetchPage(index, mine) {
-    if (inflight.has(index) || pages[index]) return;
+    if (inflight.has(index) || pages.has(index)) return;
     inflight.add(index);
     try {
       const page = await api.getHistory(index * PAGE, PAGE, committedQuery, committedSort);
@@ -321,11 +345,14 @@
         generation += 1;
         focusedKey = null;
         inflight.clear();
-        pages = {};
+        pages.clear();
       }
       total = page.total;
       recorded = page.recorded;
-      pages[index] = page.entries;
+      pages.delete(index);
+      pages.set(index, page.entries);
+      evictOldPages();
+      pagesVersion += 1;
       loaded = true;
       error = "";
       if (changed) loadWindow();
@@ -347,7 +374,10 @@
     const to = loaded ? Math.min(lastRow, total) : 1;
     const first = Math.floor(from / PAGE);
     const last = Math.max(first, Math.floor(Math.max(from, to - 1) / PAGE));
-    for (let index = first; index <= last; index += 1) fetchPage(index, mine);
+    for (let index = first; index <= last; index += 1) {
+      if (pages.has(index)) touchPage(index);
+      else fetchPage(index, mine);
+    }
   }
 
   /** Starts the list over: a new filter or order is a different list. */
@@ -357,7 +387,8 @@
     inflight.clear();
     committedQuery = query.trim();
     committedSort = sort;
-    pages = {};
+    pages.clear();
+    pagesVersion += 1;
     total = 0;
     loaded = false;
     error = "";
@@ -667,7 +698,7 @@
       bind:this={bodyEl}
       onfocusin={retainRowFocus}
       onfocusout={releaseRowFocus}
-      style="position: relative; overflow-anchor: none"
+      style="position: relative; overflow-anchor: none; contain: size layout style"
       style:height="{Math.max(loaded ? total : 10, 1) * ROW_H}px"
     >
       <div style="position: absolute; inset: 0 0 auto">
@@ -778,12 +809,6 @@
     position: sticky; top: var(--topbar-h); z-index: 21;
     margin-bottom: var(--s2);
     background: transparent;
-    transition: background-color var(--d2) var(--ease);
-  }
-  .history-block.stuck {
-    background: var(--tint-strip);
-    -webkit-backdrop-filter: var(--frost-strip);
-            backdrop-filter: var(--frost-strip);
   }
   .history-tools {
     display: flex; align-items: center; gap: var(--s4);
@@ -862,7 +887,7 @@
      what the windowing above depends on, and it is why a day is opened with a
      rule drawn INSIDE the first row's own box rather than with a header row.
      ===================================================================== */
-  .hi-row { position: relative; height: var(--row-h); }
+  .hi-row { position: relative; height: var(--row-h); contain: layout style; }
   /* The shared skeleton row reads `--cols` and `--tl-gap`, which are the track
      table's names for the two things this list already computes. Pointing them
      at this list's values is the whole adaptation. */

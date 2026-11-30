@@ -165,16 +165,26 @@
     }
   }
 
-  const sortedTracks = $derived.by(() => {
+  // A known local MOV carries occurrence tokens with its rows. A new
+  // authoritative array cannot inherit that proof merely by matching URIs.
+  const baseKeys = $derived(
+    reorderSession?.rows === tracks ? reorderSession.tokens : occurrenceKeys(tracks),
+  );
+
+  const sorted = $derived.by(() => {
     // No sort is the common case and the list can be thousands long; the
     // comparator below would run and decide nothing.
-    if (sortState.key === null || (sortState.key === "order" && sortState.direction === "asc")) return tracks;
+    if (sortState.key === null || (sortState.key === "order" && sortState.direction === "asc")) {
+      return { tracks, order: null };
+    }
     // Reverse the stored sequence directly: sorting decorated rows here costs
     // O(n log n) comparisons and O(n) transient objects for a pure reversal.
-    if (sortState.key === "order") return tracks.slice().reverse();
+    if (sortState.key === "order") {
+      return { tracks: tracks.slice().reverse(), order: "reverse" };
+    }
     const sortKey = sortState.key;
     const direction = sortState.direction === "asc" ? 1 : -1;
-    return tracks
+    const decorated = tracks
       .map((track, originalIndex) => ({
         track,
         originalIndex,
@@ -200,26 +210,21 @@
         // Explicit original-index tiebreaking keeps equal/missing metadata
         // stable even on runtimes whose Array#sort implementation changes.
         return comparison || left.originalIndex - right.originalIndex;
-      })
-      .map(({ track }) => track);
-  });
-  const sortedTrackKeys = $derived.by(() => {
-    // A known local MOV carries occurrence tokens with its rows. A new
-    // authoritative array cannot inherit that proof merely by matching URIs.
-    const tokens = reorderSession?.rows === tracks
-      ? reorderSession.tokens : occurrenceKeys(tracks);
-    const byTrack = new Map();
-    for (let i = 0; i < tracks.length; i++) {
-      const keys = byTrack.get(tracks[i]) ?? [];
-      keys.push(tokens[i]);
-      byTrack.set(tracks[i], keys);
+      });
+    const len = decorated.length;
+    const outTracks = new Array(len);
+    const order = new Array(len);
+    for (let i = 0; i < len; i++) {
+      outTracks[i] = decorated[i].track;
+      order[i] = decorated[i].originalIndex;
     }
-    const seen = new Map();
-    return sortedTracks.map((track) => {
-      const occurrence = seen.get(track) ?? 0;
-      seen.set(track, occurrence + 1);
-      return byTrack.get(track)[occurrence];
-    });
+    return { tracks: outTracks, order };
+  });
+  const sortedTracks = $derived(sorted.tracks);
+  const sortedTrackKeys = $derived.by(() => {
+    if (sorted.order === null) return baseKeys;
+    if (sorted.order === "reverse") return baseKeys.slice().reverse();
+    return sorted.order.map((i) => baseKeys[i]);
   });
 
   /**
@@ -731,13 +736,11 @@
    * The view knows the source playlist; the engine only receives track URIs and
    * cannot infer which followed playlist they came from.
    */
-  function playQueue(queue, index, options = undefined) {
+  function playQueue(_queue, index, options = undefined) {
     const sourceId = pl?.id;
     const epoch = sessionEpoch();
     // Navigation cannot retarget a successful play; an account change fences it.
-    const command = options?.automaticStart
-      ? api.playQueue(queue, index, `playlist:${sourceId ?? ""}`, options)
-      : rowQueue.play(index);
+    const command = rowQueue.play(index, options);
     return command.then((played) => {
       if (played === false || !sourceId || epoch !== sessionEpoch()) return;
       promotePlaylist(sourceId, { played: true });

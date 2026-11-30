@@ -1,6 +1,6 @@
 <script>
   import { untrack } from "svelte";
-  import { coverUrl } from "../lib/state.svelte.js";
+  import { coverUrl, isCoverProtocolUrl } from "../lib/state.svelte.js";
   import { identityTone } from "../lib/covertone.svelte.js";
 
   /**
@@ -92,6 +92,26 @@
     tier === "mosaic" ? pool.some((u) => failed[u]) : !!failed[primary],
   );
 
+  /** Share Blink's CORS MemoryCache entry with covertone and Ambient for
+      cover-protocol and same-origin URLs without breaking external URLs in
+      the dev harness that do not send CORS headers. */
+  function imageCrossOrigin(resolved) {
+    if (!resolved) return undefined;
+    if (isCoverProtocolUrl(resolved)) return "anonymous";
+    try {
+      if (typeof location !== "undefined" && new URL(resolved, location.href).origin === location.origin) {
+        return "anonymous";
+      }
+    } catch {
+      // Unparseable URL: omit crossorigin rather than breaking the image load.
+    }
+    return undefined;
+  }
+
+  const singleSize = $derived(fill || natural ? 0 : size);
+  const mosaicCellSize = $derived(fill || natural ? 0 : Math.round(size / 2));
+  const primarySrc = $derived(primary ? coverUrl(primary, singleSize) : "");
+
   /** Preserve the outgoing image while the browser decodes its replacement. */
   function bindArt(node, url) {
     let gate = null;
@@ -135,10 +155,11 @@
          explicit dimensions — nothing can reflow around a late decode. -->
     {#if tier === "mosaic"}
       {#each pool as url (url)}
-        <img use:bindArt={url} class:fresh={!shown[url]} src={coverUrl(url)} alt="" width={Math.round(size / 2)} height={Math.round(size / 2)} draggable="false" loading="lazy" decoding="async" />
+        {@const cellSrc = coverUrl(url, mosaicCellSize)}
+        <img use:bindArt={url} class:fresh={!shown[url]} src={cellSrc} crossorigin={imageCrossOrigin(cellSrc)} alt="" width={Math.round(size / 2)} height={Math.round(size / 2)} draggable="false" loading="lazy" decoding="async" />
       {/each}
     {:else}
-      <img use:bindArt={primary} class:fresh={!shown[primary]} src={coverUrl(primary)} alt={name} width={size} height={size} draggable="false" loading="lazy" decoding="async" />
+      <img use:bindArt={primary} class:fresh={!shown[primary]} src={primarySrc} crossorigin={imageCrossOrigin(primarySrc)} alt={name} width={size} height={size} draggable="false" loading="lazy" decoding="async" />
     {/if}
   </span>
 {:else}

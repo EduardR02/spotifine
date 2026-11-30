@@ -108,7 +108,7 @@ pub(crate) trait Host: Sync {
     fn exclusions(&self, context: &str) -> impl Future<Output = Result<Vec<String>, String>> + Send;
     fn pause_engine(&self) -> impl Future<Output = Result<(), String>> + Send;
     fn local(&self, action: Action) -> impl Future<Output = Result<(), String>> + Send;
-    fn playlist_row(&self, selection: &PlaylistRows<Vec<Track>>, index: usize, context: &str, output: &str)
+    fn playlist_row(&self, selection: &PlaylistRows<Vec<Track>>, index: usize, context: &str, output: &str, automatic_start: bool)
         -> impl Future<Output = Result<Option<QueueReceipt>, String>> + Send;
     fn local_state(&self) -> PlaybackState;
     /// Shows the engine's own state, rows included.
@@ -236,7 +236,7 @@ impl Remote {
         Self {
             anchor: state.current_index,
             engine_revision: state.queue_revision,
-            plan: state.upcoming.clone(),
+            plan: state.upcoming.to_vec(),
             state,
             mode: Mode::Prepared,
             consumed: HashSet::new(),
@@ -347,8 +347,8 @@ impl Remote {
     }
 
     fn set_order(&mut self, order: Vec<usize>) {
-        if self.state.upcoming != order {
-            self.state.upcoming = order;
+        if *self.state.upcoming != *order {
+            self.state.upcoming = order.into();
             self.state.order_revision = next_revision(self.state.order_revision);
         }
     }
@@ -448,6 +448,12 @@ impl PlaybackRouter {
 
     pub fn is_remote(&self) -> bool { self.core.remote.lock().is_some() }
 
+    /// Fast lock-free guard for the state consumer: true only when a remote
+    /// output lost the local engine and is waiting for recovery.
+    pub fn awaits_engine_recovery(&self) -> bool {
+        self.core.awaits_engine_recovery.load(Ordering::Acquire)
+    }
+
     /// Monotonic counter bumped on remote session transitions and publishes so
     /// the local state consumer never omits `queue`/`upcoming` after handback.
     pub fn remote_generation(&self) -> u64 { self.core.remote_generation.load(Ordering::Relaxed) }
@@ -490,9 +496,16 @@ impl PlaybackRouter {
     }
 
     pub async fn play_playlist_row(
-        &self, app: &AppHandle, selection: PlaylistRows<Vec<Track>>, index: usize, context: String,
+        &self,
+        app: &AppHandle,
+        selection: PlaylistRows<Vec<Track>>,
+        index: usize,
+        context: String,
+        automatic_start: bool,
     ) -> Result<Option<PlayedPlaylistRow>, String> {
-        self.core.play_playlist_row(&self.host(app), &selection, index, &context).await
+        self.core
+            .play_playlist_row(&self.host(app), &selection, index, &context, automatic_start)
+            .await
     }
 
     /// Re-read the engine's authoritative order after eligibility metadata
@@ -523,6 +536,10 @@ struct Core {
     /// Bumped whenever remote output publishes or transitions so the local
     /// consumer resets its delta cache on remote->local handback.
     remote_generation: AtomicU64,
+    /// Mirrors `remote.as_ref().is_some_and(|r| r.engine_recovery)` so
+    /// `consume_states` skips cloning `PlaybackState` and sending
+    /// `LifecycleHook::EngineRecovered` on every ready frame in normal play.
+    awaits_engine_recovery: AtomicBool,
 }
 
 impl Default for Core {
@@ -531,6 +548,7 @@ impl Default for Core {
             operation: AsyncMutex::new(()), remote: Mutex::new(None), changed: Notify::new(),
             visible: AtomicBool::new(true), enabled: AtomicBool::new(true),
             remote_generation: AtomicU64::new(0),
+            awaits_engine_recovery: AtomicBool::new(false),
         }
     }
 }
@@ -622,15 +640,19 @@ impl Core {
             remote.engine_recovery = false;
             remote.recovery_ready = false;
         }
+        self.awaits_engine_recovery.store(false, Ordering::Release);
         self.report_error(host, error);
     }
 
     fn engine_disconnected<H: Host>(&self, host: &H, error: &str) {
+        let mut awaits = false;
         if let Some(remote) = self.remote.lock().as_mut() {
             remote.engine_recovery |= remote.polling || remote.kind() == Kind::Prepared;
             remote.polling = false;
             remote.recovery_ready = false;
+            awaits = remote.engine_recovery;
         }
+        self.awaits_engine_recovery.store(awaits, Ordering::Release);
         self.report_error(host, error);
     }
 
@@ -711,6 +733,7 @@ impl Core {
             remote.recovery_ready = false;
             remote.state.error.clear();
         }
+        self.awaits_engine_recovery.store(false, Ordering::Release);
         self.publish_changed(host);
         Ok(())
     }
@@ -815,6 +838,7 @@ impl Core {
             remote.polling = true;
         }
         *self.remote.lock() = Some(remote);
+        self.awaits_engine_recovery.store(false, Ordering::Release);
         self.publish(host);
         match current {
             Some(current) if was_playing => self.start(host, current, position_ms).await,
@@ -829,6 +853,7 @@ impl Core {
         let needs_pause = kind != Kind::Prepared || self.remote.lock().as_ref().is_some_and(|remote| remote.pause_dirty || remote.start_intent.is_some());
         let stopped = if needs_pause { self.command(host, Method::PUT, "pause", &[], None).await } else { Ok(()) };
         let Some(remote) = self.remote.lock().take() else { return Ok(()); };
+        self.awaits_engine_recovery.store(false, Ordering::Release);
         self.remote_generation.fetch_add(1, Ordering::Relaxed);
         self.changed.notify_one();
         // Resume here where the device was only if it played the engine's
@@ -922,7 +947,12 @@ impl Core {
     }
 
     async fn play_playlist_row<H: Host>(
-        &self, host: &H, selection: &PlaylistRows<Vec<Track>>, index: usize, context: &str,
+        &self,
+        host: &H,
+        selection: &PlaylistRows<Vec<Track>>,
+        index: usize,
+        context: &str,
+        automatic_start: bool,
     ) -> Result<Option<PlayedPlaylistRow>, String> {
         let _operation = self.operation.lock().await;
         self.prepare_operation(host).await?;
@@ -947,7 +977,12 @@ impl Core {
                 }
             }
             let output = target.as_ref().map_or("", |(_, id)| id.as_str());
-            let Some(receipt) = host.playlist_row(selection, index, context, output).await? else { return Ok(None); };
+            let Some(receipt) = host
+                .playlist_row(selection, index, context, output, automatic_start)
+                .await?
+            else {
+                return Ok(None);
+            };
             let queue_revision = if target.is_some() {
                 let view = host.engine(None).await?;
                 if !view.state.as_ref().is_some_and(|state| state.queue_revision == receipt.revision) {
@@ -2130,9 +2165,15 @@ impl Host for AppHost<'_> {
     async fn pause_engine(&self) -> Result<(), String> { self.client.pause().await }
 
     async fn local(&self, action: Action) -> Result<(), String> { run_local(self.client, action).await }
-    async fn playlist_row(&self, selection: &PlaylistRows<Vec<Track>>, index: usize, context: &str, output: &str)
-        -> Result<Option<QueueReceipt>, String> {
-        self.client.play_playlist_row(selection, index, context, output).await
+    async fn playlist_row(
+        &self,
+        selection: &PlaylistRows<Vec<Track>>,
+        index: usize,
+        context: &str,
+        output: &str,
+        automatic_start: bool,
+    ) -> Result<Option<QueueReceipt>, String> {
+        self.client.play_playlist_row(selection, index, context, output, automatic_start).await
     }
 
     fn local_state(&self) -> PlaybackState {
@@ -2298,7 +2339,7 @@ mod tests {
         }
         fn state(&self) -> PlaybackState {
             PlaybackState { queue: self.rows.as_slice().into(), current_index: self.current, queue_revision: self.revision, repeat: self.repeat.clone(),
-                upcoming: self.upcoming(), playing: self.playing, position_ms: self.position_ms, auth_state: "ready".into(), ready: true,
+                upcoming: self.upcoming().into(), playing: self.playing, position_ms: self.position_ms, auth_state: "ready".into(), ready: true,
                 current_uri: self.current.map(|row| self.rows[row].uri.clone()).unwrap_or_default(), duration_ms: 100_000, volume: self.volume, ..PlaybackState::default() }
         }
         fn apply(&mut self, op: Option<EngineOp<'_>>) -> EngineView {
@@ -2380,8 +2421,14 @@ mod tests {
         async fn exclusions(&self, _context: &str) -> Result<Vec<String>, String> { Ok(self.engine.lock().excluded.iter().cloned().collect()) }
         async fn pause_engine(&self) -> Result<(), String> { self.engine.lock().playing = false; Ok(()) }
         async fn local(&self, _action: Action) -> Result<(), String> { Ok(()) }
-        async fn playlist_row(&self, selection: &PlaylistRows<Vec<Track>>, index: usize, _: &str, output: &str)
-            -> Result<Option<QueueReceipt>, String> {
+        async fn playlist_row(
+            &self,
+            selection: &PlaylistRows<Vec<Track>>,
+            index: usize,
+            _: &str,
+            output: &str,
+            _: bool,
+        ) -> Result<Option<QueueReceipt>, String> {
             let mut engine = self.engine.lock();
             match selection {
                 PlaylistRows::Rows(rows) => { engine.rows = rows.clone(); engine.revision += 1; }
@@ -2780,7 +2827,7 @@ mod tests {
             let state = core.snapshot().unwrap();
             assert_eq!(state.current_uri, "spotify:track:t0");
             assert_eq!(state.playing, !paused);
-            assert_eq!(state.upcoming, [2]);
+            assert_eq!(state.upcoming.as_ref(), [2]);
             if paused {
                 assert_eq!(state.position_ms, 4321);
                 assert!(host.spotify.lock().writes().is_empty());
@@ -2919,7 +2966,7 @@ mod tests {
         host.spotify.lock().log.clear();
         core.run(&host, Action::Move(2, 1)).await.unwrap();
         assert!(host.spotify.lock().writes().is_empty());
-        assert_eq!(core.snapshot().unwrap().upcoming, [1, 2]);
+        assert_eq!(core.snapshot().unwrap().upcoming.as_ref(), [1, 2]);
         remote(&core, |remote| remote.state.error = "old failure".into());
         core.run(&host, Action::Play).await.unwrap();
         let play = host.spotify.lock().last_play().unwrap();
@@ -3106,7 +3153,7 @@ mod tests {
             if !staged { host.spotify.lock().player = Some(reading("spotify:track:t0", true, 4321)); }
             core.engine_recovered(&host, &host.local_state()).await;
             let state = core.snapshot().unwrap();
-            assert_eq!(state.upcoming, [2]);
+            assert_eq!(state.upcoming.as_ref(), [2]);
             assert!(!host.engine.lock().playing);
             if staged {
                 assert!(!state.playing);
@@ -3137,16 +3184,22 @@ mod tests {
                 let mut state = view.state.take().unwrap_or_else(|| self.base.local_state());
                 state.shuffle = true;
                 view.upcoming = [2, 1].into_iter().filter(|row| Some(*row) != state.current_index).collect();
-                state.upcoming = view.upcoming.clone();
+                state.upcoming = view.upcoming.as_slice().into();
                 view.state = Some(state);
                 Ok(view)
             }
             async fn exclusions(&self, context: &str) -> Result<Vec<String>, String> { self.base.exclusions(context).await }
             async fn pause_engine(&self) -> Result<(), String> { self.base.pause_engine().await }
             async fn local(&self, action: Action) -> Result<(), String> { self.base.local(action).await }
-            async fn playlist_row(&self, selection: &PlaylistRows<Vec<Track>>, index: usize, context: &str, output: &str)
-                -> Result<Option<QueueReceipt>, String> {
-                self.base.playlist_row(selection, index, context, output).await
+            async fn playlist_row(
+                &self,
+                selection: &PlaylistRows<Vec<Track>>,
+                index: usize,
+                context: &str,
+                output: &str,
+                automatic_start: bool,
+            ) -> Result<Option<QueueReceipt>, String> {
+                self.base.playlist_row(selection, index, context, output, automatic_start).await
             }
             fn local_state(&self) -> PlaybackState { self.base.local_state() }
             fn publish_local(&self) { self.base.publish_local(); }
@@ -3161,7 +3214,7 @@ mod tests {
         let host = RedrawHost { base };
         core.engine_recovered(&host, &host.local_state()).await;
         let state = core.snapshot().unwrap();
-        assert_eq!(state.upcoming, [2, 1]);
+        assert_eq!(state.upcoming.as_ref(), [2, 1]);
         let play = host.base.spotify.lock().last_play().unwrap();
         assert_eq!(uris(&play), ["spotify:track:t0", "spotify:track:t2", "spotify:track:t1"]);
         assert_eq!(play["position_ms"], 4321);
@@ -3234,15 +3287,15 @@ mod tests {
     async fn playlist_row_restarts_the_remote_window_and_refuses_a_foreign_queue() {
         let (core, host) = owned(3).await;
         let rows = PlaylistRows::Rows(vec![track("dup"), track("other"), track("dup")]);
-        let first = core.play_playlist_row(&host, &rows, 0, "playlist:p").await.unwrap().unwrap();
+        let first = core.play_playlist_row(&host, &rows, 0, "playlist:p", false).await.unwrap().unwrap();
         let reuse = PlaylistRows::Reuse(first.receipt);
-        let second = core.play_playlist_row(&host, &reuse, 2, "playlist:p").await.unwrap().unwrap();
+        let second = core.play_playlist_row(&host, &reuse, 2, "playlist:p", false).await.unwrap().unwrap();
         assert_eq!(first.queue_revision, second.queue_revision);
         assert_eq!(host.engine.lock().current, Some(2));
         assert!(!host.engine.lock().playing);
         assert_eq!(core.snapshot().unwrap().current_index, Some(2));
         remote(&core, |remote| remote.mode = Mode::Foreign);
-        assert!(core.play_playlist_row(&host, &reuse, 1, "playlist:p").await.unwrap().is_none());
+        assert!(core.play_playlist_row(&host, &reuse, 1, "playlist:p", false).await.unwrap().is_none());
         assert_eq!(host.engine.lock().current, Some(2));
     }
 
@@ -3279,7 +3332,7 @@ mod tests {
         let play = spotify.last_play().unwrap();
         assert_eq!(play, json!({"uris": ["spotify:track:t0", "spotify:track:t1", "spotify:track:t2"], "offset": {"position": 0}, "position_ms": 4321}));
         assert!(host.engine.lock().ops.is_empty(), "the engine queue is not touched by a handover");
-        assert_eq!(remote(&core, |remote| remote.state.upcoming.clone()), [1, 2]);
+        assert_eq!(remote(&core, |remote| remote.state.upcoming.to_vec()), [1, 2]);
     }
 
     #[tokio::test]
@@ -3317,7 +3370,7 @@ mod tests {
         let play = host.spotify.lock().last_play().expect("the short window is extended with the addition");
         assert_eq!(uris(&play), ["spotify:track:t0", "spotify:track:t1", "spotify:track:added"]);
         assert!(play["position_ms"].as_u64().unwrap() >= 6000, "resumes where the song was, not from 0");
-        assert_eq!(remote(&core, |remote| remote.state.upcoming.clone()), [1, 2]);
+        assert_eq!(remote(&core, |remote| remote.state.upcoming.to_vec()), [1, 2]);
 
         // A long window already holds enough: the addition waits for its turn.
         let (core, host) = owned(30).await;
@@ -3435,7 +3488,7 @@ mod tests {
         remote(&core, |remote| {
             assert_eq!(remote.kind(), Kind::Foreign);
             assert_eq!(remote.state.current_uri, "spotify:track:podcast");
-            assert_eq!(remote.state.upcoming, [1]);
+            assert_eq!(remote.state.upcoming.as_ref(), [1]);
             assert!(remote.state.queue_revision <= MAX_REVISION);
         });
         assert!(host.engine.lock().ops.is_empty());
@@ -3549,7 +3602,7 @@ mod tests {
         assert_eq!(remote.state.queue[0].artist_names, vec!["Publisher"]);
         assert_eq!(remote.state.queue[0].cover_url, "cover");
         assert_eq!(remote.state.duration_ms, 500000);
-        assert_eq!(remote.state.upcoming, [1, 2]);
+        assert_eq!(remote.state.upcoming.as_ref(), [1, 2]);
         assert_eq!(remote.state.queue_revision, 8);
         remote.show_foreign(None, &[]);
         assert_eq!(remote.state.current_index, None);

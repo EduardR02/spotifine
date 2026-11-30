@@ -41,7 +41,7 @@ fn restore_main_window(app: &tauri::AppHandle) {
 /// Treats the OS registration as authoritative without mutating it. In
 /// particular, disabling this app in Windows Startup Apps must not be undone
 /// by the next launch. Only `set_launch_at_login` changes the registration.
-fn reconcile_autostart_preference(app: &tauri::AppHandle, settings: &mut app::AppSettings) {
+fn reconcile_autostart_preference(app: &tauri::AppHandle) {
     let actual = match autostart::is_enabled(app) {
         Ok(actual) => actual,
         Err(error) => {
@@ -51,10 +51,9 @@ fn reconcile_autostart_preference(app: &tauri::AppHandle, settings: &mut app::Ap
             return;
         }
     };
-    if settings.launch_at_login == actual {
+    if load_app_settings().launch_at_login == actual {
         return;
     }
-    settings.launch_at_login = actual;
     if let Err(error) = update_app_settings(|settings| settings.launch_at_login = actual) {
         log::warn(&format!(
             "could not persist launch-at-login registration state: {error}"
@@ -277,8 +276,21 @@ pub fn run() {
             commands(invoke)
         })
         .setup(|app| {
-            let mut startup_settings = load_app_settings();
-            reconcile_autostart_preference(app.handle(), &mut startup_settings);
+            let startup_settings = load_app_settings();
+
+            // Spawn the playback engine immediately after reading settings so
+            // it boots and authenticates in parallel with window creation and
+            // disk cache loading. The state consumer's subscription predates
+            // the child, so it hears the engine's own startup state directly.
+            let (client, lines) = EngineClient::start();
+            app.manage(client.clone());
+
+            // Check OS launch-at-login registration off the UI thread.
+            let autostart_app = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                reconcile_autostart_preference(&autostart_app);
+            });
+
             #[cfg(windows)]
             let tray_ready = tray::setup(app.handle(), startup_settings.minimize_to_tray);
             if let Some(window) = app.get_webview_window("main") {
@@ -320,22 +332,43 @@ pub fn run() {
                 log::warn("could not find the main window at startup");
             }
 
-            // The last signed-in account's library is on screen from the first
-            // paint, offline included; the session confirms or replaces it.
+            // Keep ONLY `playlist_list.json` synchronous for first paint;
+            // `playlist_membership.json` and `tracks/index.json` load
+            // asynchronously via `spawn_blocking` in parallel with engine boot.
             let mut state = AppState::new(data_dir());
-            state.select_last_account();
+            let startup_account = state.select_last_account_list_only();
             app.manage(Mutex::new(state));
+            if let Some((account, expected_generation, dir, gate)) = startup_account {
+                let load_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    struct GateGuard(Arc<tokio::sync::watch::Sender<bool>>);
+                    impl Drop for GateGuard {
+                        fn drop(&mut self) {
+                            self.0.send_replace(true);
+                        }
+                    }
+                    let _guard = GateGuard(gate);
+                    let loaded = tokio::task::spawn_blocking(move || {
+                        (app::load_membership(&dir), app::load_tracks_index(&dir))
+                    })
+                    .await;
+                    if let Ok((memberships, tracks_index)) = loaded {
+                        let managed = load_app.state::<Mutex<AppState>>();
+                        let mut guard = managed.lock();
+                        if guard.account_generation == expected_generation && guard.me_id == account {
+                            guard.memberships = memberships;
+                            guard.tracks_index = tracks_index;
+                        }
+                    }
+                });
+            }
+
             if let Some(window) = app.get_webview_window("main") {
                 report_window_state(window);
             }
             let personal = personal_api::PersonalApi::new().map_err(std::io::Error::other)?;
             app.manage(personal.clone());
 
-            // Spawn the playback engine and keep it alive across crashes. The
-            // state consumer's subscription predates the child, so it hears
-            // the engine's own startup state rather than asking for one.
-            let (client, lines) = EngineClient::start();
-            app.manage(client.clone());
             let router = playback_router::PlaybackRouter::new(client.clone(), personal, startup_settings.devices_enabled);
             app.manage(router.clone());
             let output_app = app.handle().clone();

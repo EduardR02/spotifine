@@ -5,10 +5,9 @@
    * Pointer-driven slider for seek and volume. Holds a local value while
    * dragging; callers choose live drag updates or a release-only commit.
    *
-   * The fill is driven by `--p` (0..1) and animated with `transform: scaleX`
-   * rather than `width: %`. Width would force layout and paint on every
-   * playhead tick, forever, which is exactly the cost this app exists to
-   * avoid; a transform stays on the compositor.
+   * During steady playback the seek fill and lit head run via compositor-only
+   * WAAPI animations (`motion`), eliminating main-thread style/paint churn on
+   * every tick; paused, dragged, and volume/speed sliders use `--p` transforms.
    */
   let {
     min = 0,
@@ -23,15 +22,26 @@
     formatValue = null,
     gestureKey = null,
     onDragCancel = null,
+    motion = null,
   } = $props();
 
+  const WAAPI_DRIFT_MS = 150;
+
   let track = $state(null);
+  let fillEl = $state(null);
+  let litEl = $state(null);
+  let knobEl = $state(null);
   let trackGeometry = null;
   let trackWidth = $state(0);
   let drag = $state(null);
   let hover = $state(null);
+  let focused = $state(false);
   let pointerId = null;
   let dragIdentity = null;
+  let fillAnim = null;
+  let litAnim = null;
+  let knobAnim = null;
+  let animRun = null;
   /**
    * Whether the slider was last focused by a pointer rather than by the
    * keyboard. `:focus-visible` is not enough on its own here: `onPointerDown`
@@ -50,6 +60,107 @@
   );
   const valueText = $derived(formatValue ? formatValue(display) : null);
   const tooltipId = $derived(`${kind}-slider-tooltip`);
+  const waapiEnabled = $derived(
+    kind === "seek" && Boolean(motion?.active) && drag === null && max > min && trackWidth > 0,
+  );
+
+  function stopKnobMotion() {
+    knobAnim?.cancel();
+    knobAnim = null;
+  }
+
+  function stopMotion() {
+    fillAnim?.cancel();
+    litAnim?.cancel();
+    knobAnim?.cancel();
+    fillAnim = litAnim = knobAnim = animRun = null;
+  }
+
+  function startKnobMotion() {
+    stopKnobMotion();
+    const run = animRun;
+    if (!run || !knobEl || typeof knobEl.animate !== "function") return;
+    const elapsedWall = Math.max(0, performance.now() - run.startedAt);
+    const currentMs = Math.min(run.max, run.startMs + elapsedWall * run.speed);
+    const span = run.max - run.min;
+    const startP = span > 0 ? Math.min(1, Math.max(0, (currentMs - run.min) / span)) : 0;
+    const remainingWall = Math.max(0, (run.max - currentMs) / run.speed);
+    if (remainingWall <= 0) {
+      knobEl.style.setProperty("--p", "1");
+      return;
+    }
+    const startPx = startP * run.width;
+    knobAnim = knobEl.animate(
+      [
+        { transform: `translate3d(${startPx}px, 0, 0)` },
+        { transform: `translate3d(${run.width}px, 0, 0)` },
+      ],
+      { duration: remainingWall, easing: "linear", fill: "forwards" },
+    );
+  }
+
+  $effect(() => {
+    const active = waapiEnabled;
+    const fill = fillEl;
+    const lit = litEl;
+    const width = trackWidth;
+    const lo = min;
+    const hi = max;
+    const speedRaw = Number(motion?.speed);
+    const speed = Number.isFinite(speedRaw) && speedRaw > 0 ? speedRaw : 1;
+    const syncEpoch = motion?.syncEpoch ?? 0;
+    void motion?.heartbeat;
+    const getPosition = motion?.getPosition;
+    if (!active || !fill || !lit || typeof fill.animate !== "function" || typeof lit.animate !== "function") {
+      stopMotion();
+      return;
+    }
+    const actualMs = Math.min(hi, Math.max(lo, getPosition ? getPosition() : untrack(() => value)));
+    const now = performance.now();
+    if (
+      animRun &&
+      animRun.syncEpoch === syncEpoch &&
+      animRun.min === lo &&
+      animRun.max === hi &&
+      animRun.width === width &&
+      animRun.speed === speed
+    ) {
+      const projectedMs = Math.min(hi, animRun.startMs + Math.max(0, now - animRun.startedAt) * speed);
+      if (Math.abs(projectedMs - actualMs) <= WAAPI_DRIFT_MS) return;
+    }
+    stopMotion();
+    const span = hi - lo;
+    const startP = span > 0 ? Math.min(1, Math.max(0, (actualMs - lo) / span)) : 0;
+    const remainingWall = Math.max(0, (hi - actualMs) / speed);
+    if (remainingWall <= 0) {
+      fill.style.setProperty("--p", "1");
+      lit.style.setProperty("--p", "1");
+      return;
+    }
+    const startPx = startP * width;
+    const timing = { duration: remainingWall, easing: "linear", fill: "forwards" };
+    fillAnim = fill.animate(
+      [{ transform: `scale3d(${startP}, 1, 1)` }, { transform: "scale3d(1, 1, 1)" }],
+      timing,
+    );
+    litAnim = lit.animate(
+      [
+        { transform: `translate3d(${startPx}px, 0, 0)` },
+        { transform: `translate3d(${width}px, 0, 0)` },
+      ],
+      timing,
+    );
+    animRun = { startedAt: now, startMs: actualMs, min: lo, max: hi, width, speed, syncEpoch };
+    if (untrack(() => hover !== null || focused)) startKnobMotion();
+  });
+
+  $effect(() => () => stopMotion());
+
+  $effect(() => {
+    const showKnob = waapiEnabled && (hover !== null || focused);
+    if (showKnob) startKnobMotion();
+    else stopKnobMotion();
+  });
 
   function refreshGeometry(element = track) {
     if (!element) {
@@ -119,6 +230,7 @@
   function onPointerDown(e) {
     if (pointerId !== null || e.button !== 0 || !e.isPrimary) return;
     e.preventDefault();
+    stopMotion();
     refreshGeometry();
     pointerFocus = true;
     track.focus({ preventScroll: true });
@@ -168,14 +280,15 @@
     // A key means this is keyboard navigation, so the ring belongs.
     pointerFocus = false;
     if ((e.ctrlKey || e.metaKey || e.altKey) && e.key.startsWith("Arrow")) return;
+    const current = drag !== null ? drag : (motion?.getPosition ? motion.getPosition() : value);
     const span = max - min;
     const small = step ?? Math.max(1, span / 20);
     const big = span / 5;
     let next = null;
-    if (e.key === "ArrowRight" || e.key === "ArrowUp") next = display + small;
-    else if (e.key === "ArrowLeft" || e.key === "ArrowDown") next = display - small;
-    else if (e.key === "PageUp") next = display + big;
-    else if (e.key === "PageDown") next = display - big;
+    if (e.key === "ArrowRight" || e.key === "ArrowUp") next = current + small;
+    else if (e.key === "ArrowLeft" || e.key === "ArrowDown") next = current - small;
+    else if (e.key === "PageUp") next = current + big;
+    else if (e.key === "PageDown") next = current - big;
     else if (e.key === "Home") next = min;
     else if (e.key === "End") next = max;
     if (next !== null) {
@@ -196,7 +309,7 @@
   aria-valuemax={max}
   aria-valuenow={Math.round(display)}
   aria-valuetext={valueText}
-  aria-describedby={kind === "seek" ? tooltipId : undefined}
+  aria-describedby={kind === "seek" && hover !== null ? tooltipId : undefined}
   bind:this={track}
   onpointerdown={onPointerDown}
   onpointermove={onPointerMove}
@@ -206,22 +319,27 @@
   onpointercancel={onPointerCancel}
   onlostpointercapture={onPointerCancel}
   onkeydown={onKeyDown}
-  onblur={() => (pointerFocus = false)}
+  onfocus={() => (focused = true)}
+  onblur={() => {
+    pointerFocus = false;
+    focused = false;
+  }}
 >
   {#if kind === "vol"}
     <span class="vol-rail"><span class="vol-fill" style:--p={p}></span></span>
   {:else}
-    <span class="rail"><span class="rail-fill" style:--p={p}></span><span class="rail-lit" style:--p={p}></span></span>
-    <span class="rail-knob" style:--p={p}></span>
-    <span
-      id={tooltipId}
-      class="seek-tip glass-overlay"
-      class:visible={hover !== null}
-      style:--tip-x="{hoverP * 100}%"
-      role="tooltip"
-    >
-      {formatValue ? formatValue(hover ?? display) : Math.round(hover ?? display)}
-    </span>
+    <span class="rail"><span class="rail-fill" bind:this={fillEl} style:--p={waapiEnabled ? null : p}></span><span class="rail-lit" bind:this={litEl} style:--p={waapiEnabled ? null : p}></span></span>
+    <span class="rail-knob" bind:this={knobEl} style:--p={waapiEnabled ? null : p}></span>
+    {#if hover !== null}
+      <span
+        id={tooltipId}
+        class="seek-tip glass-overlay visible"
+        style:--tip-x="{hoverP * 100}%"
+        role="tooltip"
+      >
+        {formatValue ? formatValue(hover) : Math.round(hover)}
+      </span>
+    {/if}
   {/if}
 </span>
 

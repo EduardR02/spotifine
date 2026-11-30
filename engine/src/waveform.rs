@@ -4,17 +4,19 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use librespot_audio::{AudioDecrypt, AudioFile, KeySource, StreamLoaderController};
 use librespot_core::{FileId, Session, SpotifyId, SpotifyUri, cache::Cache};
 use librespot_metadata::audio::{AudioFileFormat, AudioFiles, AudioItem};
-use librespot_playback::decoder::{AudioDecoder, SymphoniaDecoder};
 use spotifine_common::atomic::replace_file_atomically;
 use spotifine_common::protocol::TrackWaveform;
-use symphonia::core::io::MediaSource;
+use symphonia::core::audio::{AudioBufferRef, SampleBuffer, Signal};
+use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use tokio::sync::{Semaphore, mpsc};
 
@@ -142,10 +144,33 @@ impl ArtifactIdentity {
     }
 }
 
+/// Metadata for a verified `.wfm` artifact kept in memory so warm lookups send
+/// only the ~110-byte file key over IPC instead of megabytes of base64 JSON.
+#[derive(Clone)]
+struct CachedWaveform {
+    duration_ms: u32,
+    interval_ms: u16,
+    bin_count: u32,
+    file_id: Arc<str>,
+}
+
+impl CachedWaveform {
+    fn to_track_waveform(&self, track_id: String) -> TrackWaveform {
+        TrackWaveform {
+            track_id,
+            duration_ms: self.duration_ms,
+            interval_ms: self.interval_ms,
+            bin_count: self.bin_count,
+            peaks_base64: String::new(),
+            file_id: Some(self.file_id.to_string()),
+        }
+    }
+}
+
 /// A finished response and the artifact it was read from.
 struct CachedResponse {
     identity: ArtifactIdentity,
-    response: TrackWaveform,
+    waveform: CachedWaveform,
 }
 
 /// Finished responses for the audio files most recently asked for.
@@ -185,12 +210,12 @@ impl ResponseCache {
         file_id: FileId,
         duration_ms: u32,
         identity: ArtifactIdentity,
-        response: TrackWaveform,
+        waveform: CachedWaveform,
     ) {
         let key = (file_id, duration_ms);
         if self
             .responses
-            .insert(key, CachedResponse { identity, response })
+            .insert(key, CachedResponse { identity, waveform })
             .is_none()
         {
             self.order.push_back(key);
@@ -203,49 +228,142 @@ impl ResponseCache {
     }
 }
 
-/// The finished response for this artifact, as long as the artifact is still
-/// the one it was built from.
-///
-/// A hit skips the artifact read, the checksum, the bin walk and the encode, so
-/// it has to answer for the file that is on disk *now* rather than the one that
-/// was there when it was filed. A mismatch — a rewritten or corrupted `.wfm`,
-/// or a file that is gone — is a miss, and the caller's read below decides what
-/// the file actually holds, including invalidating one that no longer parses.
-fn cached_response(
+/// Extracts the cached entry without holding the mutex across filesystem I/O
+/// or cloning the base64 payload.
+fn lookup_cached_entry(
     responses: &Mutex<ResponseCache>,
-    path: &Path,
     file_id: FileId,
     duration_ms: u32,
-) -> Option<TrackWaveform> {
+) -> Option<(ArtifactIdentity, CachedWaveform)> {
     let cache = responses.lock().ok()?;
     let entry = cache.get(file_id, duration_ms)?;
-    entry.identity.matches(path).then(|| entry.response.clone())
+    Some((entry.identity, entry.waveform.clone()))
 }
 
-/// Hands the response back and keeps a copy for the next request for the same
-/// audio file. The file id is the identity here, not the requested track id: a
-/// region-replaced track plays from a substitute recording, so both ids
-/// resolve to the same audio and are answered from one entry. The copy carries
-/// whoever asked first, which is why the hit path rewrites the id it returns.
-///
-/// The copy is filed with the identity of the artifact it came from, so a
-/// later hit can tell whether that artifact is still the one on disk. A
-/// response whose artifact cannot be inspected is handed back but not kept:
-/// nothing could validate it against the file later.
-fn remember_response(
+fn store_cached_entry(
     responses: &Mutex<ResponseCache>,
-    path: &Path,
     file_id: FileId,
     duration_ms: u32,
-    response: TrackWaveform,
-) -> TrackWaveform {
-    let Some(identity) = ArtifactIdentity::of(path) else {
-        return response;
-    };
+    identity: ArtifactIdentity,
+    waveform: CachedWaveform,
+) {
     if let Ok(mut cache) = responses.lock() {
-        cache.insert(file_id, duration_ms, identity, response.clone());
+        cache.insert(file_id, duration_ms, identity, waveform);
     }
-    response
+}
+
+/// In-memory index of `.wfm` files in the waveform cache directory so cold
+/// writes update and prune the cache in O(1) without rescanning the directory.
+#[derive(Default)]
+struct DiskCacheIndex {
+    total_bytes: u64,
+    entries: HashMap<PathBuf, (SystemTime, u64)>,
+}
+
+impl DiskCacheIndex {
+    fn scan_and_prune(directory: &Path, limit: u64) -> Result<Self, String> {
+        let mut index = Self::default();
+        for entry in fs::read_dir(directory)
+            .map_err(|error| format!("could not read waveform cache: {error}"))?
+        {
+            let entry =
+                entry.map_err(|error| format!("could not read waveform cache entry: {error}"))?;
+            let metadata = entry
+                .metadata()
+                .map_err(|error| format!("could not inspect waveform cache entry: {error}"))?;
+            if !metadata.is_file() {
+                continue;
+            }
+            let size = metadata.len();
+            let accessed = metadata
+                .accessed()
+                .or_else(|_| metadata.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            index.total_bytes = index.total_bytes.saturating_add(size);
+            index.entries.insert(entry.path(), (accessed, size));
+        }
+        let evicted = index.evict_over_limit(limit, None);
+        remove_evicted_files(&evicted)?;
+        Ok(index)
+    }
+
+    fn evict_over_limit(&mut self, limit: u64, preserve: Option<&Path>) -> Vec<PathBuf> {
+        if self.total_bytes <= limit {
+            return Vec::new();
+        }
+        let mut candidates: Vec<(SystemTime, PathBuf, u64)> = self
+            .entries
+            .iter()
+            .filter(|(path, _)| preserve != Some(path.as_path()))
+            .map(|(path, &(accessed, size))| (accessed, path.clone(), size))
+            .collect();
+        candidates
+            .sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        let mut evicted = Vec::new();
+        for (_, path, size) in candidates {
+            if self.total_bytes <= limit {
+                break;
+            }
+            if self.entries.remove(&path).is_some() {
+                self.total_bytes = self.total_bytes.saturating_sub(size);
+                evicted.push(path);
+            }
+        }
+        evicted
+    }
+
+    fn record_write(
+        index: &Mutex<Self>,
+        path: PathBuf,
+        size: u64,
+        limit: u64,
+    ) -> Result<(), String> {
+        let evicted = {
+            let mut guard = index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((_, previous_size)) = guard.entries.remove(&path) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(previous_size);
+            }
+            guard.total_bytes = guard.total_bytes.saturating_add(size);
+            let preserve = path.clone();
+            guard.entries.insert(path, (SystemTime::now(), size));
+            guard.evict_over_limit(limit, Some(&preserve))
+        };
+        remove_evicted_files(&evicted)
+    }
+
+    fn touch(index: &Mutex<Self>, path: &Path) {
+        let mut guard = index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((accessed, _)) = guard.entries.get_mut(path) {
+            *accessed = SystemTime::now();
+        }
+    }
+
+    fn remove(index: &Mutex<Self>, path: &Path) {
+        let mut guard = index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, size)) = guard.entries.remove(path) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(size);
+        }
+    }
+}
+
+fn remove_evicted_files(paths: &[PathBuf]) -> Result<(), String> {
+    for path in paths {
+        if let Err(error) = fs::remove_file(path) {
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(format!(
+                    "could not prune waveform cache {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Owns all waveform jobs for the engine process. Unique tracks share one
@@ -257,6 +375,7 @@ pub struct WaveformService {
     worker: Arc<Semaphore>,
     outcomes: mpsc::UnboundedSender<WorkerOutcome>,
     responses: Arc<Mutex<ResponseCache>>,
+    disk_cache: Arc<Mutex<DiskCacheIndex>>,
     jobs: JobBook,
 }
 
@@ -269,7 +388,7 @@ impl WaveformService {
         fs::create_dir_all(&cache_directory)
             .map_err(|error| format!("could not create waveform cache: {error}"))?;
         remove_temporary_files(&cache_directory);
-        prune_cache(&cache_directory, MAX_CACHE_BYTES)?;
+        let disk_cache = DiskCacheIndex::scan_and_prune(&cache_directory, MAX_CACHE_BYTES)?;
         let (outcomes, receiver) = mpsc::unbounded_channel();
         Ok((
             Self {
@@ -278,6 +397,7 @@ impl WaveformService {
                 worker: Arc::new(Semaphore::new(1)),
                 outcomes,
                 responses: Arc::new(Mutex::new(ResponseCache::default())),
+                disk_cache: Arc::new(Mutex::new(disk_cache)),
                 jobs: JobBook::default(),
             },
             receiver,
@@ -294,6 +414,7 @@ impl WaveformService {
         let worker = self.worker.clone();
         let outcomes = self.outcomes.clone();
         let responses = self.responses.clone();
+        let disk_cache = self.disk_cache.clone();
         tokio::spawn(drive_job(
             outcomes,
             track_id.clone(),
@@ -306,6 +427,7 @@ impl WaveformService {
                 cancellation,
                 worker,
                 responses,
+                disk_cache,
                 librespot_audio::cache_epoch(),
             ),
         ));
@@ -352,6 +474,15 @@ async fn drive_job(
     });
 }
 
+enum CacheLookup {
+    MemoryHit(CachedWaveform),
+    DiskHit {
+        identity: Option<ArtifactIdentity>,
+        waveform: CachedWaveform,
+    },
+    Miss,
+}
+
 async fn run_job(
     session: Session,
     cache: Cache,
@@ -360,6 +491,7 @@ async fn run_job(
     cancellation: Arc<AtomicBool>,
     worker: Arc<Semaphore>,
     responses: Arc<Mutex<ResponseCache>>,
+    disk_cache: Arc<Mutex<DiskCacheIndex>>,
     cache_epoch: u64,
 ) -> Result<TrackWaveform, String> {
     check_cancelled(&cancellation)?;
@@ -379,33 +511,48 @@ async fn run_job(
     let (format, file_id, bytes_per_second) = select_file(&item.files, &cache)?;
     let duration_ms = item.duration_ms;
 
-    // The audio file is the identity of the payload, so a finished response for
-    // it is the whole answer — and the one path that skips everything below:
-    // the artifact read, the checksum, the bin walk and the ~840 KB encode. It
-    // answers only while the artifact is still the one it was read from, which
-    // the path lets it check without reading the file.
-    let path = cache_path(&cache_directory, file_id)?;
-    if let Some(response) = cached_response(&responses, &path, file_id, duration_ms) {
-        return Ok(TrackWaveform {
-            track_id: requested_track_id,
-            ..response
-        });
-    }
-
+    // Extract any cached response under the mutex without FS I/O, then validate
+    // its artifact identity and (on miss) read/validate from disk on a blocking
+    // thread so async workers never block on `metadata()` or file I/O.
+    let file_key = file_id
+        .to_base16()
+        .map_err(|error| format!("could not encode waveform cache key: {error}"))?;
+    let path = cache_directory.join(format!("{file_key}.wfm"));
+    let cached_entry = lookup_cached_entry(&responses, file_id, duration_ms);
     let cached_path = path.clone();
-    let cached =
-        tokio::task::spawn_blocking(move || read_or_invalidate_artifact(&cached_path, duration_ms))
-            .await
-            .map_err(|error| format!("waveform cache reader failed: {error}"))??;
+    let lookup_file_key = file_key.clone();
+    let lookup_disk_cache = disk_cache.clone();
+    let lookup = tokio::task::spawn_blocking(move || -> Result<CacheLookup, String> {
+        if let Some((identity, waveform)) = cached_entry {
+            if identity.matches(&cached_path) {
+                DiskCacheIndex::touch(&lookup_disk_cache, &cached_path);
+                return Ok(CacheLookup::MemoryHit(waveform));
+            }
+        }
+        let Some(payload) =
+            read_or_invalidate_artifact(&cached_path, duration_ms, Some(&lookup_disk_cache))?
+        else {
+            return Ok(CacheLookup::Miss);
+        };
+        let identity = ArtifactIdentity::of(&cached_path);
+        DiskCacheIndex::touch(&lookup_disk_cache, &cached_path);
+        let waveform = cached_waveform(duration_ms, &payload, &lookup_file_key)?;
+        Ok(CacheLookup::DiskHit { identity, waveform })
+    })
+    .await
+    .map_err(|error| format!("waveform cache reader failed: {error}"))??;
     check_cancelled(&cancellation)?;
-    if let Some(payload) = cached {
-        return Ok(remember_response(
-            &responses,
-            &path,
-            file_id,
-            duration_ms,
-            waveform_response(requested_track_id, duration_ms, payload)?,
-        ));
+    match lookup {
+        CacheLookup::MemoryHit(waveform) => {
+            return Ok(waveform.to_track_waveform(requested_track_id));
+        }
+        CacheLookup::DiskHit { identity, waveform } => {
+            if let Some(identity) = identity {
+                store_cached_entry(&responses, file_id, duration_ms, identity, waveform.clone());
+            }
+            return Ok(waveform.to_track_waveform(requested_track_id));
+        }
+        CacheLookup::Miss => {}
     }
 
     // As in playback, a kept key the file will not decode with gets one
@@ -451,24 +598,24 @@ async fn run_job(
     };
 
     let write_path = path.clone();
-    let decoded = tokio::task::spawn_blocking(move || {
+    let write_file_key = file_key;
+    let (identity, waveform) = tokio::task::spawn_blocking(move || {
         write_artifact_atomic(&write_path, duration_ms, &decoded)?;
-        let directory = write_path
-            .parent()
-            .ok_or_else(|| "waveform cache path has no parent".to_owned())?;
-        prune_cache(directory, MAX_CACHE_BYTES)?;
-        Ok::<_, String>(decoded)
+        let identity = ArtifactIdentity::of(&write_path);
+        let written_size = identity
+            .map(|id| id.len)
+            .unwrap_or((WAVEFORM_HEADER_LEN + decoded.len()) as u64);
+        DiskCacheIndex::record_write(&disk_cache, write_path, written_size, MAX_CACHE_BYTES)?;
+        let waveform = cached_waveform(duration_ms, &decoded, &write_file_key)?;
+        Ok::<_, String>((identity, waveform))
     })
     .await
     .map_err(|error| format!("waveform cache writer failed: {error}"))??;
     check_cancelled(&cancellation)?;
-    Ok(remember_response(
-        &responses,
-        &path,
-        file_id,
-        duration_ms,
-        waveform_response(requested_track_id, duration_ms, decoded)?,
-    ))
+    if let Some(identity) = identity {
+        store_cached_entry(&responses, file_id, duration_ms, identity, waveform.clone());
+    }
+    Ok(waveform.to_track_waveform(requested_track_id))
 }
 
 async fn resolve_audio_item(
@@ -539,26 +686,106 @@ fn decode_audio(
     if let Some(mime) = AudioFiles::mime_type(format) {
         hint.mime_type(mime);
     }
-    let mut decoder = SymphoniaDecoder::new(source, hint)
+    let mss = MediaSourceStream::new(
+        Box::new(source),
+        MediaSourceStreamOptions {
+            buffer_len: librespot_audio::AudioFetchParams::get().minimum_download_size,
+        },
+    );
+    let format_opts = FormatOptions {
+        enable_gapless: true,
+        ..Default::default()
+    };
+    let mut probe_result = symphonia::default::get_probe()
+        .format(&hint, mss, &format_opts, &MetadataOptions::default())
         .map_err(|error| format!("could not decode track audio: {error}"))?;
-    decoder
-        .seek(0)
+    let track = probe_result
+        .format
+        .default_track()
+        .ok_or_else(|| "could not decode track audio: missing default track".to_owned())?;
+    let track_id = track.id;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|error| format!("could not decode track audio: {error}"))?;
+    let rate = decoder
+        .codec_params()
+        .sample_rate
+        .ok_or_else(|| "could not decode track audio: missing sample rate".to_owned())?;
+    if u64::from(rate) != SAMPLE_RATE {
+        return Err(format!(
+            "could not decode track audio: unsupported sample rate {rate}"
+        ));
+    }
+    let channels = decoder
+        .codec_params()
+        .channels
+        .ok_or_else(|| "could not decode track audio: missing channel configuration".to_owned())?;
+    if channels.count() != CHANNELS {
+        return Err(format!(
+            "could not decode track audio: unsupported channel count {}",
+            channels.count()
+        ));
+    }
+    probe_result
+        .format
+        .seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time: Duration::ZERO.into(),
+                track_id: None,
+            },
+        )
         .map_err(|error| format!("could not seek decoded audio: {error}"))?;
+    decoder.reset();
     controller.set_stream_mode();
 
     let mut envelope = Envelope::new(duration_ms)?;
+    let mut sample_buffer: Option<SampleBuffer<f32>> = None;
     loop {
         check_cancelled(cancellation)?;
-        let Some((_position, packet)) = decoder
-            .next_packet()
-            .map_err(|error| format!("could not decode track waveform: {error}"))?
-        else {
-            break;
+        let packet = match probe_result.format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(error) => {
+                return Err(format!("could not decode track waveform: {error}"));
+            }
         };
-        let samples = packet
-            .samples()
-            .map_err(|error| format!("decoded waveform was not PCM: {error}"))?;
-        envelope.push_interleaved_stereo(samples)?;
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(AudioBufferRef::F32(audio_buf))
+                if audio_buf.spec().channels.count() == CHANNELS =>
+            {
+                if audio_buf.frames() == 0 {
+                    continue;
+                }
+                envelope.push_planar_stereo_f32(audio_buf.chan(0), audio_buf.chan(1))?;
+            }
+            Ok(other) => {
+                let needed = other.frames() * other.spec().channels.count();
+                let buf = match sample_buffer.as_mut() {
+                    Some(buf) if buf.capacity() >= needed => buf,
+                    _ => {
+                        let spec = *other.spec();
+                        let duration = other.capacity().max(other.frames()) as u64;
+                        sample_buffer.insert(SampleBuffer::new(duration, spec))
+                    }
+                };
+                buf.copy_interleaved_ref(other);
+                let samples = buf.samples();
+                if samples.is_empty() {
+                    continue;
+                }
+                envelope.push_interleaved_stereo_f32(samples)?;
+            }
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(error) => {
+                return Err(format!("could not decode track waveform: {error}"));
+            }
+        }
         if envelope.is_full() {
             break;
         }
@@ -596,7 +823,34 @@ impl Envelope {
         })
     }
 
-    fn push_interleaved_stereo(&mut self, samples: &[f64]) -> Result<(), String> {
+    fn push_planar_stereo_f32(&mut self, left: &[f32], right: &[f32]) -> Result<(), String> {
+        if left.len() != right.len() {
+            return Err("decoded planar stereo packet had mismatched channel lengths".to_owned());
+        }
+        let frames = self.remaining_frames.min(left.len() as u64) as usize;
+        self.remaining_frames -= frames as u64;
+        let left = &left[..frames];
+        let right = &right[..frames];
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: the AVX2 packet loop is guarded once per decoder packet.
+            unsafe { self.push_planar_bins_avx2(left, right) };
+            return Ok(());
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is always available on aarch64.
+            unsafe { self.push_planar_bins_neon(left, right) };
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            self.push_planar_bins(left, right, scalar_planar_extrema_f32);
+            Ok(())
+        }
+    }
+
+    fn push_interleaved_stereo_f32(&mut self, samples: &[f32]) -> Result<(), String> {
         if samples.len() % CHANNELS != 0 {
             return Err("decoded stereo packet ended with a partial frame".to_owned());
         }
@@ -606,28 +860,98 @@ impl Envelope {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if is_x86_feature_detected!("avx2") {
             // SAFETY: the AVX2 packet loop is guarded once per decoder packet.
-            unsafe { self.push_bins_avx2(samples) };
+            unsafe { self.push_interleaved_bins_avx2(samples) };
             return Ok(());
         }
-        self.push_bins(samples, scalar_extrema);
-        Ok(())
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is always available on aarch64.
+            unsafe { self.push_interleaved_bins_neon(samples) };
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            self.push_interleaved_bins(samples, scalar_interleaved_extrema_f32);
+            Ok(())
+        }
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[target_feature(enable = "avx2")]
-    unsafe fn push_bins_avx2(&mut self, samples: &[f64]) {
-        self.push_bins(samples, |span| {
+    unsafe fn push_planar_bins_avx2(&mut self, left: &[f32], right: &[f32]) {
+        self.push_planar_bins(left, right, |l, r| {
             // SAFETY: this whole loop runs with AVX2 enabled.
-            unsafe { avx2_extrema(span) }
+            unsafe { avx2_planar_extrema_f32(l, r) }
+        });
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn push_planar_bins_neon(&mut self, left: &[f32], right: &[f32]) {
+        self.push_planar_bins(left, right, |l, r| {
+            // SAFETY: this whole loop runs with NEON enabled.
+            unsafe { neon_planar_extrema_f32(l, r) }
+        });
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn push_interleaved_bins_avx2(&mut self, samples: &[f32]) {
+        self.push_interleaved_bins(samples, |span| {
+            // SAFETY: this whole loop runs with AVX2 enabled.
+            unsafe { avx2_interleaved_extrema_f32(span) }
+        });
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn push_interleaved_bins_neon(&mut self, samples: &[f32]) {
+        self.push_interleaved_bins(samples, |span| {
+            // SAFETY: this whole loop runs with NEON enabled.
+            unsafe { neon_interleaved_extrema_f32(span) }
         });
     }
 
     #[inline(always)]
-    fn push_bins(&mut self, mut samples: &[f64], extrema: impl Fn(&[f64]) -> (i16, i16)) {
+    fn push_planar_bins(
+        &mut self,
+        mut left: &[f32],
+        mut right: &[f32],
+        extrema: impl Fn(&[f32], &[f32]) -> (i16, i16),
+    ) {
         const BIN_PHASE: u64 = SAMPLE_RATE * INTERVAL_MS as u64;
-        while !samples.is_empty() {
+        while !left.is_empty() {
             // Starting at phase zero, the first bin holds 45 frames; the
             // residual 900 then makes the next bin hold 44, not another 45.
+            let until_boundary = (BIN_PHASE - self.bin_phase).div_ceil(1_000) as usize;
+            let frames = until_boundary.min(left.len());
+            let (l_span, l_rest) = left.split_at(frames);
+            let (r_span, r_rest) = right.split_at(frames);
+            let (mut low, mut high) = extrema(l_span, r_span);
+            if let Some((previous_low, previous_high)) = self.partial.take() {
+                low = low.min(previous_low);
+                high = high.max(previous_high);
+            }
+            self.bin_phase += frames as u64 * 1_000;
+            if self.bin_phase >= BIN_PHASE {
+                self.bin_phase -= BIN_PHASE;
+                self.append_peak(low, high);
+            } else {
+                self.partial = Some((low, high));
+            }
+            left = l_rest;
+            right = r_rest;
+        }
+    }
+
+    #[inline(always)]
+    fn push_interleaved_bins(
+        &mut self,
+        mut samples: &[f32],
+        extrema: impl Fn(&[f32]) -> (i16, i16),
+    ) {
+        const BIN_PHASE: u64 = SAMPLE_RATE * INTERVAL_MS as u64;
+        while !samples.is_empty() {
             let until_boundary = (BIN_PHASE - self.bin_phase).div_ceil(1_000) as usize;
             let frames = until_boundary.min(samples.len() / CHANNELS);
             let (span, rest) = samples.split_at(frames * CHANNELS);
@@ -668,78 +992,245 @@ impl Envelope {
 
 // On finite PCM the quantizer is monotone: reducing both channels before
 // rounding yields the same two i16s as quantizing each frame's min and max.
-fn scalar_extrema(samples: &[f64]) -> (i16, i16) {
-    let mut low = f64::INFINITY;
-    let mut high = f64::NEG_INFINITY;
+fn scalar_planar_extrema_f32(left: &[f32], right: &[f32]) -> (i16, i16) {
+    let mut low = f32::INFINITY;
+    let mut high = f32::NEG_INFINITY;
+    for (&l, &r) in left.iter().zip(right.iter()) {
+        if !l.is_finite() || !r.is_finite() {
+            return nonfinite_planar_extrema_f32(left, right);
+        }
+        low = low.min(l).min(r);
+        high = high.max(l).max(r);
+    }
+    (quantize_f32(low), quantize_f32(high))
+}
+
+fn scalar_interleaved_extrema_f32(samples: &[f32]) -> (i16, i16) {
+    let mut low = f32::INFINITY;
+    let mut high = f32::NEG_INFINITY;
     for &sample in samples {
         if !sample.is_finite() {
-            return nonfinite_extrema(samples);
+            return nonfinite_interleaved_extrema_f32(samples);
         }
         low = low.min(sample);
         high = high.max(sample);
     }
-    (quantize(low), quantize(high))
+    (quantize_f32(low), quantize_f32(high))
 }
+
+#[cfg(target_arch = "x86")]
+type M256 = std::arch::x86::__m256;
+#[cfg(target_arch = "x86_64")]
+type M256 = std::arch::x86_64::__m256;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn avx2_extrema(samples: &[f64]) -> (i16, i16) {
+unsafe fn avx2_reduce_f32(lows: M256, highs: M256) -> (f32, f32) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
-    let mut lows = _mm256_set1_pd(f64::INFINITY);
-    let mut highs = _mm256_set1_pd(f64::NEG_INFINITY);
-    let exponent = _mm256_set1_epi64x(0x7ff0_0000_0000_0000);
+    let lo128 = _mm_min_ps(_mm256_castps256_ps128(lows), _mm256_extractf128_ps::<1>(lows));
+    let lo64 = _mm_min_ps(lo128, _mm_movehl_ps(lo128, lo128));
+    let lo32 = _mm_min_ss(lo64, _mm_shuffle_ps::<1>(lo64, lo64));
+    let low = _mm_cvtss_f32(lo32);
+
+    let hi128 = _mm_max_ps(_mm256_castps256_ps128(highs), _mm256_extractf128_ps::<1>(highs));
+    let hi64 = _mm_max_ps(hi128, _mm_movehl_ps(hi128, hi128));
+    let hi32 = _mm_max_ss(hi64, _mm_shuffle_ps::<1>(hi64, hi64));
+    let high = _mm_cvtss_f32(hi32);
+    (low, high)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn avx2_planar_extrema_f32(left: &[f32], right: &[f32]) -> (i16, i16) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let mut lows = _mm256_set1_ps(f32::INFINITY);
+    let mut highs = _mm256_set1_ps(f32::NEG_INFINITY);
+    let exponent = _mm256_set1_epi32(0x7f80_0000_u32 as i32);
     let mut nonfinite = _mm256_setzero_si256();
-    let mut groups = samples.chunks_exact(4);
+    let mut l_groups = left.chunks_exact(8);
+    let mut r_groups = right.chunks_exact(8);
+    for (l_group, r_group) in (&mut l_groups).zip(&mut r_groups) {
+        // SAFETY: every chunk has eight f32s; alignment is not required.
+        let l = unsafe { _mm256_loadu_ps(l_group.as_ptr()) };
+        let r = unsafe { _mm256_loadu_ps(r_group.as_ptr()) };
+        lows = _mm256_min_ps(lows, _mm256_min_ps(l, r));
+        highs = _mm256_max_ps(highs, _mm256_max_ps(l, r));
+        let l_exp = _mm256_and_si256(_mm256_castps_si256(l), exponent);
+        let r_exp = _mm256_and_si256(_mm256_castps_si256(r), exponent);
+        nonfinite = _mm256_or_si256(
+            nonfinite,
+            _mm256_or_si256(
+                _mm256_cmpeq_epi32(l_exp, exponent),
+                _mm256_cmpeq_epi32(r_exp, exponent),
+            ),
+        );
+    }
+    let l_tail = l_groups.remainder();
+    let r_tail = r_groups.remainder();
+    if _mm256_testz_si256(nonfinite, nonfinite) == 0
+        || l_tail.iter().any(|x| !x.is_finite())
+        || r_tail.iter().any(|x| !x.is_finite())
+    {
+        return nonfinite_planar_extrema_f32(left, right);
+    }
+    let (mut low, mut high) = unsafe { avx2_reduce_f32(lows, highs) };
+    for (&l, &r) in l_tail.iter().zip(r_tail.iter()) {
+        low = low.min(l).min(r);
+        high = high.max(l).max(r);
+    }
+    (quantize_f32(low), quantize_f32(high))
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn avx2_interleaved_extrema_f32(samples: &[f32]) -> (i16, i16) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let mut lows = _mm256_set1_ps(f32::INFINITY);
+    let mut highs = _mm256_set1_ps(f32::NEG_INFINITY);
+    let exponent = _mm256_set1_epi32(0x7f80_0000_u32 as i32);
+    let mut nonfinite = _mm256_setzero_si256();
+    let mut groups = samples.chunks_exact(8);
     for group in &mut groups {
-        // SAFETY: every chunk has four f64s; alignment is not required.
-        let x = unsafe { _mm256_loadu_pd(group.as_ptr()) };
-        lows = _mm256_min_pd(lows, x);
-        highs = _mm256_max_pd(highs, x);
-        let bits = _mm256_and_si256(_mm256_castpd_si256(x), exponent);
-        nonfinite = _mm256_or_si256(nonfinite, _mm256_cmpeq_epi64(bits, exponent));
+        // SAFETY: every chunk has eight f32s; alignment is not required.
+        let x = unsafe { _mm256_loadu_ps(group.as_ptr()) };
+        lows = _mm256_min_ps(lows, x);
+        highs = _mm256_max_ps(highs, x);
+        let bits = _mm256_and_si256(_mm256_castps_si256(x), exponent);
+        nonfinite = _mm256_or_si256(nonfinite, _mm256_cmpeq_epi32(bits, exponent));
     }
     let tail = groups.remainder();
     if _mm256_testz_si256(nonfinite, nonfinite) == 0 || tail.iter().any(|x| !x.is_finite()) {
-        return nonfinite_extrema(samples);
+        return nonfinite_interleaved_extrema_f32(samples);
     }
-    // No NaNs remain: reduce the two 128-bit halves, then the two lanes.
-    let lo = _mm_min_pd(_mm256_castpd256_pd128(lows), _mm256_extractf128_pd::<1>(lows));
-    let hi = _mm_max_pd(_mm256_castpd256_pd128(highs), _mm256_extractf128_pd::<1>(highs));
-    let mut low = _mm_cvtsd_f64(_mm_min_sd(lo, _mm_unpackhi_pd(lo, lo)));
-    let mut high = _mm_cvtsd_f64(_mm_max_sd(hi, _mm_unpackhi_pd(hi, hi)));
+    let (mut low, mut high) = unsafe { avx2_reduce_f32(lows, highs) };
     for &sample in tail {
         low = low.min(sample);
         high = high.max(sample);
     }
-    (quantize(low), quantize(high))
+    (quantize_f32(low), quantize_f32(high))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn neon_planar_extrema_f32(left: &[f32], right: &[f32]) -> (i16, i16) {
+    use std::arch::aarch64::*;
+
+    let mut lows = vdupq_n_f32(f32::INFINITY);
+    let mut highs = vdupq_n_f32(f32::NEG_INFINITY);
+    let exponent = vdupq_n_u32(0x7f80_0000);
+    let mut nonfinite = vdupq_n_u32(0);
+    let mut l_groups = left.chunks_exact(4);
+    let mut r_groups = right.chunks_exact(4);
+    for (l_group, r_group) in (&mut l_groups).zip(&mut r_groups) {
+        // SAFETY: every chunk has four f32s.
+        let l = unsafe { vld1q_f32(l_group.as_ptr()) };
+        let r = unsafe { vld1q_f32(r_group.as_ptr()) };
+        lows = vminq_f32(lows, vminq_f32(l, r));
+        highs = vmaxq_f32(highs, vmaxq_f32(l, r));
+        let l_exp = vandq_u32(vreinterpretq_u32_f32(l), exponent);
+        let r_exp = vandq_u32(vreinterpretq_u32_f32(r), exponent);
+        nonfinite = vorrq_u32(
+            nonfinite,
+            vorrq_u32(vceqq_u32(l_exp, exponent), vceqq_u32(r_exp, exponent)),
+        );
+    }
+    let l_tail = l_groups.remainder();
+    let r_tail = r_groups.remainder();
+    if vmaxvq_u32(nonfinite) != 0
+        || l_tail.iter().any(|x| !x.is_finite())
+        || r_tail.iter().any(|x| !x.is_finite())
+    {
+        return nonfinite_planar_extrema_f32(left, right);
+    }
+    let mut low = vminvq_f32(lows);
+    let mut high = vmaxvq_f32(highs);
+    for (&l, &r) in l_tail.iter().zip(r_tail.iter()) {
+        low = low.min(l).min(r);
+        high = high.max(l).max(r);
+    }
+    (quantize_f32(low), quantize_f32(high))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn neon_interleaved_extrema_f32(samples: &[f32]) -> (i16, i16) {
+    use std::arch::aarch64::*;
+
+    let mut lows = vdupq_n_f32(f32::INFINITY);
+    let mut highs = vdupq_n_f32(f32::NEG_INFINITY);
+    let exponent = vdupq_n_u32(0x7f80_0000);
+    let mut nonfinite = vdupq_n_u32(0);
+    let mut groups = samples.chunks_exact(4);
+    for group in &mut groups {
+        // SAFETY: every chunk has four f32s.
+        let x = unsafe { vld1q_f32(group.as_ptr()) };
+        lows = vminq_f32(lows, x);
+        highs = vmaxq_f32(highs, x);
+        let bits = vandq_u32(vreinterpretq_u32_f32(x), exponent);
+        nonfinite = vorrq_u32(nonfinite, vceqq_u32(bits, exponent));
+    }
+    let tail = groups.remainder();
+    if vmaxvq_u32(nonfinite) != 0 || tail.iter().any(|x| !x.is_finite()) {
+        return nonfinite_interleaved_extrema_f32(samples);
+    }
+    let mut low = vminvq_f32(lows);
+    let mut high = vmaxvq_f32(highs);
+    for &sample in tail {
+        low = low.min(sample);
+        high = high.max(sample);
+    }
+    (quantize_f32(low), quantize_f32(high))
 }
 
 // Nonfinite input breaks monotonicity: stereo min/max first ignore a lone
 // NaN, then the quantizer maps any remaining NaN or infinity to zero.
 #[cold]
-fn nonfinite_extrema(samples: &[f64]) -> (i16, i16) {
+fn nonfinite_planar_extrema_f32(left: &[f32], right: &[f32]) -> (i16, i16) {
     let mut low = i16::MAX;
     let mut high = i16::MIN;
-    for frame in samples.chunks_exact(CHANNELS) {
-        low = low.min(quantize(frame[0].min(frame[1])));
-        high = high.max(quantize(frame[0].max(frame[1])));
+    for (&l, &r) in left.iter().zip(right.iter()) {
+        low = low.min(quantize_f32(l.min(r)));
+        high = high.max(quantize_f32(l.max(r)));
     }
     (low, high)
 }
 
-fn quantize(sample: f64) -> i16 {
+#[cold]
+fn nonfinite_interleaved_extrema_f32(samples: &[f32]) -> (i16, i16) {
+    let mut low = i16::MAX;
+    let mut high = i16::MIN;
+    for frame in samples.chunks_exact(CHANNELS) {
+        low = low.min(quantize_f32(frame[0].min(frame[1])));
+        high = high.max(quantize_f32(frame[0].max(frame[1])));
+    }
+    (low, high)
+}
+
+fn quantize_f32(sample: f32) -> i16 {
     let sample = if sample.is_finite() { sample } else { 0.0 };
     if sample <= -1.0 {
         i16::MIN
     } else if sample >= 1.0 {
         i16::MAX
     } else {
-        (sample * f64::from(i16::MAX)).round() as i16
+        (f64::from(sample) * f64::from(i16::MAX)).round() as i16
     }
 }
 
@@ -747,28 +1238,24 @@ fn bin_count(duration_ms: u32) -> usize {
     usize::try_from(u64::from(duration_ms).div_ceil(u64::from(INTERVAL_MS))).unwrap_or(usize::MAX)
 }
 
-
 /// The wire shape for a payload that has already been validated: every caller
 /// gets its bytes from [`read_artifact`] or [`write_artifact_atomic`], which
 /// reject a wrong length or an inverted peak before returning or storing them.
-/// Validating again here walked every bin a second time — a whole-payload scan
-/// on the path whose entire job is to hand back bytes that are already known
-/// good.
-fn waveform_response(
-    track_id: String,
+fn cached_waveform(
     duration_ms: u32,
-    payload: Vec<u8>,
-) -> Result<TrackWaveform, String> {
-    Ok(TrackWaveform {
-        track_id,
+    payload: &[u8],
+    file_id: &str,
+) -> Result<CachedWaveform, String> {
+    Ok(CachedWaveform {
         duration_ms,
         interval_ms: INTERVAL_MS,
         bin_count: u32::try_from(payload.len() / 4)
             .map_err(|_| "waveform contains too many bins".to_owned())?,
-        peaks_base64: BASE64.encode(payload),
+        file_id: Arc::from(file_id),
     })
 }
 
+#[cfg(test)]
 fn cache_path(directory: &Path, file_id: FileId) -> Result<PathBuf, String> {
     let key = file_id
         .to_base16()
@@ -779,6 +1266,7 @@ fn cache_path(directory: &Path, file_id: FileId) -> Result<PathBuf, String> {
 fn read_or_invalidate_artifact(
     path: &Path,
     expected_duration_ms: u32,
+    disk_cache: Option<&Mutex<DiskCacheIndex>>,
 ) -> Result<Option<Vec<u8>>, String> {
     match read_artifact(path, expected_duration_ms) {
         Ok(result) => Ok(result),
@@ -789,6 +1277,9 @@ fn read_or_invalidate_artifact(
                         "malformed waveform cache could not be removed ({error}): {remove_error}"
                     ));
                 }
+            }
+            if let Some(index) = disk_cache {
+                DiskCacheIndex::remove(index, path);
             }
             eprintln!(
                 "regenerating malformed waveform cache {}: {error}",
@@ -918,39 +1409,9 @@ fn validate_payload(duration_ms: u32, payload: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn prune_cache(directory: &Path, limit: u64) -> Result<(), String> {
-    let mut total = 0u64;
-    let mut files = Vec::new();
-    for entry in fs::read_dir(directory)
-        .map_err(|error| format!("could not read waveform cache: {error}"))?
-    {
-        let entry =
-            entry.map_err(|error| format!("could not read waveform cache entry: {error}"))?;
-        let metadata = entry
-            .metadata()
-            .map_err(|error| format!("could not inspect waveform cache entry: {error}"))?;
-        if !metadata.is_file() {
-            continue;
-        }
-        let size = metadata.len();
-        total = total.saturating_add(size);
-        let accessed = metadata
-            .accessed()
-            .or_else(|_| metadata.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        files.push((accessed, entry.path(), size));
-    }
-    files.sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-    for (_, path, size) in files {
-        if total <= limit {
-            break;
-        }
-        fs::remove_file(&path).map_err(|error| {
-            format!("could not prune waveform cache {}: {error}", path.display())
-        })?;
-        total = total.saturating_sub(size);
-    }
-    Ok(())
+    DiskCacheIndex::scan_and_prune(directory, limit).map(|_| ())
 }
 
 fn remove_temporary_files(directory: &Path) {
@@ -1099,7 +1560,7 @@ mod tests {
     // The original per-frame algorithm, independent of the grouped bin walker.
     fn reference_envelope<'a>(
         duration_ms: u32,
-        packets: impl IntoIterator<Item = &'a [f64]>,
+        packets: impl IntoIterator<Item = &'a [f32]>,
     ) -> Vec<u8> {
         let mut peaks = vec![None::<(i16, i16)>; bin_count(duration_ms)];
         let mut remaining = u64::from(duration_ms) * SAMPLE_RATE / 1_000;
@@ -1110,8 +1571,8 @@ mod tests {
                 if remaining == 0 {
                     break 'packets;
                 }
-                let low = quantize(frame[0].min(frame[1]));
-                let high = quantize(frame[0].max(frame[1]));
+                let low = quantize_f32(frame[0].min(frame[1]));
+                let high = quantize_f32(frame[0].max(frame[1]));
                 peaks[bin] = Some(match peaks[bin] {
                     Some((old_low, old_high)) => (old_low.min(low), old_high.max(high)),
                     None => (low, high),
@@ -1135,11 +1596,33 @@ mod tests {
 
     fn packet_envelope<'a>(
         duration_ms: u32,
-        packets: impl IntoIterator<Item = &'a [f64]>,
+        packets: impl IntoIterator<Item = &'a [f32]>,
     ) -> Vec<u8> {
         let mut envelope = Envelope::new(duration_ms).unwrap();
         for packet in packets {
-            envelope.push_interleaved_stereo(packet).unwrap();
+            envelope.push_interleaved_stereo_f32(packet).unwrap();
+            if envelope.is_full() {
+                break;
+            }
+        }
+        envelope.finish()
+    }
+
+    fn planar_packet_envelope<'a>(
+        duration_ms: u32,
+        packets: impl IntoIterator<Item = &'a [f32]>,
+    ) -> Vec<u8> {
+        let mut envelope = Envelope::new(duration_ms).unwrap();
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for packet in packets {
+            left.clear();
+            right.clear();
+            for frame in packet.chunks_exact(CHANNELS) {
+                left.push(frame[0]);
+                right.push(frame[1]);
+            }
+            envelope.push_planar_stereo_f32(&left, &right).unwrap();
             if envelope.is_full() {
                 break;
             }
@@ -1149,11 +1632,11 @@ mod tests {
 
     #[test]
     fn envelope_matches_frame_reference_across_packet_splits() {
-        let half_lsb = 0.5 / f64::from(i16::MAX);
+        let half_lsb = (0.5 / f64::from(i16::MAX)) as f32;
         let pairs = [
-            [f64::NAN, 0.375], [-0.375, f64::NAN], [f64::NAN, f64::NAN],
-            [0.75, f64::INFINITY], [f64::NEG_INFINITY, -0.75],
-            [f64::INFINITY, f64::INFINITY], [f64::NEG_INFINITY, f64::INFINITY],
+            [f32::NAN, 0.375], [-0.375, f32::NAN], [f32::NAN, f32::NAN],
+            [0.75, f32::INFINITY], [f32::NEG_INFINITY, -0.75],
+            [f32::INFINITY, f32::INFINITY], [f32::NEG_INFINITY, f32::INFINITY],
             [-0.0, 0.0], [-half_lsb, half_lsb], [-0.5, 0.5],
             [-1.0, -1.0], [-1.25, 1.25], [1.0, 1.0],
         ];
@@ -1172,16 +1655,20 @@ mod tests {
                 let pair = if use_edge {
                     pairs[bin % pairs.len()]
                 } else {
-                    let x = (bin * 50 + frame) as f64 / 2_000.0;
+                    let x = (bin * 50 + frame) as f32 / 2_000.0;
                     [x, x * 0.7]
                 };
                 samples.extend_from_slice(&pair);
             }
         }
         samples.truncate(samples.len() - 13 * CHANNELS);
-        // Exercise the portable reducer even when packet dispatch selects AVX2.
+        // Exercise the portable reducers even when packet dispatch selects SIMD.
         for span in samples.chunks(23 * CHANNELS) {
-            assert_eq!(scalar_extrema(span), peak(&reference_envelope(1, [span]), 0));
+            let expected = peak(&reference_envelope(1, [span]), 0);
+            assert_eq!(scalar_interleaved_extrema_f32(span), expected);
+            let left: Vec<f32> = span.chunks_exact(2).map(|f| f[0]).collect();
+            let right: Vec<f32> = span.chunks_exact(2).map(|f| f[1]).collect();
+            assert_eq!(scalar_planar_extrema_f32(&left, &right), expected);
         }
         for schedule in [&[1][..], &[1, 43, 7, 45, 2, 127, 11], &[1_024]] {
             let mut packets = vec![&samples[..0]];
@@ -1196,8 +1683,10 @@ mod tests {
             }
             for duration in [0, 1, 10, 37, 43] {
                 let expected = reference_envelope(duration, packets.iter().copied());
-                let actual = packet_envelope(duration, packets.iter().copied());
-                assert_eq!(actual, expected, "duration={duration}, schedule={schedule:?}");
+                let actual_interleaved = packet_envelope(duration, packets.iter().copied());
+                let actual_planar = planar_packet_envelope(duration, packets.iter().copied());
+                assert_eq!(actual_interleaved, expected, "interleaved duration={duration}, schedule={schedule:?}");
+                assert_eq!(actual_planar, expected, "planar duration={duration}, schedule={schedule:?}");
             }
         }
     }
@@ -1205,10 +1694,10 @@ mod tests {
     #[test]
     fn envelope_rejects_partial_frames_even_after_filling() {
         let mut envelope = Envelope::new(1).unwrap();
-        assert!(envelope.push_interleaved_stereo(&[0.25]).is_err());
-        envelope.push_interleaved_stereo(&[0.5; 88]).unwrap();
+        assert!(envelope.push_interleaved_stereo_f32(&[0.25]).is_err());
+        envelope.push_interleaved_stereo_f32(&[0.5; 88]).unwrap();
         assert!(envelope.is_full());
-        assert!(envelope.push_interleaved_stereo(&[0.75]).is_err());
+        assert!(envelope.push_interleaved_stereo_f32(&[0.75]).is_err());
         assert_eq!(peak(&envelope.finish(), 0), (16_384, 16_384));
     }
 
@@ -1224,12 +1713,12 @@ mod tests {
         // Decoder output is consumed packet-by-packet while hot. Cycle a small
         // PCM working set rather than timing reads of a track-sized cold array.
         let mut seed = 527_946_763_u32;
-        let pcm: Vec<_> = (0..16 * PACKET_FRAMES * CHANNELS)
+        let pcm: Vec<f32> = (0..16 * PACKET_FRAMES * CHANNELS)
             .map(|_| {
                 seed ^= seed << 13;
                 seed ^= seed >> 17;
                 seed ^= seed << 5;
-                0.975 * f64::from(seed as i32) / f64::from(i32::MAX)
+                (0.975 * f64::from(seed as i32) / f64::from(i32::MAX)) as f32
             })
             .collect();
         let run = |optimized| {
@@ -1274,28 +1763,28 @@ mod tests {
     #[test]
     fn aggregation_quantization_and_one_millisecond_bins_are_exact() {
         let mut envelope = Envelope::new(3).unwrap();
-        let mut first = vec![0.0; 45 * 2];
+        let mut first = vec![0.0f32; 45 * 2];
         first[0] = -1.0;
         first[1] = 1.0;
         first[2] = -0.5;
         first[3] = 0.25;
-        envelope.push_interleaved_stereo(&first).unwrap();
+        envelope.push_interleaved_stereo_f32(&first).unwrap();
         envelope
-            .push_interleaved_stereo(&vec![0.5; 44 * 2])
+            .push_interleaved_stereo_f32(&vec![0.5; 44 * 2])
             .unwrap();
         let payload = envelope.finish();
         assert_eq!(payload.len(), 12);
         assert_eq!(peak(&payload, 0), (i16::MIN, i16::MAX));
         assert_eq!(peak(&payload, 1), (16_384, 16_384));
         assert_eq!(peak(&payload, 2), (0, 0));
-        assert_eq!(quantize(f64::NAN), 0);
-        assert_eq!(quantize(-0.5), -16_384);
+        assert_eq!(quantize_f32(f32::NAN), 0);
+        assert_eq!(quantize_f32(-0.5), -16_384);
     }
 
     #[test]
     fn short_decode_is_zero_filled_without_stretching() {
         let mut envelope = Envelope::new(3).unwrap();
-        envelope.push_interleaved_stereo(&[-0.25, 0.25]).unwrap();
+        envelope.push_interleaved_stereo_f32(&[-0.25, 0.25]).unwrap();
         let payload = envelope.finish();
         assert_eq!(payload.len(), 12);
         assert_eq!(peak(&payload, 0), (-8_192, 8_192));
@@ -1335,7 +1824,7 @@ mod tests {
         let file_id = FileId::from_raw(&[0xab; 20]);
         let path = cache_path(&scratch.0, file_id).unwrap();
         let mut envelope = Envelope::new(20).unwrap();
-        envelope.push_interleaved_stereo(&[-1.0, 1.0]).unwrap();
+        envelope.push_interleaved_stereo_f32(&[-1.0, 1.0]).unwrap();
         let payload = envelope.finish();
         write_artifact_atomic(&path, 20, &payload).unwrap();
         assert_eq!(read_artifact(&path, 20).unwrap().unwrap(), payload);
@@ -1346,14 +1835,14 @@ mod tests {
         coarse[12..14].copy_from_slice(&10u16.to_le_bytes());
         fs::write(&path, coarse).unwrap();
         assert!(read_artifact(&path, 20).is_err());
-        assert!(read_or_invalidate_artifact(&path, 20).unwrap().is_none());
+        assert!(read_or_invalidate_artifact(&path, 20, None).unwrap().is_none());
         assert!(!path.exists(), "coarse cache artifacts are invalidated");
         write_artifact_atomic(&path, 20, &payload).unwrap();
         let mut corrupt = fs::read(&path).unwrap();
         *corrupt.last_mut().unwrap() ^= 1;
         fs::write(&path, corrupt).unwrap();
         assert!(read_artifact(&path, 20).is_err());
-        assert!(read_or_invalidate_artifact(&path, 20).unwrap().is_none());
+        assert!(read_or_invalidate_artifact(&path, 20, None).unwrap().is_none());
         assert!(
             !path.exists(),
             "malformed artifacts are removed for regeneration"
@@ -1465,12 +1954,11 @@ mod tests {
     #[test]
     fn finished_responses_are_bounded_without_losing_the_new_response() {
         let mut cache = ResponseCache::default();
-        let response = |id: &str| TrackWaveform {
-            track_id: id.to_owned(),
+        let waveform = || CachedWaveform {
             duration_ms: 1000,
             interval_ms: INTERVAL_MS,
             bin_count: 1,
-            peaks_base64: "AAAAAA==".to_owned(),
+            file_id: Arc::from("0000000000000000000000000000000000000000"),
         };
         // Nothing here is looked up against a file, so this is the shape of an
         // identity rather than one taken from an artifact.
@@ -1480,14 +1968,14 @@ mod tests {
         };
         for index in 0..RESPONSE_CACHE_CAPACITY {
             let file_id = FileId::from_raw(&[index as u8; 20]);
-            cache.insert(file_id, 1000, identity, response(&format!("track-{index}")));
+            cache.insert(file_id, 1000, identity, waveform());
         }
         let oldest = FileId::from_raw(&[0u8; 20]);
         assert_eq!(cache.responses.len(), RESPONSE_CACHE_CAPACITY);
         assert!(cache.get(oldest, 1000).is_some());
 
         let newcomer = FileId::from_raw(&[0xff; 20]);
-        cache.insert(newcomer, 1000, identity, response("newcomer"));
+        cache.insert(newcomer, 1000, identity, waveform());
         assert_eq!(cache.responses.len(), RESPONSE_CACHE_CAPACITY);
         let survivors = (0..RESPONSE_CACHE_CAPACITY)
             .filter(|index| cache.get(FileId::from_raw(&[*index as u8; 20]), 1000).is_some())
@@ -1512,20 +2000,25 @@ mod tests {
         let file_id = FileId::from_raw(&[0x91; 20]);
         let path = cache_path(&scratch.0, file_id).unwrap();
         let mut envelope = Envelope::new(20).unwrap();
-        envelope.push_interleaved_stereo(&[-1.0, 1.0]).unwrap();
+        envelope.push_interleaved_stereo_f32(&[-1.0, 1.0]).unwrap();
         let payload = envelope.finish();
         write_artifact_atomic(&path, 20, &payload).unwrap();
 
         let responses = Mutex::new(ResponseCache::default());
-        remember_response(
+        let identity = ArtifactIdentity::of(&path).unwrap();
+        store_cached_entry(
             &responses,
-            &path,
             file_id,
             20,
-            waveform_response("track-a".to_owned(), 20, payload.clone()).unwrap(),
+            identity,
+            cached_waveform(20, &payload, &file_id.to_base16().unwrap()).unwrap(),
         );
+        let check_cached = || {
+            lookup_cached_entry(&responses, file_id, 20)
+                .and_then(|(id, wf)| id.matches(&path).then(|| wf.to_track_waveform("track-a".to_owned())))
+        };
         assert!(
-            cached_response(&responses, &path, file_id, 20).is_some(),
+            check_cached().is_some(),
             "a warm entry answers while its artifact is untouched"
         );
 
@@ -1533,10 +2026,10 @@ mod tests {
         // this too; the point is that the cache never gets to answer before it.
         fs::write(&path, b"WFM1").unwrap();
         assert!(
-            cached_response(&responses, &path, file_id, 20).is_none(),
+            check_cached().is_none(),
             "a replaced artifact is not the artifact the response was read from"
         );
-        assert!(read_or_invalidate_artifact(&path, 20).unwrap().is_none());
+        assert!(read_or_invalidate_artifact(&path, 20, None).unwrap().is_none());
 
         // The timestamp half of the identity on its own, asserted against a
         // synthetic stamp so this does not rest on filesystem resolution.
@@ -1557,6 +2050,6 @@ mod tests {
         // And an artifact that is gone: the entry outlives the file only if
         // nothing looks.
         fs::remove_file(&path).unwrap();
-        assert!(cached_response(&responses, &path, file_id, 20).is_none());
+        assert!(check_cached().is_none());
     }
 }

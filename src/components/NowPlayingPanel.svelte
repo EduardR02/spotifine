@@ -16,7 +16,7 @@
   import WindowControls from "./WindowControls.svelte";
   import { drawsWindowControls, frame } from "../lib/window-frame.svelte.js";
   import { coverTone } from "../lib/covertone.svelte.js";
-  import { haze } from "../lib/ambient.svelte.js";
+  import { haze, watchHazeBackdrop } from "../lib/ambient.svelte.js";
   import { panel as panelState } from "../lib/panel.svelte.js";
   import { formatTime } from "../lib/time.js";
   import { scrollbar } from "../lib/scrollbar.js";
@@ -265,7 +265,205 @@
   const EDGE_FADE = 96;
 
   let stageEl = $state(null);
+  let detailsCanvas = $state(null);
+  let detailsVisible = $state(false);
+  let edgeEls = $state([null, null, null, null]);
+  let floatLayout = $state.raw(null);
+  let panelMetrics = { left: 0, top: 0, width: 0, height: 0 };
+  let lastVideoFit = null;
+  let hazeBackdrop = null;
   let pixelRatio = $state(window.devicePixelRatio || 1);
+
+  /* Eased ramp matching the original edge dissolve stops (0 -> 1 inward). */
+  const DISSOLVE_STOPS = [
+    [0, 0], [0.15, 0.06], [0.3, 0.22], [0.5, 0.5], [0.7, 0.78], [0.85, 0.94], [1, 1],
+  ];
+  const EDGE_CPU = { willReadFrequently: true };
+  let edgeMaskScratch = null;
+  let detailsScratch = null;
+
+  function drawHazeSlice(ctx, dx, dy, dw, dh, winX, winY, winW, winH) {
+    const src = hazeBackdrop?.canvas;
+    const vw = window.innerWidth || 1;
+    const vh = window.innerHeight || 1;
+    if (src && src.width > 0 && src.height > 0) {
+      const slide = hazeBackdrop.shift;
+      const k = slide ? slide.stretch : 1;
+      const x0 = slide ? slide.edge - slide.from * k : 0;
+      const scaleX = src.width / (vw * k);
+      const scaleY = src.height / vh;
+      const sx = Math.max(0, Math.min(src.width, (winX - x0) * scaleX));
+      const sy = Math.max(0, Math.min(src.height, winY * scaleY));
+      const sw = Math.max(1, Math.min(src.width - sx, winW * scaleX));
+      const sh = Math.max(1, Math.min(src.height - sy, winH * scaleY));
+      ctx.drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh);
+      return;
+    }
+    ctx.fillStyle = "#09090b";
+    ctx.fillRect(dx, dy, dw, dh);
+  }
+
+  function addRampStops(grad, from, to, invert = false) {
+    for (const [t, alpha] of DISSOLVE_STOPS) {
+      const pos = from + (to - from) * t;
+      grad.addColorStop(Math.min(1, Math.max(0, pos)), `rgb(0 0 0 / ${invert ? 1 - alpha : alpha})`);
+    }
+  }
+
+  /** Paints the 4 static edge-dissolve overlay canvases with exact (1 - α)
+      ambient haze over the floating video edges, keeping <video> unmasked. */
+  function paintEdgeStrips() {
+    const layout = floatLayout;
+    if (!layout) return;
+    const { box, x0, x1, y0, y1, floatX, floatY, dx, dy } = layout;
+    const vw = Math.max(0, x1 - x0);
+    const vh = Math.max(0, y1 - y0);
+    const topStart = Math.max(0, y0 - 1);
+    const topH = floatY ? Math.max(0, y0 + dy - topStart) : 0;
+    const botStart = floatY ? Math.max(0, y1 - dy) : 0;
+    const botH = floatY ? Math.max(0, Math.min(box.height, y1 + 1) - botStart) : 0;
+    const midTop = floatY ? y0 + dy : y0;
+    const midH = Math.max(0, (floatY ? y1 - dy : y1) - midTop);
+    const leftStart = Math.max(0, x0 - 1);
+    const leftW = floatX ? Math.max(0, x0 + dx - leftStart) : 0;
+    const rightStart = floatX ? Math.max(0, x1 - dx) : 0;
+    const rightW = floatX ? Math.max(0, Math.min(box.width, x1 + 1) - rightStart) : 0;
+
+    const specs = [
+      floatY && vw > 0 && topH > 0 ? { x: x0, y: topStart, w: vw, h: topH, kind: "top", pad: y0 - topStart } : null,
+      floatY && vw > 0 && botH > 0 ? { x: x0, y: botStart, w: vw, h: botH, kind: "bottom", pad: botH - dy } : null,
+      floatX && leftW > 0 && midH > 0 ? { x: leftStart, y: midTop, w: leftW, h: midH, kind: "left", pad: x0 - leftStart } : null,
+      floatX && rightW > 0 && midH > 0 ? { x: rightStart, y: midTop, w: rightW, h: midH, kind: "right", pad: rightW - dx } : null,
+    ];
+
+    const scale = Math.min(pixelRatio || 1, 1.5);
+    for (let i = 0; i < 4; i++) {
+      const canvas = edgeEls[i];
+      const spec = specs[i];
+      if (!canvas) continue;
+      if (!spec) {
+        canvas.hidden = true;
+        continue;
+      }
+      canvas.hidden = false;
+      canvas.style.left = `${round(spec.x)}px`;
+      canvas.style.top = `${round(spec.y)}px`;
+      canvas.style.width = `${round(spec.w)}px`;
+      canvas.style.height = `${round(spec.h)}px`;
+      const W = Math.max(1, Math.round(spec.w * scale));
+      const H = Math.max(1, Math.round(spec.h * scale));
+      if (canvas.width !== W) canvas.width = W;
+      if (canvas.height !== H) canvas.height = H;
+      const ctx = canvas.getContext("2d", EDGE_CPU);
+      if (!ctx) continue;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalCompositeOperation = "copy";
+      drawHazeSlice(ctx, 0, 0, W, H, box.left + spec.x, box.top + spec.y, spec.w, spec.h);
+
+      const mask = (edgeMaskScratch ??= document.createElement("canvas"));
+      if (mask.width !== W) mask.width = W;
+      if (mask.height !== H) mask.height = H;
+      const m = mask.getContext("2d", EDGE_CPU);
+      if (!m) continue;
+      m.setTransform(1, 0, 0, 1, 0, 0);
+      m.globalCompositeOperation = "source-over";
+      m.clearRect(0, 0, W, H);
+      const kx = W / spec.w;
+      const ky = H / spec.h;
+
+      if (spec.kind === "top" || spec.kind === "bottom") {
+        const g = spec.kind === "top"
+          ? m.createLinearGradient(0, spec.pad * ky, 0, (spec.pad + dy) * ky)
+          : m.createLinearGradient(0, dy * ky, 0, 0);
+        addRampStops(g, 0, 1);
+        m.fillStyle = g;
+        m.fillRect(0, 0, W, H);
+        if (floatX && dx > 0 && spec.w > 0) {
+          const gx = m.createLinearGradient(0, 0, W, 0);
+          const fx = Math.min(0.5, dx / spec.w);
+          addRampStops(gx, 0, fx);
+          addRampStops(gx, 1 - fx, 1, true);
+          m.globalCompositeOperation = "destination-in";
+          m.fillStyle = gx;
+          m.fillRect(0, 0, W, H);
+        }
+      } else {
+        const g = spec.kind === "left"
+          ? m.createLinearGradient(spec.pad * kx, 0, (spec.pad + dx) * kx, 0)
+          : m.createLinearGradient(dx * kx, 0, 0, 0);
+        addRampStops(g, 0, 1);
+        m.fillStyle = g;
+        m.fillRect(0, 0, W, H);
+      }
+
+      // destination-out multiplies destination alpha by (1 - maskAlpha), giving
+      // exact (1 - α_x * α_y) haze over the unmasked video everywhere.
+      ctx.globalCompositeOperation = "destination-out";
+      ctx.drawImage(mask, 0, 0);
+      ctx.globalCompositeOperation = "source-over";
+    }
+  }
+
+  function alignDetailsCanvas() {
+    if (!detailsCanvas || !scrollEl || !detailsEl) return;
+    const offset = scrollEl.scrollTop - detailsEl.offsetTop;
+    detailsCanvas.style.transform = `translate3d(0, ${offset}px, 0)`;
+  }
+
+  /** Renders the frosted details backdrop onto a small ~96x160 canvas using
+      the exact --frost-video filter chain and --tint-video overlay. */
+  function paintDetailsBlur(video = frontEl) {
+    const canvas = detailsCanvas;
+    if (!canvas || !videoShown || !open || !detailsVisible) return;
+    const boxW = panelMetrics.width || panelEl?.clientWidth || 0;
+    const boxH = panelMetrics.height || panelEl?.clientHeight || 0;
+    if (boxW <= 0 || boxH <= 0) return;
+
+    const cw = 96;
+    const ch = Math.max(64, Math.min(200, Math.round((cw * boxH) / boxW)));
+    if (canvas.width !== cw) canvas.width = cw;
+    if (canvas.height !== ch) canvas.height = ch;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const kx = cw / boxW;
+    const ky = ch / boxH;
+    const blurPx = Math.max(2, 32 * kx);
+    const pad = Math.ceil(blurPx * 2);
+    const sw = cw + pad * 2;
+    const sh = ch + pad * 2;
+    const scratch = (detailsScratch ??= document.createElement("canvas"));
+    if (scratch.width !== sw) scratch.width = sw;
+    if (scratch.height !== sh) scratch.height = sh;
+    const sctx = scratch.getContext("2d");
+    if (!sctx) return;
+
+    sctx.setTransform(1, 0, 0, 1, 0, 0);
+    sctx.filter = "none";
+    drawHazeSlice(sctx, pad, pad, cw, ch, panelMetrics.left, panelMetrics.top, boxW, boxH);
+    if (video && video.readyState >= 2) {
+      const fit = lastVideoFit ?? { sx: 0, sy: 0, w: boxW, h: boxH };
+      try {
+        sctx.drawImage(video, pad + fit.sx * kx, pad + fit.sy * ky, fit.w * kx, fit.h * ky);
+      } catch {
+        // Transitional decoder state: keep ambient haze fill until next frame.
+      }
+    }
+    // Clamp outer edges into the blur padding so blur() never darkens borders.
+    sctx.drawImage(scratch, pad, pad, cw, 1, pad, 0, cw, pad);
+    sctx.drawImage(scratch, pad, pad + ch - 1, cw, 1, pad, pad + ch, cw, pad);
+    sctx.drawImage(scratch, pad, 0, 1, sh, 0, 0, pad, sh);
+    sctx.drawImage(scratch, pad + cw - 1, 0, 1, sh, pad + cw, 0, pad, sh);
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.save();
+    ctx.filter = `blur(${blurPx.toFixed(1)}px) saturate(2.1) brightness(${videoGain}) brightness(0.21)`;
+    ctx.drawImage(scratch, -pad, -pad);
+    ctx.restore();
+    ctx.fillStyle = "rgb(10 11 14 / 0.18)";
+    ctx.fillRect(0, 0, cw, ch);
+  }
 
   /* Dragging the window to another screen changes the ratio. */
   $effect(() => {
@@ -314,30 +512,36 @@
     const stage = stageEl;
     if (!panel || !stage) return;
     const box = panel.getBoundingClientRect();
+    panelMetrics = { left: box.left, top: box.top, width: box.width, height: box.height };
+    panel.style.setProperty("--np-h", `${round(box.height)}px`);
     const left = box.left / window.innerWidth;
     let fit = null;
     for (const [source, el] of Object.entries(loops)) {
       const placed = fitLoop(el, box);
       if (source === shown.loop) fit = placed;
     }
+    lastVideoFit = fit;
     let visible = null;
     if (fit) {
       const { sx, sy, w, h } = fit;
       const floatX = sx > 0.5;
       const floatY = sy > 0.5;
-      stage.classList.toggle("float", floatX || floatY);
       if (floatX || floatY) {
         const dx = floatX ? Math.min(EDGE_FADE, sx * 3, w * 0.2) : 0;
         const dy = floatY ? Math.min(EDGE_FADE, sy * 3, h * 0.2) : 0;
-        const vars = {
-          "--x0": `${floatX ? round(sx) : -1}px`,
-          "--x1": `${round(floatX ? sx + w : box.width + 1)}px`,
-          "--y0": `${floatY ? round(sy) : -1}px`,
-          "--y1": `${round(floatY ? sy + h : box.height + 1)}px`,
-          "--dx": `${round(dx)}px`,
-          "--dy": `${round(dy)}px`,
+        floatLayout = {
+          box: { left: box.left, top: box.top, width: box.width, height: box.height },
+          x0: floatX ? sx : 0,
+          x1: floatX ? sx + w : box.width,
+          y0: floatY ? sy : 0,
+          y1: floatY ? sy + h : box.height,
+          floatX,
+          floatY,
+          dx,
+          dy,
         };
-        for (const [name, value] of Object.entries(vars)) stage.style.setProperty(name, value);
+      } else {
+        floatLayout = null;
       }
       visible = {
         x: round(box.left + Math.max(0, sx)),
@@ -345,6 +549,12 @@
         w: round(Math.min(w, box.width)),
         h: round(Math.min(h, box.height)),
       };
+    } else {
+      floatLayout = null;
+    }
+    if (detailsVisible && videoShown) {
+      alignDetailsCanvas();
+      paintDetailsBlur();
     }
     /* Only a video on screen has colour to carry on (`fit` is the one on
        screen). And while the edge is being dragged the haze is slid, not
@@ -406,6 +616,87 @@
     return () => observer.disconnect();
   }
   $effect(() => watchPassed(headSentinel, "-56px 0px 0px 0px", (v) => (headOver = v)));
+
+  /* Observe whether .np-details is scrolled into view so the blurred details
+     canvas never runs requestVideoFrameCallback while below the fold. */
+  $effect(() => {
+    const root = scrollEl;
+    const target = detailsEl;
+    if (!open || !root || !target) {
+      detailsVisible = false;
+      return;
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      detailsVisible = entry.isIntersecting;
+    }, { root });
+    observer.observe(target);
+    return () => {
+      observer.disconnect();
+      detailsVisible = false;
+    };
+  });
+
+  /* Subscribe to ambient haze backdrop changes for static floating edge strips
+     and blurred details margins. */
+  $effect(() => {
+    if (!open || !videoShown) return;
+    return watchHazeBackdrop((next) => {
+      hazeBackdrop = next;
+      paintEdgeStrips();
+      if (detailsVisible) paintDetailsBlur();
+    });
+  });
+
+  /* Repaint static edge-dissolve canvases whenever float layout or DPR changes. */
+  $effect(() => {
+    floatLayout;
+    pixelRatio;
+    edgeEls[0];
+    edgeEls[1];
+    edgeEls[2];
+    edgeEls[3];
+    untrack(paintEdgeStrips);
+  });
+
+  /* Keep the blurred details canvas aligned with the fixed <video> behind
+     .np-scroll only while details are visible over a Canvas video. */
+  $effect(() => {
+    const root = scrollEl;
+    if (!open || !videoShown || !detailsVisible || !root || !detailsCanvas || !detailsEl) return;
+    alignDetailsCanvas();
+    const onScroll = () => alignDetailsCanvas();
+    root.addEventListener("scroll", onScroll, { passive: true });
+    return () => root.removeEventListener("scroll", onScroll);
+  });
+
+  /* Drive the small ~96x160 blurred details canvas via requestVideoFrameCallback,
+     strictly gated on visibility, non-minimized window, and playing video. */
+  $effect(() => {
+    const video = frontEl;
+    const canvas = detailsCanvas;
+    const active = open && videoShown && detailsVisible && pageVisible && !frame.minimized && !document.hidden;
+    const playing = canvasPlaying;
+    void videoGain;
+    if (!active || !canvas || !video) return;
+    untrack(() => {
+      alignDetailsCanvas();
+      paintDetailsBlur(video);
+    });
+    if (!playing || typeof video.requestVideoFrameCallback !== "function") return;
+    let cancelled = false;
+    let handle = 0;
+    const step = () => {
+      handle = 0;
+      if (cancelled || frame.minimized || document.hidden) return;
+      paintDetailsBlur(video);
+      handle = video.requestVideoFrameCallback(step);
+    };
+    handle = video.requestVideoFrameCallback(step);
+    return () => {
+      cancelled = true;
+      if (handle) video.cancelVideoFrameCallback(handle);
+    };
+  });
 
   function revealDetails() {
     const top = (detailsEl?.offsetTop ?? 0) - 72;
@@ -486,6 +777,12 @@
           onerror={handleCanvasError}
         ></video>
       {/each}
+      {#if floatLayout}
+        <canvas class="np-edge" bind:this={edgeEls[0]} aria-hidden="true"></canvas>
+        <canvas class="np-edge" bind:this={edgeEls[1]} aria-hidden="true"></canvas>
+        <canvas class="np-edge" bind:this={edgeEls[2]} aria-hidden="true"></canvas>
+        <canvas class="np-edge" bind:this={edgeEls[3]} aria-hidden="true"></canvas>
+      {/if}
     </div>
 
     <div class="np-scroll" bind:this={scrollEl} use:scrollbar={{ top: 56 }}>
@@ -510,6 +807,11 @@
       {#if open}
       {#key current.id}
         <div class="np-details" bind:this={detailsEl}>
+          {#if videoShown}
+            <div class="np-details-frost" aria-hidden="true">
+              <canvas class="np-details-canvas" bind:this={detailsCanvas}></canvas>
+            </div>
+          {/if}
           {#if current.album_id || current.album_name}
             <button
               class="np-card glass-card np-album"

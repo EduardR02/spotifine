@@ -1,7 +1,7 @@
 use std::{io, time::Duration};
 
 use symphonia::core::{
-    audio::SampleBuffer,
+    audio::{AudioBufferRef, SampleBuffer, Signal},
     codecs::{Decoder, DecoderOptions, CODEC_TYPE_MP3, CODEC_TYPE_VORBIS},
     errors::Error,
     formats::{FormatOptions, SeekMode, SeekTo},
@@ -17,7 +17,7 @@ use crate::{NUM_CHANNELS, SAMPLE_RATE, player::NormalisationData, symphonia_util
 pub struct SymphoniaDecoder {
     probe_result: ProbeResult,
     decoder: Box<dyn Decoder>,
-    sample_buffer: Option<SampleBuffer<f64>>,
+    sample_buffer: Option<SampleBuffer<f32>>,
     seek_frame: Option<u64>,
     pending: Option<(AudioPacketPosition, AudioPacket)>,
 }
@@ -223,6 +223,13 @@ impl AudioDecoder for SymphoniaDecoder {
     }
 
     fn next_packet(&mut self) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>> {
+        self.next_packet_into(Vec::new())
+    }
+
+    fn next_packet_into(
+        &mut self,
+        mut buf: Vec<f32>,
+    ) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>> {
         if let Some(packet) = self.pending.take() {
             return Ok(Some(packet));
         }
@@ -248,26 +255,58 @@ impl AudioDecoder for SymphoniaDecoder {
 
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
-                    let sample_buffer = match self.sample_buffer.as_mut() {
-                        Some(buffer) => buffer,
-                        None => {
-                            let spec = *decoded.spec();
-                            let duration = decoded.capacity() as u64;
-                            self.sample_buffer.insert(SampleBuffer::new(duration, spec))
+                    let (frames, trim) = match decoded {
+                        AudioBufferRef::F32(audio_buf)
+                            if audio_buf.spec().channels.count() == NUM_CHANNELS as usize =>
+                        {
+                            let frames = audio_buf.frames();
+                            if frames == 0 {
+                                continue;
+                            }
+                            let trim = self.seek_frame.map_or(0, |target| {
+                                target.saturating_sub(source_frame).min(frames as u64) as usize
+                            });
+                            if trim == frames {
+                                continue;
+                            }
+                            let left = &audio_buf.chan(0)[trim..];
+                            let right = &audio_buf.chan(1)[trim..];
+                            buf.clear();
+                            buf.reserve(left.len() * NUM_CHANNELS as usize);
+                            for (&l, &r) in left.iter().zip(right.iter()) {
+                                buf.push(l);
+                                buf.push(r);
+                            }
+                            (frames, trim)
+                        }
+                        other => {
+                            let sample_buffer = match self.sample_buffer.as_mut() {
+                                Some(buffer) => buffer,
+                                None => {
+                                    let spec = *other.spec();
+                                    let duration = other.capacity() as u64;
+                                    self.sample_buffer.insert(SampleBuffer::new(duration, spec))
+                                }
+                            };
+
+                            sample_buffer.copy_interleaved_ref(other);
+                            let samples = sample_buffer.samples();
+                            let frames = samples.len() / NUM_CHANNELS as usize;
+                            if frames == 0 {
+                                continue;
+                            }
+                            let trim = self.seek_frame.map_or(0, |target| {
+                                target.saturating_sub(source_frame).min(frames as u64) as usize
+                            });
+                            if trim == frames {
+                                continue;
+                            }
+                            buf.clear();
+                            buf.extend_from_slice(&samples[trim * NUM_CHANNELS as usize..]);
+                            (frames, trim)
                         }
                     };
-
-                    sample_buffer.copy_interleaved_ref(decoded);
-                    let samples = sample_buffer.samples();
-                    let frames = samples.len() / NUM_CHANNELS as usize;
-                    if frames == 0 {
-                        continue;
-                    }
-                    let trim = self.seek_frame.map_or(0, |target|
-                        target.saturating_sub(source_frame).min(frames as u64) as usize);
-                    if trim == frames {
-                        continue;
-                    }
+                    let _ = frames;
                     self.seek_frame = None;
                     let source_frame = source_frame + trim as u64;
                     let packet_position = AudioPacketPosition {
@@ -276,8 +315,7 @@ impl AudioDecoder for SymphoniaDecoder {
                         revision: 0,
                         skipped,
                     };
-                    let samples = AudioPacket::Samples(samples[trim * NUM_CHANNELS as usize..].to_vec());
-                    return Ok(Some((packet_position, samples)));
+                    return Ok(Some((packet_position, AudioPacket::Samples(buf))));
                 }
                 Err(Error::DecodeError(_)) => {
                     // The packet failed to decode due to corrupted or invalid data, get a new

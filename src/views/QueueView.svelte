@@ -4,7 +4,7 @@
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
   import ArtistLinks from "../components/ArtistLinks.svelte";
-  import { formatTime, formatTotal } from "../lib/time.js";
+  import { formatTime, formatTotalMs } from "../lib/time.js";
   import { observeStuck } from "../lib/sticky.js";
   import { rowWindow } from "../lib/virtual.js";
   import { vuMeter } from "../lib/vu-meter.js";
@@ -26,8 +26,14 @@
       ? [playback.current_index, ...(playback.upcoming ?? [])]
       : (playback.upcoming ?? []),
   );
-  const upNext = $derived(rows.slice(1));
-  const upNextTotal = $derived(formatTotal(upNext.map((qi) => queue[qi]).filter(Boolean)));
+  const upNextCount = $derived(Math.max(0, rows.length - 1));
+  const upNextTotal = $derived.by(() => {
+    let ms = 0;
+    for (let k = 1; k < rows.length; k++) {
+      ms += queue[rows[k]]?.duration_ms || 0;
+    }
+    return formatTotalMs(ms);
+  });
 
   /* The queue row is the one track row the shared TrackList does not render:
      its trailing cell is a reorder/remove cluster rather than a menu. Its five
@@ -186,25 +192,29 @@
   /** True when the tracks currently in the window still exist in `list` —
    *  i.e. `list` is the same plan edited in place (moved/appended, or a
    *  remove that may have taken one visible row with it), not a whole new
-   *  one. Window-sized, so it is cheap on the rare full states that replace
-   *  the queue array. */
+   *  one. Single O(W + N) scan with early exit once aligned. */
   function windowAligned(prevRows, prevQueue, list) {
     const f = curFirst;
     const l = Math.min(curLast, prevRows.length);
-    let missing = 0;
+    const wanted = new Map();
+    let remaining = 0;
     for (let k = f; k < l; k++) {
       const uri = prevQueue[prevRows[k]]?.uri;
       if (uri == null) continue;
-      let found = false;
-      for (let j = 0; j < list.length; j++) {
-        if (queue[list[j]]?.uri === uri) {
-          found = true;
-          break;
-        }
-      }
-      if (!found && ++missing > 1) return false;
+      wanted.set(uri, (wanted.get(uri) ?? 0) + 1);
+      remaining++;
     }
-    return true;
+    if (remaining <= 1) return true;
+    for (let j = 0; j < list.length; j++) {
+      const uri = queue[list[j]]?.uri;
+      const count = uri != null ? wanted.get(uri) : undefined;
+      if (count !== undefined) {
+        remaining -= count;
+        wanted.delete(uri);
+        if (remaining <= 1) return true;
+      }
+    }
+    return remaining <= 1;
   }
 
   /*
@@ -280,7 +290,7 @@
     <h1 class="page-title">Queue</h1>
     {#if rows.length}
       <p class="detail-meta" style="margin-top:var(--s3)">
-        <span class="num">{upNext.length} {upNext.length === 1 ? "song" : "songs"} up next</span>
+        <span class="num">{upNextCount} {upNextCount === 1 ? "song" : "songs"} up next</span>
         <span class="sep">/</span><span class="num">{upNextTotal}</span>
         <span class="sep">/</span><span class="num">{queue.length} in the queue</span>
       </p>
@@ -305,7 +315,7 @@
 
       <div
         bind:this={bodyEl}
-        style="overflow-anchor: none; position: relative"
+        style="overflow-anchor: none; position: relative; contain: size layout style"
         style:height="{rows.length * ROW_H}px"
         onfocusin={retainRowFocus}
         onfocusout={releaseRowFocus}

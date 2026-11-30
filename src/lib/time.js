@@ -61,14 +61,8 @@ export function formatBytes(bytes) {
   return `${value.toFixed(decimals)} ${units[unit]}`;
 }
 
-/**
- * Summed duration of a track list, as "8 hr 12 min" or "38 min 12 sec".
- *
- * Under an hour it keeps seconds: a five-track playlist rounded to whole
- * minutes threw away most of what the number was telling you.
- */
-export function formatTotal(tracks) {
-  const ms = tracks.reduce((sum, t) => sum + (t?.duration_ms || 0), 0);
+/** Formats a summed duration in ms as "8 hr 12 min" or "38 min 12 sec". */
+export function formatTotalMs(ms) {
   if (!Number.isFinite(ms) || ms <= 0) return "0 sec";
   const total = Math.round(ms / 1000);
   if (total >= 3600) {
@@ -81,4 +75,16 @@ export function formatTotal(tracks) {
   const s = total % 60;
   if (m === 0) return `${s} sec`;
   return s > 0 ? `${m} min ${s} sec` : `${m} min`;
+}
+
+/**
+ * Summed duration of a track list, as "8 hr 12 min" or "38 min 12 sec".
+ *
+ * Under an hour it keeps seconds: a five-track playlist rounded to whole
+ * minutes threw away most of what the number was telling you.
+ */
+export function formatTotal(tracks) {
+  let ms = 0;
+  for (let i = 0; i < tracks.length; i++) ms += tracks[i]?.duration_ms || 0;
+  return formatTotalMs(ms);
 }

@@ -21,6 +21,7 @@
   import WindowControls from "./WindowControls.svelte";
   import { drawsWindowControls } from "../lib/window-frame.svelte.js";
   import { nowPlayingShown } from "../lib/panel.svelte.js";
+  import { watchStuckHeight } from "../lib/sticky.js";
 
   let field = $state(null);
   const framed = $derived(drawsWindowControls && !nowPlayingShown());
@@ -53,6 +54,9 @@
      content is passing under the bar and the bar takes its glass. */
   let edge = $state(null);
   let covering = $state(false);
+  let stuckHeight = $state(0);
+
+  $effect(() => watchStuckHeight((height) => (stuckHeight = height)));
 
   $effect(() => {
     const node = edge;
@@ -155,9 +159,15 @@
 <div class="topbar-sentinel" aria-hidden="true" bind:this={sentinel}></div>
 <div class="topbar-sentinel topbar-edge" aria-hidden="true" bind:this={edge}></div>
 
+<!-- Single unified sticky backdrop band behind `.topbar`, any stuck
+     sub-header, and the top melt fade: 1 GPU blur pass instead of 4. -->
+{#if covering || stuckHeight > 0}
+  <div class="scroll-top-band" style:--stuck-h="{stuckHeight}px" aria-hidden="true"></div>
+{/if}
+
 <!-- The bar's empty parts move the window. With the now-playing panel
      closed, the window's controls end the bar; open, the panel has them. -->
-<div class="topbar" class:scrolled class:glass-strip={covering} class:framed data-tauri-drag-region="deep">
+<div class="topbar" class:scrolled class:covering={covering || stuckHeight > 0} class:framed data-tauri-drag-region="deep">
   <div class="hist">
     <button class="round" title="Back (Alt ←)" disabled={!canGoBack()} onclick={goBack}>
       <Icon name="back" size={16} />
@@ -201,8 +211,3 @@
 
   {#if framed}<WindowControls />{/if}
 </div>
-
-<!-- The melt under the bar (app.css, THE MELT), only while the bar covers
-     the page. A sibling, not a child: the bar is the backdrop root of what
-     it holds, and a band in it could only frost the bar. -->
-{#if covering}<div class="topbar-melt" aria-hidden="true"></div>{/if}

@@ -45,6 +45,7 @@ export function scrollbar(node, options = {}) {
   let range = 0; // scrollHeight - clientHeight
   let travel = 0; // px the thumb can move
   let shown = false;
+  let hasFoot = false;
   let held = false; // pointer on the bar, or dragging it
   let wokeAt = 0;
   let timer = 0;
@@ -66,8 +67,14 @@ export function scrollbar(node, options = {}) {
   }
 
   function place() {
-    const y = PAD + (range > 0 ? (Math.min(node.scrollTop, range) / range) * travel : 0);
+    const top = node.scrollTop;
+    const y = PAD + (range > 0 ? (Math.min(top, range) / range) * travel : 0);
     thumb.style.transform = `translate3d(0, ${y}px, 0)`;
+    const foot = range > 0 && top < range - 1;
+    if (foot !== hasFoot) {
+      hasFoot = foot;
+      node.classList.toggle("foot-melt", foot);
+    }
   }
 
   function show(on) {
@@ -197,6 +204,7 @@ export function scrollbar(node, options = {}) {
       window.removeEventListener("resize", onWindowResize);
       node.removeEventListener("scroll", onScroll);
       node.removeEventListener("pointermove", onPoint);
+      node.classList.remove("foot-melt");
       track.remove();
     },
   };

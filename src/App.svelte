@@ -27,6 +27,7 @@
   import CreditsDialog from "./components/CreditsDialog.svelte";
   import NowPlayingPanel from "./components/NowPlayingPanel.svelte";
   import Ambient from "./components/Ambient.svelte";
+  import GlassRim from "./components/GlassRim.svelte";
   import { scrollbar } from "./lib/scrollbar.js";
   import { watchPool } from "./lib/pool.js";
   import { frost, shiftHaze } from "./lib/ambient.svelte.js";
@@ -597,6 +598,7 @@
         <SettingsView />
       {/if}
     </div>
+    <GlassRim />
   </main>
 
   <NowPlayingPanel open={nowPlayingShown()} />

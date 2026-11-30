@@ -31,13 +31,21 @@ pub enum AudioPacketError {
 pub type AudioPacketResult<T> = Result<T, AudioPacketError>;
 
 pub enum AudioPacket {
-    Samples(Vec<f64>),
+    Samples(Vec<f32>),
     Raw(Vec<u8>),
 }
 
 impl AudioPacket {
     #[inline]
-    pub fn samples(&self) -> AudioPacketResult<&[f64]> {
+    pub fn samples(&self) -> AudioPacketResult<&[f32]> {
+        match self {
+            AudioPacket::Samples(s) => Ok(s),
+            AudioPacket::Raw(_) => Err(AudioPacketError::Raw),
+        }
+    }
+
+    #[inline]
+    pub fn into_samples(self) -> AudioPacketResult<Vec<f32>> {
         match self {
             AudioPacket::Samples(s) => Ok(s),
             AudioPacket::Raw(_) => Err(AudioPacketError::Raw),
@@ -81,6 +89,12 @@ impl Deref for AudioPacketPosition {
 pub trait AudioDecoder {
     fn seek(&mut self, position_ms: u32) -> Result<u32, DecoderError>;
     fn next_packet(&mut self) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>>;
+    fn next_packet_into(
+        &mut self,
+        _buffer: Vec<f32>,
+    ) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>> {
+        self.next_packet()
+    }
 }
 
 impl From<DecoderError> for librespot_core::error::Error {

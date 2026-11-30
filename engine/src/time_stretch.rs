@@ -300,7 +300,9 @@ pub struct Wsola {
     /// Target-to-optimal transition weights over `2 * window`.
     transition: Vec<f32>,
     input: Vec<f32>,
-    /// Absolute frame index of `input[0]` since stream start.
+    /// Read cursor (in frames) into `input`, avoiding a `drain` memmove on every hop.
+    input_offset: usize,
+    /// Absolute frame index of `input[input_offset * CHANNELS]` since stream start.
     input_start: usize,
     /// Real source frames accepted since the last reset (padding used to flush
     /// EOF is deliberately excluded).
@@ -392,6 +394,7 @@ impl Wsola {
             hann,
             transition,
             input: Vec::new(),
+            input_offset: 0,
             input_start: 0,
             input_frames: 0,
             emitted_frames: 0,
@@ -418,6 +421,7 @@ impl Wsola {
 
     pub fn reset(&mut self) {
         self.input.clear();
+        self.input_offset = 0;
         self.input_start = 0;
         self.input_frames = 0;
         self.emitted_frames = 0;
@@ -455,6 +459,16 @@ impl Wsola {
             .max(0.0) as usize
     }
 
+    #[inline]
+    fn input_slice(&self) -> &[f32] {
+        &self.input[self.input_offset * CHANNELS..]
+    }
+
+    #[inline]
+    fn input_avail_frames(&self) -> usize {
+        self.input.len() / CHANNELS - self.input_offset
+    }
+
     /// Retire WSOLA at the already-emitted source clock, not at the decoder
     /// head. Keep its real lookahead and blend the staged continuation into it;
     /// after this one bounded handover exact 1x has no stretcher at all.
@@ -465,9 +479,10 @@ impl Wsola {
         let offset = (start - self.input_start) * CHANNELS;
         let remaining = self.input_frames.saturating_sub(start);
         let blend = self.hop.min(remaining).min(self.staged.len() / CHANNELS);
+        let input = self.input_slice();
         for frame in 0..remaining {
             for channel in 0..CHANNELS {
-                let raw = self.input[offset + frame * CHANNELS + channel];
+                let raw = input[offset + frame * CHANNELS + channel];
                 let sample = if frame < blend {
                     let weight = self.hann[frame];
                     self.staged[frame * CHANNELS + channel] * (1.0 - weight) + raw * weight
@@ -482,8 +497,10 @@ impl Wsola {
         debug_assert!(input.len().is_multiple_of(CHANNELS));
         self.input_frames += input.len() / CHANNELS;
         self.input.extend_from_slice(input);
-        if self.continuous_start && self.input.len() >= self.hop * CHANNELS {
-            self.staged.extend_from_slice(&self.input[..self.hop * CHANNELS]);
+        if self.continuous_start && self.input_avail_frames() >= self.hop {
+            let start = self.input_offset * CHANNELS;
+            self.staged
+                .extend_from_slice(&self.input[start..start + self.hop * CHANNELS]);
             self.continuous_start = false;
         }
         while self.can_perform() {
@@ -499,7 +516,10 @@ impl Wsola {
                 .max(self.search_idx + self.search_size() as i64)
                 .max(self.input_start as i64);
             let required_frames = (required_end - self.input_start as i64) as usize;
-            self.input.resize(required_frames * CHANNELS, 0.0);
+            let needed_len = (self.input_offset + required_frames) * CHANNELS;
+            if self.input.len() < needed_len {
+                self.input.resize(needed_len, 0.0);
+            }
             if !self.can_perform() {
                 break;
             }
@@ -528,7 +548,7 @@ impl Wsola {
     /// input. Neither index has to be non-negative — a block that reaches
     /// before the start of the stream is zero-prepended by `extract`.
     fn can_perform(&self) -> bool {
-        let avail = self.input.len() / CHANNELS;
+        let avail = self.input_avail_frames();
         let origin = self.input_start as i64;
         self.target_idx - origin + self.window as i64 <= avail as i64
             && self.search_idx - origin + self.search_size() as i64 <= avail as i64
@@ -548,7 +568,7 @@ impl Wsola {
             // The natural continuation sits inside the search region: no
             // search needed, the target block IS the optimal block.
             extract(
-                &self.input,
+                &self.input[self.input_offset * CHANNELS..],
                 self.input_start,
                 self.target_idx,
                 window,
@@ -568,7 +588,7 @@ impl Wsola {
             ));
             let optimal_abs = self.search_idx + best as i64;
             extract(
-                &self.input,
+                &self.input[self.input_offset * CHANNELS..],
                 self.input_start,
                 optimal_abs,
                 window,
@@ -619,17 +639,23 @@ impl Wsola {
         self.source_time += hop as f64 * self.speed as f64;
         self.search_idx = self.source_time.round() as i64 - self.center_offset;
 
-        // Drop input no candidate can reach again.
-        // Also retain un-emitted real lookahead for a future exact-1x
-        // handover, even when a high-rate analysis hop runs beyond it.
+        // Advance read cursor past input no candidate can reach again, compacting
+        // lazily instead of shifting the whole buffer on every hop.
         let emitted_source = self.rate_origin_input
             + (self.emitted_frames as f64 - self.rate_origin_output) * self.speed as f64;
         let earliest = self.target_idx.min(self.search_idx)
             .min(emitted_source.floor() as i64);
         if earliest > self.input_start as i64 {
-            let drop = ((earliest - self.input_start as i64) as usize) * CHANNELS;
-            self.input.drain(..drop);
+            let drop_frames = (earliest - self.input_start as i64) as usize;
+            self.input_offset += drop_frames;
             self.input_start = earliest as usize;
+            if self.input_offset >= 16_384
+                || (self.input_offset >= 4_096
+                    && self.input_offset * CHANNELS * 2 >= self.input.len())
+            {
+                self.input.drain(..self.input_offset * CHANNELS);
+                self.input_offset = 0;
+            }
         }
     }
 
@@ -642,7 +668,7 @@ impl Wsola {
     /// `abs_start`, zero-filling anything before the start of the stream.
     fn extract_target(&mut self, abs_start: i64, frames: usize) {
         extract(
-            &self.input,
+            &self.input[self.input_offset * CHANNELS..],
             self.input_start,
             abs_start,
             frames,
@@ -657,16 +683,23 @@ impl Wsola {
     fn find_optimal_candidate(&mut self, exclude: (i64, i64)) -> usize {
         self.search_count += 1;
 
-        // Materialise the search region once. Chromium fills `search_block_`
-        // the same way, and having it contiguous is what makes both the
-        // rolling energies and the correlation inner loop cheap.
-        extract(
-            &self.input,
-            self.input_start,
-            self.search_idx,
-            self.search_size(),
-            &mut self.search_buf,
-        );
+        // Borrow the contiguous search region straight from `self.input` once
+        // `search_idx` is past stream start, avoiding a 17.6 KB copy per hop.
+        let search_frames = self.search_size();
+        let region: &[f32] = if self.search_idx >= self.input_start as i64 {
+            let rel = (self.search_idx - self.input_start as i64) as usize;
+            let start = (self.input_offset + rel) * CHANNELS;
+            &self.input[start..start + search_frames * CHANNELS]
+        } else {
+            extract(
+                &self.input[self.input_offset * CHANNELS..],
+                self.input_start,
+                self.search_idx,
+                search_frames,
+                &mut self.search_buf,
+            );
+            &self.search_buf
+        };
 
         let mut macs = 0usize;
         let mut energy_target = [0.0f32; CHANNELS];
@@ -678,7 +711,7 @@ impl Wsola {
         }
         macs += self.window * CHANNELS;
         moving_block_energies(
-            &self.search_buf,
+            region,
             self.window,
             self.num_candidates,
             &mut self.candidate_energy,
@@ -687,7 +720,7 @@ impl Wsola {
 
         let search = Search {
             target: &self.target_buf,
-            region: &self.search_buf,
+            region,
             energy_target,
             energy_candidates: &self.candidate_energy,
             block_frames: self.window,
@@ -776,54 +809,9 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
-    /// Chromium's `MultiChannelDotProduct` followed by
-    /// `MultiChannelSimilarityMeasure`: a full-resolution dot product per
-    /// channel, normalised by the precomputed energies.
-    ///
-    /// Every sample of the block is correlated, on the coarse pass as much as
-    /// on the refinement pass. Stepping over samples here would decimate the
-    /// correlation in the *lag* dimension, which aliases the similarity curve:
-    /// for periodic material the aliased peak can sit a full period away from
-    /// the true one, and the block that gets overlap-added then does not
-    /// actually continue the output. Chromium never does this, and with the
-    /// energies precomputed there is nothing to gain from it.
-    fn similarity(&self, candidate: usize, macs: &mut usize) -> f32 {
-        let samples = self.block_frames * CHANNELS;
+    #[inline]
+    fn normalize_dot(&self, candidate: usize, dot: [f32; CHANNELS]) -> f32 {
         let base = candidate * CHANNELS;
-        let target = &self.target[..samples];
-        let region = &self.region[base..base + samples];
-
-        // Accumulate `LANES` interleaved samples at a time. `LANES` is a
-        // multiple of `CHANNELS`, so every lane only ever sees one channel and
-        // folding the lanes down at the end recovers a per-channel dot
-        // product. The shape matters: a frame-at-a-time loop over an
-        // interleaved buffer does not vectorise, and this correlation is the
-        // whole cost of the search. Chromium hand-writes SSE and AVX2 kernels
-        // (`MultiChannelDotProduct_SSE`/`_AVX2`) for precisely this loop, and
-        // its lane-wise accumulation reassociates the sum exactly the way this
-        // does — so this is closer to what Chromium actually computes than a
-        // strictly sequential sum would be.
-        const LANES: usize = 8;
-        const _: () = assert!(LANES % CHANNELS == 0);
-        let mut lanes = [0.0f32; LANES];
-        let target_chunks = target.chunks_exact(LANES);
-        let region_chunks = region.chunks_exact(LANES);
-        let target_tail = target_chunks.remainder();
-        let region_tail = region_chunks.remainder();
-        for (target, region) in target_chunks.zip(region_chunks) {
-            for (lane, (target, region)) in lanes.iter_mut().zip(target.iter().zip(region)) {
-                *lane += target * region;
-            }
-        }
-        let mut dot = [0.0f32; CHANNELS];
-        for (lane, value) in lanes.iter().enumerate() {
-            dot[lane % CHANNELS] += value;
-        }
-        for (index, (target, region)) in target_tail.iter().zip(region_tail).enumerate() {
-            dot[index % CHANNELS] += target * region;
-        }
-        *macs += samples;
-
         let energies = &self.energy_candidates[base..base + CHANNELS];
         let mut measure = 0.0f32;
         for channel in 0..CHANNELS {
@@ -832,6 +820,304 @@ impl Search<'_> {
         }
         measure
     }
+
+    fn similarity(&self, candidate: usize, macs: &mut usize) -> f32 {
+        let samples = self.block_frames * CHANNELS;
+        let base = candidate * CHANNELS;
+        let target = &self.target[..samples];
+        let region = &self.region[base..base + samples];
+        let dot = dot_stereo_1(target, region);
+        *macs += samples;
+        self.normalize_dot(candidate, dot)
+    }
+
+    /// Evaluates four candidates in one pass over `target`, cutting L1 reads
+    /// of `target` by 4x and saturating AVX2+FMA / NEON pipelines.
+    fn similarity_x4(&self, candidates: [usize; 4], macs: &mut usize) -> [f32; 4] {
+        let samples = self.block_frames * CHANNELS;
+        let target = &self.target[..samples];
+        let bases = [
+            candidates[0] * CHANNELS,
+            candidates[1] * CHANNELS,
+            candidates[2] * CHANNELS,
+            candidates[3] * CHANNELS,
+        ];
+        let dots = dot_stereo_4(target, self.region, bases);
+        *macs += samples * 4;
+        [
+            self.normalize_dot(candidates[0], dots[0]),
+            self.normalize_dot(candidates[1], dots[1]),
+            self.normalize_dot(candidates[2], dots[2]),
+            self.normalize_dot(candidates[3], dots[3]),
+        ]
+    }
+}
+
+#[inline]
+fn dot_stereo_1(target: &[f32], region: &[f32]) -> [f32; CHANNELS] {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: guarded by runtime AVX2 + FMA feature detection.
+        return unsafe { dot_stereo_1_avx2_fma(target, region) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is always available on aarch64.
+        return unsafe { dot_stereo_1_neon(target, region) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    dot_stereo_1_scalar(target, region)
+}
+
+#[inline]
+fn dot_stereo_4(target: &[f32], region: &[f32], bases: [usize; 4]) -> [[f32; CHANNELS]; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: guarded by runtime AVX2 + FMA feature detection.
+        return unsafe { dot_stereo_4_avx2_fma(target, region, bases) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is always available on aarch64.
+        return unsafe { dot_stereo_4_neon(target, region, bases) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let samples = target.len();
+        [
+            dot_stereo_1_scalar(target, &region[bases[0]..bases[0] + samples]),
+            dot_stereo_1_scalar(target, &region[bases[1]..bases[1] + samples]),
+            dot_stereo_1_scalar(target, &region[bases[2]..bases[2] + samples]),
+            dot_stereo_1_scalar(target, &region[bases[3]..bases[3] + samples]),
+        ]
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn dot_stereo_1_scalar(target: &[f32], region: &[f32]) -> [f32; CHANNELS] {
+    const LANES: usize = 8;
+    const _: () = assert!(LANES % CHANNELS == 0);
+    let mut lanes = [0.0f32; LANES];
+    let target_chunks = target.chunks_exact(LANES);
+    let region_chunks = region.chunks_exact(LANES);
+    let target_tail = target_chunks.remainder();
+    let region_tail = region_chunks.remainder();
+    for (target, region) in target_chunks.zip(region_chunks) {
+        for (lane, (target, region)) in lanes.iter_mut().zip(target.iter().zip(region)) {
+            *lane += target * region;
+        }
+    }
+    let mut dot = [0.0f32; CHANNELS];
+    for (lane, value) in lanes.iter().enumerate() {
+        dot[lane % CHANNELS] += value;
+    }
+    for (index, (target, region)) in target_tail.iter().zip(region_tail).enumerate() {
+        dot[index % CHANNELS] += target * region;
+    }
+    dot
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn hsum_stereo_avx2(acc: std::arch::x86_64::__m256) -> [f32; CHANNELS] {
+    use std::arch::x86_64::*;
+    let sum4 = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
+    let sum2 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+    let mut pair = [0.0f32; 4];
+    unsafe { _mm_storeu_ps(pair.as_mut_ptr(), sum2) };
+    [pair[0], pair[1]]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_stereo_1_avx2_fma(target: &[f32], region: &[f32]) -> [f32; CHANNELS] {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(target.len(), region.len());
+    let len = target.len();
+    let chunks_end = len & !7;
+    let t_ptr = target.as_ptr();
+    let r_ptr = region.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut offset = 0usize;
+    while offset + 16 <= chunks_end {
+        // SAFETY: offset + 16 <= len and both slices have length `len`.
+        unsafe {
+            let t0 = _mm256_loadu_ps(t_ptr.add(offset));
+            let r0 = _mm256_loadu_ps(r_ptr.add(offset));
+            let t1 = _mm256_loadu_ps(t_ptr.add(offset + 8));
+            let r1 = _mm256_loadu_ps(r_ptr.add(offset + 8));
+            acc0 = _mm256_fmadd_ps(t0, r0, acc0);
+            acc1 = _mm256_fmadd_ps(t1, r1, acc1);
+        }
+        offset += 16;
+    }
+    while offset < chunks_end {
+        // SAFETY: offset + 8 <= len.
+        unsafe {
+            let t0 = _mm256_loadu_ps(t_ptr.add(offset));
+            let r0 = _mm256_loadu_ps(r_ptr.add(offset));
+            acc0 = _mm256_fmadd_ps(t0, r0, acc0);
+        }
+        offset += 8;
+    }
+    let mut dot = unsafe { hsum_stereo_avx2(_mm256_add_ps(acc0, acc1)) };
+    for index in chunks_end..len {
+        dot[index % CHANNELS] += target[index] * region[index];
+    }
+    dot
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_stereo_4_avx2_fma(
+    target: &[f32],
+    region: &[f32],
+    bases: [usize; 4],
+) -> [[f32; CHANNELS]; 4] {
+    use std::arch::x86_64::*;
+    let len = target.len();
+    debug_assert!(bases.iter().all(|&b| b + len <= region.len()));
+    let chunks_end = len & !7;
+    let t_ptr = target.as_ptr();
+    // SAFETY: bounds checked by caller (`bases[i] + len <= region.len()`).
+    let r0 = unsafe { region.as_ptr().add(bases[0]) };
+    let r1 = unsafe { region.as_ptr().add(bases[1]) };
+    let r2 = unsafe { region.as_ptr().add(bases[2]) };
+    let r3 = unsafe { region.as_ptr().add(bases[3]) };
+
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+
+    let mut offset = 0usize;
+    while offset < chunks_end {
+        // SAFETY: offset + 8 <= len and each candidate has `len` elements.
+        unsafe {
+            let t = _mm256_loadu_ps(t_ptr.add(offset));
+            acc0 = _mm256_fmadd_ps(t, _mm256_loadu_ps(r0.add(offset)), acc0);
+            acc1 = _mm256_fmadd_ps(t, _mm256_loadu_ps(r1.add(offset)), acc1);
+            acc2 = _mm256_fmadd_ps(t, _mm256_loadu_ps(r2.add(offset)), acc2);
+            acc3 = _mm256_fmadd_ps(t, _mm256_loadu_ps(r3.add(offset)), acc3);
+        }
+        offset += 8;
+    }
+
+    let mut dots = [
+        unsafe { hsum_stereo_avx2(acc0) },
+        unsafe { hsum_stereo_avx2(acc1) },
+        unsafe { hsum_stereo_avx2(acc2) },
+        unsafe { hsum_stereo_avx2(acc3) },
+    ];
+    for index in chunks_end..len {
+        let t = target[index];
+        let ch = index % CHANNELS;
+        dots[0][ch] += t * region[bases[0] + index];
+        dots[1][ch] += t * region[bases[1] + index];
+        dots[2][ch] += t * region[bases[2] + index];
+        dots[3][ch] += t * region[bases[3] + index];
+    }
+    dots
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn hsum_stereo_neon(acc: std::arch::aarch64::float32x4_t) -> [f32; CHANNELS] {
+    use std::arch::aarch64::*;
+    let sum2 = vadd_f32(vget_low_f32(acc), vget_high_f32(acc));
+    [vget_lane_f32::<0>(sum2), vget_lane_f32::<1>(sum2)]
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_stereo_1_neon(target: &[f32], region: &[f32]) -> [f32; CHANNELS] {
+    use std::arch::aarch64::*;
+    debug_assert_eq!(target.len(), region.len());
+    let len = target.len();
+    let chunks_end = len & !3;
+    let t_ptr = target.as_ptr();
+    let r_ptr = region.as_ptr();
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut offset = 0usize;
+    while offset + 8 <= chunks_end {
+        unsafe {
+            let t0 = vld1q_f32(t_ptr.add(offset));
+            let r0 = vld1q_f32(r_ptr.add(offset));
+            let t1 = vld1q_f32(t_ptr.add(offset + 4));
+            let r1 = vld1q_f32(r_ptr.add(offset + 4));
+            acc0 = vfmaq_f32(acc0, t0, r0);
+            acc1 = vfmaq_f32(acc1, t1, r1);
+        }
+        offset += 8;
+    }
+    while offset < chunks_end {
+        unsafe {
+            let t0 = vld1q_f32(t_ptr.add(offset));
+            let r0 = vld1q_f32(r_ptr.add(offset));
+            acc0 = vfmaq_f32(acc0, t0, r0);
+        }
+        offset += 4;
+    }
+    let mut dot = unsafe { hsum_stereo_neon(vaddq_f32(acc0, acc1)) };
+    for index in chunks_end..len {
+        dot[index % CHANNELS] += target[index] * region[index];
+    }
+    dot
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_stereo_4_neon(
+    target: &[f32],
+    region: &[f32],
+    bases: [usize; 4],
+) -> [[f32; CHANNELS]; 4] {
+    use std::arch::aarch64::*;
+    let len = target.len();
+    debug_assert!(bases.iter().all(|&b| b + len <= region.len()));
+    let chunks_end = len & !3;
+    let t_ptr = target.as_ptr();
+    let r0 = unsafe { region.as_ptr().add(bases[0]) };
+    let r1 = unsafe { region.as_ptr().add(bases[1]) };
+    let r2 = unsafe { region.as_ptr().add(bases[2]) };
+    let r3 = unsafe { region.as_ptr().add(bases[3]) };
+
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
+
+    let mut offset = 0usize;
+    while offset < chunks_end {
+        unsafe {
+            let t = vld1q_f32(t_ptr.add(offset));
+            acc0 = vfmaq_f32(acc0, t, vld1q_f32(r0.add(offset)));
+            acc1 = vfmaq_f32(acc1, t, vld1q_f32(r1.add(offset)));
+            acc2 = vfmaq_f32(acc2, t, vld1q_f32(r2.add(offset)));
+            acc3 = vfmaq_f32(acc3, t, vld1q_f32(r3.add(offset)));
+        }
+        offset += 4;
+    }
+
+    let mut dots = [
+        unsafe { hsum_stereo_neon(acc0) },
+        unsafe { hsum_stereo_neon(acc1) },
+        unsafe { hsum_stereo_neon(acc2) },
+        unsafe { hsum_stereo_neon(acc3) },
+    ];
+    for index in chunks_end..len {
+        let t = target[index];
+        let ch = index % CHANNELS;
+        dots[0][ch] += t * region[bases[0] + index];
+        dots[1][ch] += t * region[bases[1] + index];
+        dots[2][ch] += t * region[bases[2] + index];
+        dots[3][ch] += t * region[bases[3] + index];
+    }
+    dots
 }
 
 fn in_interval(candidate: i64, exclude: (i64, i64)) -> bool {
@@ -882,8 +1168,8 @@ fn decimated_search(search: &Search<'_>, exclude: (i64, i64), macs: &mut usize) 
         };
     }
 
-    while n < search.num_candidates {
-        similarity[2] = search.similarity(n, macs);
+    let mut step_point = |point: usize, sim2: f32| {
+        similarity[2] = sim2;
 
         if (similarity[1] > similarity[0] && similarity[1] >= similarity[2])
             || (similarity[1] >= similarity[0] && similarity[1] > similarity[2])
@@ -891,40 +1177,47 @@ fn decimated_search(search: &Search<'_>, exclude: (i64, i64), macs: &mut usize) 
             let (offset, value) = quadratic_interpolation(similarity);
             // The local-maximum test guarantees a <= 0, which bounds `offset`
             // to ±0.5; the clamp is only a guard against a degenerate fit.
-            let candidate = ((n - SEARCH_DECIMATION) as i64
+            let candidate = ((point - SEARCH_DECIMATION) as i64
                 + (offset * SEARCH_DECIMATION as f32 + 0.5) as i64)
                 .clamp(0, last as i64);
             if value > best_similarity && !in_interval(candidate, exclude) {
                 optimal = candidate as usize;
                 best_similarity = value;
             }
-        } else if n + SEARCH_DECIMATION >= search.num_candidates
+        } else if point + SEARCH_DECIMATION >= search.num_candidates
             && similarity[2] > best_similarity
-            && !in_interval(n as i64, exclude)
+            && !in_interval(point as i64, exclude)
         {
             // End point with no local maximum before it: accept it.
-            optimal = n;
+            optimal = point;
             best_similarity = similarity[2];
         }
 
         similarity[0] = similarity[1];
         similarity[1] = similarity[2];
+    };
+
+    while n + 3 * SEARCH_DECIMATION < search.num_candidates {
+        let batch = [
+            n,
+            n + SEARCH_DECIMATION,
+            n + 2 * SEARCH_DECIMATION,
+            n + 3 * SEARCH_DECIMATION,
+        ];
+        let sims = search.similarity_x4(batch, macs);
+        for (&point, &sim) in batch.iter().zip(sims.iter()) {
+            step_point(point, sim);
+        }
+        n += 4 * SEARCH_DECIMATION;
+    }
+    while n < search.num_candidates {
+        let sim = search.similarity(n, macs);
+        step_point(n, sim);
         n += SEARCH_DECIMATION;
     }
     optimal
 }
 
-/// Chromium's `internal::FullSearch` over `[low, high]`, at full correlation
-/// resolution. Returns the winning candidate and its similarity, or `None`
-/// when the exclusion band swallows the whole range; Chromium silently returns
-/// candidate 0 there instead.
-///
-/// Chromium seeds its running best with `std::numeric_limits<float>::min()`,
-/// the smallest positive normal rather than the lowest finite value, so a
-/// range whose candidates all correlate *negatively* leaves its answer at
-/// candidate 0 regardless of what the sweep measured. Seeding with negative
-/// infinity instead makes the least-bad candidate win, which is what the
-/// function is documented to return.
 fn full_search(
     search: &Search<'_>,
     low: usize,
@@ -933,13 +1226,28 @@ fn full_search(
     macs: &mut usize,
 ) -> Option<(usize, f32)> {
     let mut best: Option<(usize, f32)> = None;
+    let mut pending = [0usize; 4];
+    let mut count = 0usize;
     for candidate in low..=high {
         if in_interval(candidate as i64, exclude) {
             continue;
         }
-        let similarity = search.similarity(candidate, macs);
+        pending[count] = candidate;
+        count += 1;
+        if count == 4 {
+            let sims = search.similarity_x4(pending, macs);
+            for (&cand, &similarity) in pending.iter().zip(sims.iter()) {
+                if best.is_none_or(|(_, best)| similarity > best) {
+                    best = Some((cand, similarity));
+                }
+            }
+            count = 0;
+        }
+    }
+    for &cand in &pending[..count] {
+        let similarity = search.similarity(cand, macs);
         if best.is_none_or(|(_, best)| similarity > best) {
-            best = Some((candidate, similarity));
+            best = Some((cand, similarity));
         }
     }
     best

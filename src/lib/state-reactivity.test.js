@@ -236,29 +236,34 @@ test("the queue is held as the plain rows the engine sent, and what shows it sti
   }
 });
 
-/* The playhead clock: a fake interval and a fake monotonic clock, so the test
-   can see how many tickers run and what the progress bar would show. */
+/* The playhead clock: a fake timeout and a fake monotonic clock, so the test
+   can see how many timers run, how they align to whole seconds, and what the
+   elapsed clock would show. */
 function withFakeClock(run) {
-  const realSetInterval = globalThis.setInterval;
-  const realClearInterval = globalThis.clearInterval;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
   const realNow = performance.now;
   const timers = new Map();
   let nextTimer = 0;
   const clock = { now: 1_000_000 };
-  globalThis.setInterval = (callback) => {
-    timers.set(++nextTimer, callback);
+  globalThis.setTimeout = (callback, delay) => {
+    timers.set(++nextTimer, { callback, delay });
     return nextTimer;
   };
-  globalThis.clearInterval = (id) => timers.delete(id);
+  globalThis.clearTimeout = (id) => timers.delete(id);
   performance.now = () => clock.now;
-  const tick = () => { for (const callback of timers.values()) callback(); };
+  const tick = () => {
+    const pending = [...timers.entries()];
+    timers.clear();
+    for (const [, entry] of pending) entry.callback();
+  };
   try {
     run({ timers, clock, tick });
   } finally {
     state.applyPlayback({ playing: false });
     state.setPlayheadVisible(true);
-    globalThis.setInterval = realSetInterval;
-    globalThis.clearInterval = realClearInterval;
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
     performance.now = realNow;
   }
 }
@@ -268,12 +273,14 @@ test("the playhead ticker stops while the window cannot be seen and resumes at t
     state.setPlayheadVisible(true);
     state.applyPlayback({ playing: true, buffering: false, audible_playback_speed: 1, duration_ms: 600_000, position_ms: 10_000 });
     expect(timers.size).toBe(1);
+    expect([...timers.values()][0].delay).toBe(1002);
     const bar = watch(() => state.positionMs());
     try {
       clock.now += 1_000;
       tick();
       $.flush();
       expect(bar.seen.at(-1)).toBe(11_000);
+      expect(timers.size).toBe(1);
 
       // Minimized: no ticker, and nothing that arrives while hidden starts one.
       state.setPlayheadVisible(false);
@@ -292,16 +299,18 @@ test("the playhead ticker stops while the window cannot be seen and resumes at t
       expect(bar.seen.at(-1)).toBe(41_000);
       expect(timers.size).toBe(1);
 
-      // The shell's resync on restore lands on that anchor and corrects it.
+      // The shell's resync on restore lands on that anchor and re-aligns to
+      // the next whole-second boundary (1000 - 150 = 850 ms + 2 ms margin).
       clock.now += 200;
       handlers.get("position")({ payload: 41_150 });
       $.flush();
       expect(bar.seen.at(-1)).toBe(41_150);
       expect(timers.size).toBe(1);
-      clock.now += 250;
+      expect([...timers.values()][0].delay).toBe(852);
+      clock.now += 850;
       tick();
       $.flush();
-      expect(bar.seen.at(-1)).toBe(41_400);
+      expect(bar.seen.at(-1)).toBe(42_000);
     } finally {
       bar.stop();
     }

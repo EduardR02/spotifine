@@ -516,6 +516,14 @@ impl Player {
             }
         }
 
+        // Reuse a calling multi-thread Tokio runtime so Player::new does not
+        // spawn a second `num_cpus` worker pool; fall back to a current-thread
+        // runtime when called outside one (or from a single-thread test runtime
+        // where blocking in `Player::drop` would otherwise deadlock the reactor).
+        let runtime_handle = tokio::runtime::Handle::try_current()
+            .ok()
+            .filter(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+
         let handle = thread::spawn(move || {
             let player_id = PLAYER_COUNTER.fetch_add(1, Ordering::AcqRel);
             debug!("new Player [{player_id}]");
@@ -563,8 +571,21 @@ impl Player {
 
             // While PlayerInternal is written as a future, it still contains blocking code.
             // It must be run by using block_on() in a dedicated thread.
-            let runtime = tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime");
-            runtime.block_on(internal);
+            if let Some(handle) = runtime_handle {
+                handle.block_on(internal);
+            } else {
+                // `load_track` runs `handle.block_on(...)` on a helper thread
+                // that `PlayerInternal::drop` joins; a `current_thread`
+                // runtime would deadlock if `drop` runs while the helper
+                // waits for the reactor. One dedicated worker avoids both
+                // deadlocks and `num_cpus` thread bloat.
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .expect("Failed to create Tokio runtime");
+                runtime.block_on(internal);
+            }
 
             debug!("PlayerInternal thread finished.");
         });
@@ -1590,6 +1611,7 @@ impl Future for PlayerInternal {
 
             if self.state.is_playing() {
                 self.ensure_sink_running();
+                let buffer = self.sink.take_buffer();
 
                 if let PlayerState::Playing {
                     ref track_id,
@@ -1602,7 +1624,7 @@ impl Future for PlayerInternal {
                 } = self.state
                 {
                     let track_id = track_id.clone();
-                    match decoder.next_packet() {
+                    match decoder.next_packet_into(buffer) {
                         Ok(result) => {
                             if let Some((ref packet_position, ref packet)) = result {
                                 let new_stream_position_ms = packet_position.position_ms;
@@ -1926,8 +1948,9 @@ impl PlayerInternal {
                         match (self.config.normalisation, self.config.normalisation_method) {
                             (false, _) => {
                                 if volume < 1.0 {
+                                    let gain = volume as f32;
                                     for sample in data.iter_mut() {
-                                        *sample *= volume;
+                                        *sample *= gain;
                                     }
                                 }
                             }
@@ -1948,7 +1971,7 @@ impl PlayerInternal {
                                     // This implementation assumes audio is stereo.
 
                                     // step 0: apply gain stage
-                                    *sample *= normalisation_factor;
+                                    let mut sample_f64 = f64::from(*sample) * normalisation_factor;
 
                                     // step 1-4: half-wave rectification and conversion into dB, and
                                     // gain computer with soft knee and subtractor
@@ -1956,9 +1979,9 @@ impl PlayerInternal {
                                         // Add slight DC offset. Some samples are silence, which is
                                         // -inf dB and gets the limiter stuck. Adding a small
                                         // positive offset prevents this.
-                                        *sample += f64::MIN_POSITIVE;
+                                        sample_f64 += f64::MIN_POSITIVE;
 
-                                        let bias_db = ratio_to_db(sample.abs()) - threshold_db;
+                                        let bias_db = ratio_to_db(sample_f64.abs()) - threshold_db;
                                         let knee_boundary_db = bias_db * 2.0;
                                         if knee_boundary_db < -knee_db {
                                             0.0
@@ -1992,13 +2015,14 @@ impl PlayerInternal {
                                         self.normalisation_peaks[0],
                                         self.normalisation_peaks[1],
                                     );
-                                    *sample *= db_to_ratio(-max_peak) * volume;
+                                    *sample = (sample_f64 * db_to_ratio(-max_peak) * volume) as f32;
                                 }
                             }
                             (true, NormalisationMethod::Basic) => {
                                 if normalisation_factor < 1.0 || volume < 1.0 {
+                                    let gain = (normalisation_factor * volume) as f32;
                                     for sample in data.iter_mut() {
-                                        *sample *= normalisation_factor * volume;
+                                        *sample *= gain;
                                     }
                                 }
                             }

@@ -147,6 +147,23 @@ export const haze = $state({
 });
 
 let onShift = null;
+let backdrop = null;
+const backdropListeners = new Set();
+
+/** Publish the currently revealed haze canvas so floating Canvas edge strips
+    and blurred details can sample the exact ambient backdrop without masking
+    the <video> element. */
+export function publishHazeBackdrop(canvas, shift = null) {
+  backdrop = canvas ? { canvas, shift } : null;
+  for (const fn of backdropListeners) fn(backdrop);
+}
+
+/** Subscribe to ambient haze backdrop updates. Returns the unsubscribe. */
+export function watchHazeBackdrop(fn) {
+  backdropListeners.add(fn);
+  fn(backdrop);
+  return () => backdropListeners.delete(fn);
+}
 
 /** For the drag: the panel's left edge in window CSS px while it is being
     dragged, then null once it is let go. Cancel restores the original pictures. */

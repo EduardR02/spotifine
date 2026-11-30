@@ -50,6 +50,9 @@ pub struct TrackEditStatus {
 }
 
 /// Canonical full-track waveform envelope at a fixed 1 ms bin interval.
+/// When cached on disk, `file_id` carries the hex artifact key under
+/// `<state_dir>/waveforms/v1/<file_id>.wfm` so the shell can read the raw
+/// binary peaks without base64 or multi-MB JSON round-trips. Otherwise
 /// `peaks_base64` holds packed little-endian `(min_i16, max_i16)` pairs —
 /// exactly `bin_count = ceil(duration_ms / interval_ms)` pairs, 4 bytes each.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -58,7 +61,10 @@ pub struct TrackWaveform {
     pub duration_ms: u32,
     pub interval_ms: u16,
     pub bin_count: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub peaks_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -216,13 +222,15 @@ pub enum Command {
         #[serde(default)]
         start_paused: bool,
     },
-    /// Direct playlist selection. An empty output plays locally; a Spotify
-    /// device stages its canonical engine queue without loading local audio.
+    /// Playlist selection. An empty output plays locally; a Spotify device
+    /// stages its canonical engine queue without loading local audio.
     PlayPlaylistRow {
         selection: PlaylistRows<Vec<TrackRef>>,
         index: usize,
         context: String,
         output: String,
+        #[serde(default)]
+        automatic_start: bool,
     },
     /// Installs a paused queue/playhead without asking librespot to load audio.
     /// Snapshot positions are in the compiled transport timeline and are

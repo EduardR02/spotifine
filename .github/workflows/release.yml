@@ -25,6 +25,9 @@ concurrency:
 
 jobs:
   desktop:
+    # Version-bump commits (`Release v...`) touch Cargo.toml/Cargo.lock and are
+    # pushed together with their tag; skip the duplicate `main` run.
+    if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || !startsWith(github.event.head_commit.message, 'Release v') }}
     name: ${{ matrix.platform }}
     strategy:
       fail-fast: false

@@ -33,6 +33,7 @@
   import PlaylistActions from "./PlaylistActions.svelte";
   import { scrollbar } from "../lib/scrollbar.js";
   import PlaylistRailRow from "./PlaylistRailRow.svelte";
+  import GlassRim from "./GlassRim.svelte";
   import { pins, loadPins, isPinned, openFolder, toggleFolder } from "../lib/pins.svelte.js";
   import { avatar, loadAvatar } from "../lib/avatar.svelte.js";
   import { frost, haze } from "../lib/ambient.svelte.js";
@@ -920,6 +921,7 @@
       </button>
     {/if}
   </div>
+  <GlassRim />
 </aside>
 
 {#snippet createField(depth)}

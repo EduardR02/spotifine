@@ -1,3 +1,41 @@
+const WAVEFORM_IPC_MAGIC = 0x46574653; // "SFWF" little-endian
+const utf8Decoder = new TextDecoder();
+
+function decodeBinaryWaveform(input) {
+  const bytes = input instanceof ArrayBuffer
+    ? new Uint8Array(input)
+    : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  if (bytes.byteLength < 16) throw new Error("The waveform payload was truncated.");
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0, true) !== WAVEFORM_IPC_MAGIC) {
+    throw new Error("The waveform response header was invalid.");
+  }
+  const duration = view.getUint32(4, true);
+  const binCount = view.getUint32(8, true);
+  const interval = view.getUint16(12, true);
+  const trackIdLen = view.getUint16(14, true);
+  const peaksOffset = (16 + trackIdLen + 3) & ~3;
+  if (interval !== 1 || peaksOffset > bytes.byteLength) {
+    throw new Error("The waveform response was invalid.");
+  }
+  const expectedBytes = binCount * 4;
+  if (bytes.byteLength - peaksOffset !== expectedBytes) {
+    throw new Error("The waveform payload was truncated.");
+  }
+  const trackId = utf8Decoder.decode(bytes.subarray(16, 16 + trackIdLen));
+  const absoluteOffset = bytes.byteOffset + peaksOffset;
+  const peaks = (absoluteOffset & 1) === 0
+    ? new Int16Array(bytes.buffer, absoluteOffset, binCount * 2)
+    : new Int16Array(bytes.slice(peaksOffset).buffer);
+  return {
+    track_id: trackId,
+    duration_ms: duration,
+    interval_ms: interval,
+    bin_count: binCount,
+    peaks,
+  };
+}
+
 function decodePeaks(base64, binCount) {
   // Older macOS WebViews have atob but not the native typed-array decoder.
   const bytes = Uint8Array.fromBase64 ? Uint8Array.fromBase64(base64) : atob(base64);
@@ -14,6 +52,9 @@ function decodePeaks(base64, binCount) {
 }
 
 export function decodeTrackWaveform(payload) {
+  if (payload instanceof ArrayBuffer || ArrayBuffer.isView(payload)) {
+    return decodeBinaryWaveform(payload);
+  }
   if (!payload || typeof payload !== "object") throw new Error("The waveform response was empty.");
   const binCount = Number(payload.bin_count);
   const interval = Number(payload.interval_ms);

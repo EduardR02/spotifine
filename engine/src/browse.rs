@@ -367,7 +367,7 @@ static FILE_IDS: LazyLock<RwLock<HashMap<String, TrackFiles>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 /// The id index is process-lifetime state with no explicit retirement, so its
 /// worst case is declared here rather than trusted.
-const FILE_IDS_CAPACITY: usize = 10_000;
+pub(crate) const FILE_IDS_CAPACITY: usize = 10_000;
 
 /// Canvas answers are intentionally process-memory only. A panel opening can
 /// revisit one track several times, but Canvas is not part of ordinary browse
@@ -758,6 +758,7 @@ fn remember_playlist_tracks(
 /// marks re-derived; or `None` when nothing is memoized for it — or the session
 /// index can no longer answer for one of its rows, since an id the engine has
 /// never parsed has no answer here and only a real resolve can supply one.
+#[cfg(test)]
 fn fresh_playlist_tracks(
     policy: &AvailabilityPolicy,
     user: &str,
@@ -767,6 +768,31 @@ fn fresh_playlist_tracks(
 ) -> Option<Vec<TrackRef>> {
     let mut tracks = memo_playlist_tracks(policy, user, id, revision)?;
     recompute_cached_marks(&mut tracks, cache).then_some(tracks)
+}
+
+/// Async counterpart of [`fresh_playlist_tracks`] that offloads bulk disk
+/// `stat()` checks in [`recompute_cached_marks`] onto `spawn_blocking` so large
+/// playlists never stall the 2-thread Tokio runtime.
+async fn fresh_playlist_tracks_async(
+    policy: &AvailabilityPolicy,
+    user: &str,
+    id: &str,
+    revision: &str,
+    cache: Option<Arc<Cache>>,
+) -> Option<Vec<TrackRef>> {
+    let mut tracks = memo_playlist_tracks(policy, user, id, revision)?;
+    let Some(cache) = cache else {
+        return recompute_cached_marks(&mut tracks, None).then_some(tracks);
+    };
+    if tracks.is_empty() {
+        return Some(tracks);
+    }
+    tokio::task::spawn_blocking(move || {
+        recompute_cached_marks(&mut tracks, Some(&cache)).then_some(tracks)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Re-derives a memoized list's download marks, in place, the way a fresh
@@ -2541,7 +2567,7 @@ async fn held_playlist_marks(
     if let Some(cached) = crate::cache_index::cached_among(ids.iter().map(String::as_str), &cache) {
         return Ok(cached);
     }
-    let tracks = match fresh_playlist_tracks(policy, user, id, revision, Some(&cache)) {
+    let tracks = match fresh_playlist_tracks_async(policy, user, id, revision, Some(Arc::clone(&cache))).await {
         Some(tracks) => tracks,
         None => {
             let items = playlist_items(playlist);
@@ -2615,7 +2641,7 @@ pub async fn playlist_browse(
     let cache = session.cache().cloned();
     // A memo hit was memoizable when it was stored; a resolve, when it placed
     // every item with no row waiting on its release date.
-    let (tracks, standing) = match fresh_playlist_tracks(&policy, &user, id, &revision, cache.as_deref()) {
+    let (tracks, standing) = match fresh_playlist_tracks_async(&policy, &user, id, &revision, cache).await {
         Some(tracks) => (tracks, true),
         None => {
             let items = playlist_items(&playlist);

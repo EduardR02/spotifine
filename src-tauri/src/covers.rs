@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha1::{Digest, Sha1};
@@ -59,10 +59,81 @@ const COVER_CACHE_HEADER: usize = 16;
 const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
 const COVER_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const COVER_CACHE_PRUNE_TARGET: u64 = 224 * 1024 * 1024;
-const COVER_PRUNE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+const UNINITIALIZED_CACHE_SIZE: u64 = u64::MAX;
+const THUMB_JPEG_QUALITY: u8 = 88;
 
-static WRITTEN_SINCE_PRUNE: AtomicU64 = AtomicU64::new(0);
+/// Running byte estimate of the cover cache directory. Initialized lazily on
+/// the first write so startup pays zero directory walks, and avoids scanning
+/// thousands of files until the estimate exceeds [`COVER_CACHE_MAX_BYTES`].
+static ESTIMATED_CACHE_BYTES: AtomicU64 = AtomicU64::new(UNINITIALIZED_CACHE_SIZE);
 static PRUNE_RUNNING: AtomicBool = AtomicBool::new(false);
+static PRODUCTION_COVER_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverBucket {
+    Full,
+    W96,
+    W320,
+}
+
+impl CoverBucket {
+    fn from_query(query: Option<&str>) -> Self {
+        let Some(query) = query else {
+            return Self::Full;
+        };
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if key == "w" {
+                return match value.as_ref() {
+                    "96" => Self::W96,
+                    "320" => Self::W320,
+                    _ => Self::Full,
+                };
+            }
+        }
+        Self::Full
+    }
+
+    fn max_dim(self) -> Option<u32> {
+        match self {
+            Self::Full => None,
+            Self::W96 => Some(96),
+            Self::W320 => Some(320),
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Full => "",
+            Self::W96 => "_w96",
+            Self::W320 => "_w320",
+        }
+    }
+}
+
+/// Resets the cover cache size estimate after an explicit cache clear.
+pub fn reset_cache_size_estimate(cleared: bool) {
+    ESTIMATED_CACHE_BYTES.store(
+        if cleared { 0 } else { UNINITIALIZED_CACHE_SIZE },
+        Ordering::Release,
+    );
+}
+
+fn ensure_cover_dir(parent: &Path) -> std::io::Result<()> {
+    if PRODUCTION_COVER_DIR.get().is_some_and(|dir| dir == parent) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(parent)?;
+    if parent == data_dir().join("covers") {
+        let _ = PRODUCTION_COVER_DIR.set(parent.to_path_buf());
+    }
+    Ok(())
+}
+
+fn record_cache_remove(removed_bytes: u64) {
+    let _ = ESTIMATED_CACHE_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        (current != UNINITIALIZED_CACHE_SIZE).then(|| current.saturating_sub(removed_bytes))
+    });
+}
 
 fn is_allowed_cover_host(host: &str) -> bool {
     let host = host.trim_end_matches('.');
@@ -123,23 +194,25 @@ fn source_url(uri: &tauri::http::Uri) -> Result<String, String> {
 }
 
 fn cached_image(path: &Path) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-    let read = || -> Option<Vec<u8>> {
-        let mut file = std::fs::File::open(path).ok()?;
-        let mut header = [0_u8; COVER_CACHE_HEADER];
-        file.read_exact(&mut header).ok()?;
-        if &header[..8] != COVER_CACHE_MAGIC { return None; }
-        let length = u64::from_le_bytes(header[8..].try_into().ok()?);
-        if file.metadata().ok()?.len() != length.checked_add(COVER_CACHE_HEADER as u64)? {
-            return None;
+    let mut raw = std::fs::read(path).ok()?;
+    let valid = raw.len() >= COVER_CACHE_HEADER
+        && &raw[..8] == COVER_CACHE_MAGIC
+        && raw[8..COVER_CACHE_HEADER]
+            .try_into()
+            .ok()
+            .map(u64::from_le_bytes)
+            == Some((raw.len() - COVER_CACHE_HEADER) as u64)
+        && sniff_content_type(&raw[COVER_CACHE_HEADER..]).is_some();
+    if valid {
+        raw.drain(..COVER_CACHE_HEADER);
+        Some(raw)
+    } else {
+        let removed_len = raw.len() as u64;
+        if std::fs::remove_file(path).is_ok() {
+            record_cache_remove(removed_len);
         }
-        let mut bytes = Vec::with_capacity(usize::try_from(length).ok()?);
-        file.read_to_end(&mut bytes).ok()?;
-        (bytes.len() as u64 == length && sniff_content_type(&bytes).is_some()).then_some(bytes)
-    };
-    let bytes = read();
-    if bytes.is_none() { let _ = std::fs::remove_file(path); }
-    bytes
+        None
+    }
 }
 
 fn write_cover(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -153,8 +226,18 @@ fn write_cover(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn maybe_schedule_prune(dir: PathBuf, written_bytes: u64) {
-    let accumulated = WRITTEN_SINCE_PRUNE.fetch_add(written_bytes, Ordering::Relaxed) + written_bytes;
-    if accumulated < COVER_PRUNE_THRESHOLD_BYTES {
+    let needs_scan = match ESTIMATED_CACHE_BYTES.fetch_update(
+        Ordering::AcqRel,
+        Ordering::Acquire,
+        |current| {
+            (current != UNINITIALIZED_CACHE_SIZE)
+                .then(|| current.saturating_add(written_bytes).min(UNINITIALIZED_CACHE_SIZE - 1))
+        },
+    ) {
+        Ok(previous) => previous.saturating_add(written_bytes) > COVER_CACHE_MAX_BYTES,
+        Err(_) => true,
+    };
+    if !needs_scan {
         return;
     }
     if PRUNE_RUNNING
@@ -163,7 +246,6 @@ fn maybe_schedule_prune(dir: PathBuf, written_bytes: u64) {
     {
         return;
     }
-    WRITTEN_SINCE_PRUNE.store(0, Ordering::Relaxed);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn_blocking(move || {
             struct Guard;
@@ -173,15 +255,17 @@ fn maybe_schedule_prune(dir: PathBuf, written_bytes: u64) {
                 }
             }
             let _guard = Guard;
-            prune_cover_cache(&dir, COVER_CACHE_MAX_BYTES, COVER_CACHE_PRUNE_TARGET);
+            if let Some(total) = prune_cover_cache(&dir, COVER_CACHE_MAX_BYTES, COVER_CACHE_PRUNE_TARGET) {
+                ESTIMATED_CACHE_BYTES.store(total.min(UNINITIALIZED_CACHE_SIZE - 1), Ordering::Release);
+            }
         });
     } else {
         PRUNE_RUNNING.store(false, Ordering::Release);
     }
 }
 
-fn prune_cover_cache(dir: &Path, max_bytes: u64, target_bytes: u64) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return; };
+fn prune_cover_cache(dir: &Path, max_bytes: u64, target_bytes: u64) -> Option<u64> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return None; };
     let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
     let mut total: u64 = 0;
     for entry in entries.flatten() {
@@ -200,7 +284,7 @@ fn prune_cover_cache(dir: &Path, max_bytes: u64, target_bytes: u64) {
         files.push((path, len, modified));
     }
     if total <= max_bytes {
-        return;
+        return Some(total);
     }
     files.sort_by_key(|(_, _, modified)| *modified);
     for (path, len, _) in files {
@@ -211,6 +295,7 @@ fn prune_cover_cache(dir: &Path, max_bytes: u64, target_bytes: u64) {
             total = total.saturating_sub(len);
         }
     }
+    Some(total)
 }
 
 fn png_has_iend(bytes: &[u8]) -> bool {
@@ -279,7 +364,7 @@ fn write_cover_with(
 ) -> Result<(), String> {
     use std::io::Write as _;
     let parent = path.parent().expect("cover cache path has a parent");
-    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    ensure_cover_dir(parent).map_err(|error| error.to_string())?;
     // Only complete, decoded downloads are published. The envelope rejects
     // old raw entries and incomplete bodies without decoding every cache hit.
     let temp = path.with_extension("tmp");
@@ -340,6 +425,66 @@ async fn image_bytes(directory: &Path, source: &str, key: &str) -> Result<Vec<u8
     .map_err(|error| error.to_string())?
 }
 
+fn resize_cover_jpeg(bytes: &[u8], max_dim: u32) -> Result<Option<Vec<u8>>, String> {
+    let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| format!("could not inspect cover image: {error}"))?
+        .into_dimensions()
+        .map_err(|error| format!("could not read cover dimensions: {error}"))?;
+    if width <= max_dim && height <= max_dim {
+        return Ok(None);
+    }
+    let decoded = image::load_from_memory(bytes)
+        .map_err(|error| format!("could not decode cover image for resize: {error}"))?;
+    let resized = decoded.resize(max_dim, max_dim, image::imageops::FilterType::Triangle);
+    let rgb = resized.to_rgb8();
+    let mut encoded = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, THUMB_JPEG_QUALITY)
+        .encode_image(&rgb)
+        .map_err(|error| format!("could not encode cover thumbnail: {error}"))?;
+    Ok(Some(encoded))
+}
+
+async fn image_bytes_for_bucket(
+    directory: &Path,
+    source: &str,
+    base_key: &str,
+    bucket: CoverBucket,
+) -> Result<Vec<u8>, String> {
+    let Some(max_dim) = bucket.max_dim() else {
+        return image_bytes(directory, source, base_key).await;
+    };
+    let thumb_key = format!("{base_key}{}", bucket.suffix());
+    let active = ActiveFetch::new(&thumb_key);
+    let _guard = active.lock.lock().await;
+    let thumb_path = directory.join(&thumb_key);
+    let read_path = thumb_path.clone();
+    if let Some(bytes) = tokio::task::spawn_blocking(move || cached_image(&read_path))
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(bytes);
+    }
+    let full = image_bytes(directory, source, base_key).await?;
+    tokio::task::spawn_blocking(move || {
+        match resize_cover_jpeg(&full, max_dim) {
+            Ok(Some(resized)) => {
+                if let Err(error) = write_cover(&thumb_path, &resized) {
+                    eprintln!("Spotifine: {error}");
+                }
+                Ok(resized)
+            }
+            Ok(None) => Ok(full),
+            Err(error) => {
+                eprintln!("Spotifine: {error}");
+                Ok(full)
+            }
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 fn etag_matches(key: &str, if_none_match: Option<&str>) -> bool {
     let etag = format!("\"{key}\"");
     if_none_match.is_some_and(|value| {
@@ -388,17 +533,19 @@ pub async fn serve_cover(request: Request<Vec<u8>>) -> Response<Cow<'static, [u8
         Ok(source) => source,
         Err(error) => return error_response(400, error),
     };
-    let key = cache_key(&source);
+    let base_key = cache_key(&source);
+    let bucket = CoverBucket::from_query(request.uri().query());
+    let etag_key = format!("{base_key}{}", bucket.suffix());
     let if_none_match = request
         .headers()
         .get("If-None-Match")
         .and_then(|value| value.to_str().ok());
     // Revalidate before reading any cached bytes from disk.
-    if etag_matches(&key, if_none_match) {
-        return not_modified_response(&key);
+    if etag_matches(&etag_key, if_none_match) {
+        return not_modified_response(&etag_key);
     }
-    match image_bytes(&data_dir().join("covers"), &source, &key).await {
-        Ok(bytes) => image_response(bytes, &key, None),
+    match image_bytes_for_bucket(&data_dir().join("covers"), &source, &base_key, bucket).await {
+        Ok(bytes) => image_response(bytes, &etag_key, None),
         Err(error) => error_response(502, error),
     }
 }
@@ -589,6 +736,112 @@ mod tests {
         assert_eq!(image_bytes(&directory, &source, &key).await.unwrap(), png);
         server.await.unwrap();
         assert_eq!(image_bytes(&directory, &source, &key).await.unwrap(), png);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn test_png_sized(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            width,
+            height,
+            image::Rgba([20, 120, 220, 255]),
+        ))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn cover_bucket_parsing_and_resize_jpeg_work_offline() {
+        assert_eq!(CoverBucket::from_query(None), CoverBucket::Full);
+        assert_eq!(CoverBucket::from_query(Some("w=96")), CoverBucket::W96);
+        assert_eq!(CoverBucket::from_query(Some("foo=1&w=320")), CoverBucket::W320);
+        assert_eq!(CoverBucket::from_query(Some("w=128")), CoverBucket::Full);
+        assert_eq!(CoverBucket::from_query(Some("w=abc")), CoverBucket::Full);
+
+        let large = test_png_sized(640, 640);
+        let resized = resize_cover_jpeg(&large, 96).unwrap().expect("640px image resizes to 96px");
+        assert_eq!(sniff_content_type(&resized), Some("image/jpeg"));
+        let dims = image::ImageReader::new(std::io::Cursor::new(&resized))
+            .with_guessed_format()
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert_eq!(dims, (96, 96));
+
+        let small = test_png_sized(64, 64);
+        assert!(
+            resize_cover_jpeg(&small, 96).unwrap().is_none(),
+            "source already <= w serves original bytes without re-encoding"
+        );
+
+        let etag_key = format!("abc{}", CoverBucket::W96.suffix());
+        assert_eq!(
+            image_response(resized.clone(), &etag_key, Some("\"abc_w96\"")).status(),
+            304
+        );
+        assert_eq!(
+            image_response(resized, &etag_key, Some("\"abc\"")).status(),
+            200
+        );
+    }
+
+    #[tokio::test]
+    async fn cover_buckets_parse_only_supported_widths_and_cache_resized_jpegs() {
+        assert_eq!(CoverBucket::from_query(None), CoverBucket::Full);
+        assert_eq!(CoverBucket::from_query(Some("w=96")), CoverBucket::W96);
+        assert_eq!(CoverBucket::from_query(Some("foo=1&w=320")), CoverBucket::W320);
+        assert_eq!(CoverBucket::from_query(Some("w=128")), CoverBucket::Full);
+        assert_eq!(CoverBucket::from_query(Some("w=abc")), CoverBucket::Full);
+
+        // Large image is resized to JPEG and cached under `<key>_w96`.
+        let large = test_png_sized(640, 640);
+        let (source, server) = one_image_server(large).await;
+        let key = cache_key(&source);
+        let directory = std::env::temp_dir().join(format!(
+            "renderer-cover-bucket-{}-{key}",
+            std::process::id()
+        ));
+        let thumb = image_bytes_for_bucket(&directory, &source, &key, CoverBucket::W96)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(sniff_content_type(&thumb), Some("image/jpeg"));
+        let dims = image::ImageReader::new(std::io::Cursor::new(&thumb))
+            .with_guessed_format()
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert_eq!(dims, (96, 96));
+        assert!(directory.join(format!("{key}_w96")).exists());
+        // Offline hit serves exact cached thumbnail bytes.
+        assert_eq!(
+            image_bytes_for_bucket(&directory, &source, &key, CoverBucket::W96)
+                .await
+                .unwrap(),
+            thumb
+        );
+        // ETag includes bucket suffix so 304 matches accurately.
+        let etag_key = format!("{key}{}", CoverBucket::W96.suffix());
+        assert_eq!(
+            image_response(thumb.clone(), &etag_key, Some(&format!("\"{key}_w96\""))).status(),
+            304
+        );
+        assert_eq!(
+            image_response(thumb, &etag_key, Some(&format!("\"{key}\""))).status(),
+            200
+        );
+
+        // Source already <= target width serves original bytes without re-encoding.
+        let small = test_png_sized(64, 64);
+        let (small_source, small_server) = one_image_server(small.clone()).await;
+        let small_key = cache_key(&small_source);
+        let served = image_bytes_for_bucket(&directory, &small_source, &small_key, CoverBucket::W96)
+            .await
+            .unwrap();
+        small_server.await.unwrap();
+        assert_eq!(served, small);
+        assert!(!directory.join(format!("{small_key}_w96")).exists());
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

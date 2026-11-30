@@ -31,6 +31,35 @@ test("malformed base64, invalid metadata and wrong payload sizes are rejected", 
   }
 });
 
+test("binary SFWF waveform frames decode zero-copy into Int16Array peaks", () => {
+  const trackId = "track123";
+  const trackIdBytes = new TextEncoder().encode(trackId);
+  const peaksOffset = (16 + trackIdBytes.length + 3) & ~3;
+  const binCount = 2;
+  const buf = new ArrayBuffer(peaksOffset + binCount * 4);
+  const view = new DataView(buf);
+  const bytes = new Uint8Array(buf);
+  bytes.set([0x53, 0x46, 0x57, 0x46], 0); // "SFWF"
+  view.setUint32(4, 2, true);
+  view.setUint32(8, binCount, true);
+  view.setUint16(12, 1, true);
+  view.setUint16(14, trackIdBytes.length, true);
+  bytes.set(trackIdBytes, 16);
+  view.setInt16(peaksOffset, -32768, true);
+  view.setInt16(peaksOffset + 2, 32767, true);
+  view.setInt16(peaksOffset + 4, -28108, true);
+  view.setInt16(peaksOffset + 6, -2, true);
+
+  const decoded = decodeTrackWaveform(buf);
+  expect(decoded.track_id).toBe(trackId);
+  expect(decoded.duration_ms).toBe(2);
+  expect(decoded.interval_ms).toBe(1);
+  expect(decoded.bin_count).toBe(2);
+  expect(decoded.peaks.buffer).toBe(buf);
+  expect(decoded.peaks).toEqual(new Int16Array([-32768, 32767, -28108, -2]));
+  expect(() => decodeTrackWaveform(buf.slice(0, buf.byteLength - 2))).toThrow("truncated");
+});
+
 function recordPath(width) {
   const coordinates = new Float64Array(width * 4);
   let i = 0;

@@ -30,7 +30,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::app::{
     clear_playback_snapshot, engine_state_dir, load_app_settings, load_playback_snapshot,
-    save_playback_snapshot, save_playhead_snapshot, PlaybackSnapshot,
+    save_playback_snapshot, save_transport_snapshot, PlaybackSnapshot, TransportSnapshot,
 };
 use crate::log;
 use crate::types::{PlaybackState, Track};
@@ -399,49 +399,151 @@ impl RestoreSnapshot {
     }
 }
 
+/// Sentinel for [`EngineClient::last_persisted_position_ms`] before any
+/// position has been persisted or seeded from disk.
+const NO_PERSISTED_POSITION: u64 = u64::MAX;
+
+/// Synchronization gate for the asynchronous startup `playback_state.json`
+/// load so `on_state`, `consume_states`, `on_eof`, `logout`, and
+/// `shutdown_engine` never evaluate or overwrite `restore_pending` before the
+/// disk load finishes.
+struct StartupRestoreLoad {
+    done: AtomicBool,
+    mutex: std::sync::Mutex<bool>,
+    condvar: std::sync::Condvar,
+    ready_tx: watch::Sender<bool>,
+}
+
+impl StartupRestoreLoad {
+    fn pending() -> Self {
+        let (ready_tx, _) = watch::channel(false);
+        Self {
+            done: AtomicBool::new(false),
+            mutex: std::sync::Mutex::new(false),
+            condvar: std::sync::Condvar::new(),
+            ready_tx,
+        }
+    }
+
+    #[cfg(test)]
+    fn already_done() -> Self {
+        let (ready_tx, _) = watch::channel(true);
+        Self {
+            done: AtomicBool::new(true),
+            mutex: std::sync::Mutex::new(true),
+            condvar: std::sync::Condvar::new(),
+            ready_tx,
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    fn finish(&self) {
+        let mut ready = self.mutex.lock().unwrap_or_else(|e| e.into_inner());
+        *ready = true;
+        self.done.store(true, Ordering::Release);
+        self.condvar.notify_all();
+        drop(ready);
+        self.ready_tx.send_replace(true);
+    }
+
+    fn wait_blocking(&self) {
+        if self.is_done() {
+            return;
+        }
+        let mut ready = self.mutex.lock().unwrap_or_else(|e| e.into_inner());
+        while !*ready {
+            ready = self.condvar.wait(ready).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    async fn wait(&self) {
+        if self.is_done() {
+            return;
+        }
+        let mut rx = self.ready_tx.subscribe();
+        let _ = rx.wait_for(|ready| *ready).await;
+    }
+}
+
 /// What the writer last committed to disk.
 #[derive(Debug)]
 struct PersistedSnapshot {
     written_at: Instant,
     snapshot: PlaybackSnapshot,
+    /// Cached [`PlaybackSnapshot::queue_identity`] of `snapshot` so periodic
+    /// ticks never re-hash the queue.
+    queue_identity: u64,
     /// [`EngineClient::queue_generation`] at the last comparison of the live
-    /// queue against `snapshot.queue`. A later pass that reads the same
-    /// generation knows no state line has replaced the retained queue since,
-    /// and skips the row scan — the one comparison that costs a walk of the
-    /// whole queue. Without it the 2-second heartbeat alone would re-walk
-    /// those rows thirty times a minute to answer "still the same".
+    /// queue against `snapshot.queue`.
     queue_generation: u64,
+    /// Whether the latest transport state on disk was flushed durably.
+    transport_durable: bool,
 }
 
 impl PersistedSnapshot {
-    /// Whether anything needs the whole snapshot rewritten: the queue, or a
-    /// setting it carries. The playhead is deliberately not here — a moved
-    /// playhead owes the sidecar, not 0.9 MB of queue.
-    fn differs_structurally_from(&self, next: &PlaybackState, queue_generation: u64) -> bool {
+    fn new(
+        snapshot: PlaybackSnapshot,
+        queue_generation: u64,
+        written_at: Instant,
+        transport_durable: bool,
+    ) -> Self {
+        let queue_identity = snapshot.queue_identity();
+        Self {
+            written_at,
+            snapshot,
+            queue_identity,
+            queue_generation,
+            transport_durable,
+        }
+    }
+
+    /// Row equality against the live queue, skipped when the queue cannot
+    /// have been replaced since it was last compared.
+    fn queue_differs_from(&self, next: &PlaybackState, queue_generation: u64) -> bool {
+        self.queue_generation != queue_generation
+            && !normalized_rows_match(&self.snapshot.queue, &next.queue)
+    }
+
+    /// Scalar transport settings or current row index changed: owes a durable
+    /// ~180-byte transport sidecar write without touching `playback_state.json`.
+    fn transport_scalars_differ_from(&self, next: &PlaybackState) -> bool {
         let previous = &self.snapshot;
         previous.volume != next.volume
             || previous.shuffle != next.shuffle
             || previous.repeat != next.repeat
             || previous.track_speed != next.track_speed
             || previous.episode_speed != next.episode_speed
-            || self.queue_differs_from(next, queue_generation)
+            || previous.current_index != next.current_index
     }
 
-    /// Row equality against the live queue, skipped when the queue cannot
-    /// have been replaced since it was last compared. The generation is
-    /// bumped under the same lock that installs a state line, so equal
-    /// generations mean equal rows.
-    fn queue_differs_from(&self, next: &PlaybackState, queue_generation: u64) -> bool {
-        self.queue_generation != queue_generation
-            && !normalized_rows_match(&self.snapshot.queue, &next.queue)
+    /// Position drifted far enough on the same track to owe a fast atomic
+    /// transport sidecar tick.
+    fn position_drifted_from(&self, next: &PlaybackState) -> bool {
+        next.position_ms.abs_diff(self.snapshot.position_ms) >= PERSIST_POSITION_DRIFT_MS
     }
 
-    /// The playhead alone: a different current row, or a position that has
-    /// drifted far enough to be worth restoring to.
-    fn playhead_differs_from(&self, next: &PlaybackState) -> bool {
+    /// Exact transport comparison for `Shutdown` / `Checkpoint`: flushes the
+    /// transport sidecar durably if any scalar/playhead field differs OR if
+    /// the last periodic tick was non-durable.
+    fn transport_exact_differs_from_state(&self, next: &PlaybackState) -> bool {
+        !self.transport_durable
+            || self.transport_scalars_differ_from(next)
+            || self.snapshot.position_ms != next.position_ms
+    }
+
+    fn transport_exact_differs_from_snapshot(&self, next: &PlaybackSnapshot) -> bool {
         let previous = &self.snapshot;
-        previous.current_index != next.current_index
-            || next.position_ms.abs_diff(previous.position_ms) >= PERSIST_POSITION_DRIFT_MS
+        !self.transport_durable
+            || previous.volume != next.volume
+            || previous.shuffle != next.shuffle
+            || previous.repeat != next.repeat
+            || previous.track_speed != next.track_speed
+            || previous.episode_speed != next.episode_speed
+            || previous.current_index != next.current_index
+            || previous.position_ms != next.position_ms
     }
 }
 
@@ -502,21 +604,28 @@ fn same_row_ignoring_cached(x: &Track, y: &Track) -> bool {
         && effective_edit == &y.effective_edit
 }
 
-/// The one write the deadline arm owes, if any.
+/// The one write the deadline arm (or shutdown/checkpoint) owes, if any.
 #[derive(Debug)]
 enum PersistWrite {
-    /// The queue or a setting differs: replace the durable snapshot.
+    /// Queue rows changed (or no queue snapshot is on disk yet): replace
+    /// `playback_state.json` durably.
     Snapshot(PlaybackSnapshot),
-    /// Only the playhead moved: the sidecar carries it, and the snapshot's
-    /// queue is left untouched rather than rewritten to record two integers.
-    Playhead {
-        current_index: Option<usize>,
-        position_ms: u32,
-        /// Identity of the queue in the snapshot this playhead trails. The
-        /// sidecar is stamped with it so a later launch can tell which
-        /// snapshot it belongs to instead of trusting file timestamps alone.
-        queue_identity: u64,
+    /// Queue rows already match disk: write only the ~180-byte
+    /// `playback_transport.json` sidecar (`durable: false` for periodic 15s
+    /// playhead ticks, `durable: true` for scalar/track/checkpoint/shutdown).
+    Transport {
+        transport: TransportSnapshot,
+        durable: bool,
     },
+}
+
+impl PersistWrite {
+    fn position_ms(&self) -> u32 {
+        match self {
+            PersistWrite::Snapshot(snapshot) => snapshot.position_ms,
+            PersistWrite::Transport { transport, .. } => transport.position_ms,
+        }
+    }
 }
 
 /// The deadline arm's verdict: what to write, and the queue generation the
@@ -524,11 +633,6 @@ enum PersistWrite {
 /// that this queue has already been looked at.
 #[derive(Debug)]
 struct PersistDecision {
-    /// The generation the verdict was taken against, or `None` when this
-    /// pass never reached a live queue (a restore in flight, no ready state
-    /// yet). Only a queue that was actually compared may be recorded as
-    /// compared — recording one that was not would let the next pass skip a
-    /// scan it still owes.
     compared: Option<u64>,
     write: Option<PersistWrite>,
 }
@@ -538,6 +642,7 @@ struct PersistenceSchedule {
     committed: Option<PersistedSnapshot>,
     committed_generation: u64,
     pending_generation: Option<u64>,
+    last_checked_at: Option<Instant>,
     retry_at: Option<Instant>,
 }
 
@@ -554,22 +659,22 @@ impl PersistenceSchedule {
     fn wait_for(&self, now: Instant) -> Option<Duration> {
         self.pending_generation.map(|_| {
             let deadline = self.retry_at.unwrap_or_else(|| {
-                self.committed
-                    .as_ref()
-                    .map_or(now, |committed| committed.written_at + PERSIST_MIN_INTERVAL)
+                self.last_checked_at
+                    .or_else(|| self.committed.as_ref().map(|committed| committed.written_at))
+                    .map_or(now, |at| at + PERSIST_MIN_INTERVAL)
             });
             deadline.saturating_duration_since(now)
         })
     }
 
-    /// Records a pass that found nothing to write. `compared` is the queue
-    /// generation the rows were compared against, when that comparison ran:
-    /// keeping it lets the next heartbeat-only pass skip the row scan.
+    /// Records a pass that found nothing to write and advances the check
+    /// timestamp so subsequent dirty generations respect `PERSIST_MIN_INTERVAL`.
     fn record_unchanged(
         &mut self,
         attempted_generation: u64,
         latest_generation: u64,
         compared: Option<u64>,
+        checked_at: Instant,
     ) {
         if let (Some(committed), Some(compared)) = (self.committed.as_mut(), compared) {
             committed.queue_generation = compared;
@@ -577,6 +682,7 @@ impl PersistenceSchedule {
         self.committed_generation = self.committed_generation.max(attempted_generation);
         self.pending_generation =
             (latest_generation > self.committed_generation).then_some(latest_generation);
+        self.last_checked_at = Some(checked_at);
         self.retry_at = None;
     }
 
@@ -590,35 +696,32 @@ impl PersistenceSchedule {
     ) {
         match write {
             PersistWrite::Snapshot(snapshot) => {
-                self.committed = Some(PersistedSnapshot {
-                    written_at,
+                self.committed = Some(PersistedSnapshot::new(
                     snapshot,
                     queue_generation,
-                });
+                    written_at,
+                    true,
+                ));
             }
-            // The sidecar holds the playhead of the snapshot already on disk.
-            // That snapshot was found unchanged (the only way this arm is
-            // reached), so its queue stands as written and only its recorded
-            // playhead moves forward — otherwise the next pass would compare
-            // the live playhead against a playhead that has been persisted.
-            PersistWrite::Playhead {
-                current_index,
-                position_ms,
-                // Only the sidecar carries the identity (see `save_playhead_snapshot`):
-                // the snapshot already on disk is the one it names.
-                queue_identity: _,
-            } => {
+            PersistWrite::Transport { transport, durable } => {
                 if let Some(committed) = self.committed.as_mut() {
                     committed.written_at = written_at;
-                    committed.snapshot.current_index = current_index;
-                    committed.snapshot.position_ms = position_ms;
+                    committed.snapshot.current_index = transport.current_index;
+                    committed.snapshot.position_ms = transport.position_ms;
+                    committed.snapshot.volume = transport.volume;
+                    committed.snapshot.shuffle = transport.shuffle;
+                    committed.snapshot.repeat = transport.repeat;
+                    committed.snapshot.track_speed = transport.track_speed;
+                    committed.snapshot.episode_speed = transport.episode_speed;
                     committed.queue_generation = queue_generation;
+                    committed.transport_durable = durable;
                 }
             }
         }
         self.committed_generation = attempted_generation;
         self.pending_generation =
             (latest_generation > attempted_generation).then_some(latest_generation);
+        self.last_checked_at = Some(written_at);
         self.retry_at = None;
     }
 
@@ -629,6 +732,7 @@ impl PersistenceSchedule {
 }
 
 enum PersistCommand {
+    SeedCommitted(PlaybackSnapshot),
     Dirty(u64),
     Clear(mpsc::Sender<Result<(), String>>),
     #[cfg(windows)]
@@ -691,7 +795,7 @@ enum DeltaAdoption {
     /// belong to.
     Fill {
         queue: Arc<[Track]>,
-        upcoming: Vec<usize>,
+        upcoming: Arc<[usize]>,
     },
     /// The payload omitted rows for a revision nothing retained.
     Unresolvable { revision: u64 },
@@ -710,7 +814,7 @@ struct DeltaBase {
     /// The same rows the state that carried them holds; filling a payload
     /// from here copies a pointer.
     queue: Arc<[Track]>,
-    upcoming: Vec<usize>,
+    upcoming: Arc<[usize]>,
     /// Positive file marks survive omitted arrays and queue replacement.
     cached_ids: HashSet<String>,
     /// A supplied row cannot revive a removal; only a new positive delta can.
@@ -762,13 +866,13 @@ impl DeltaBase {
         }
         if sent_order {
             self.order_revision = (state.order_revision != 0).then_some(state.order_revision);
-            self.upcoming.clone_from(&state.upcoming);
+            self.upcoming = Arc::clone(&state.upcoming);
         }
         let removed_rows = sent_queue && unmark_rows_set(&mut self.queue, &self.invalidated_ids);
         let marked_rows = sent_queue && mark_cached_rows(&mut self.queue, &self.cached_ids);
         self.resynced = None;
         if sent_queue && sent_order && !marked_rows && !removed_rows { DeltaAdoption::AsSent }
-        else { DeltaAdoption::Fill { queue: Arc::clone(&self.queue), upcoming: self.upcoming.clone() } }
+        else { DeltaAdoption::Fill { queue: Arc::clone(&self.queue), upcoming: Arc::clone(&self.upcoming) } }
     }
 
     /// Records that the missing rows of `revision` are being re-requested,
@@ -935,11 +1039,16 @@ pub struct EngineClient {
     /// snapshot while a preview is live.
     preview_active: AtomicBool,
     restore_pending: Mutex<Option<RestorePlan>>,
+    /// Synchronizes the asynchronous startup `playback_state.json` load.
+    startup_restore_load: Arc<StartupRestoreLoad>,
     /// Invalidates an in-flight restore attempt when its engine exits or the
     /// session is explicitly cleared.
     restore_generation: AtomicU64,
     persist_tx: SyncSender<PersistCommand>,
     persist_generation: AtomicU64,
+    /// Last persisted playhead position (`NO_PERSISTED_POSITION` when unknown)
+    /// so `on_position` skips waking the writer until drift >= 15s.
+    last_persisted_position_ms: AtomicU64,
     /// Bumped under the retained-state lock whenever a state line installs a
     /// queue there. The persistence writer treats an unchanged value as proof
     /// that the retained rows are unchanged and skips its row scan, which is
@@ -966,14 +1075,8 @@ impl EngineClient {
     pub fn start() -> (Arc<Self>, tokio::sync::broadcast::Receiver<StateLine>) {
         let (state_tx, _) = tokio::sync::broadcast::channel(64);
         let (exit_tx, _) = watch::channel(false);
-        let (persist_tx, persist_rx) = mpsc::sync_channel(1);
-        let restore_pending = load_playback_snapshot().map(|snapshot| RestorePlan {
-            snapshot: RestoreSnapshot::from_durable(snapshot),
-            sent: false,
-            attempts: 0,
-            only_if_preview: false,
-            preview_lease_id: None,
-        });
+        let (persist_tx, persist_rx) = mpsc::sync_channel(4);
+        let startup_restore_load = Arc::new(StartupRestoreLoad::pending());
         let client = Arc::new(Self {
             state_dir: engine_state_dir(),
             pending: Mutex::new(HashMap::new()),
@@ -989,10 +1092,12 @@ impl EngineClient {
             account_identity: Mutex::new(None),
             delta_base: Mutex::new(DeltaBase::default()),
             preview_active: AtomicBool::new(false),
-            restore_pending: Mutex::new(restore_pending),
+            restore_pending: Mutex::new(None),
+            startup_restore_load: Arc::clone(&startup_restore_load),
             restore_generation: AtomicU64::new(0),
             persist_tx,
             persist_generation: AtomicU64::new(0),
+            last_persisted_position_ms: AtomicU64::new(NO_PERSISTED_POSITION),
             queue_generation: AtomicU64::new(0),
             persist_thread: Mutex::new(None),
             next_request_id: AtomicU64::new(1),
@@ -1006,7 +1111,58 @@ impl EngineClient {
         if let Err(error) = client.spawn_engine() {
             log::error(&format!("engine spawn failed at startup: {error}"));
         }
+        // Load `playback_state.json` + `playback_transport.json` asynchronously
+        // in parallel with engine boot and WebView startup.
+        let loader_client = Arc::clone(&client);
+        let load_task = move || {
+            struct Guard(Arc<StartupRestoreLoad>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.finish();
+                }
+            }
+            let _guard = Guard(Arc::clone(&loader_client.startup_restore_load));
+            if let Some(snapshot) = load_playback_snapshot() {
+                let mut pending = loader_client.restore_pending.lock();
+                if loader_client.restore_generation.load(Ordering::Acquire) == 0
+                    && !loader_client.shutting_down.load(Ordering::Acquire)
+                    && pending.is_none()
+                {
+                    let position_ms = snapshot.position_ms;
+                    *pending = Some(RestorePlan {
+                        snapshot: RestoreSnapshot::from_durable(snapshot.clone()),
+                        sent: false,
+                        attempts: 0,
+                        only_if_preview: false,
+                        preview_lease_id: None,
+                    });
+                    drop(pending);
+                    loader_client
+                        .last_persisted_position_ms
+                        .store(u64::from(position_ms), Ordering::Release);
+                    let _ = loader_client
+                        .persist_tx
+                        .send(PersistCommand::SeedCommitted(snapshot));
+                }
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(load_task);
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("playback-state-loader".to_owned())
+                .spawn(load_task);
+        }
         (client, lines)
+    }
+
+    /// Awaits completion of the asynchronous startup `playback_state.json` load.
+    pub async fn wait_for_startup_restore(&self) {
+        self.startup_restore_load.wait().await;
+    }
+
+    fn wait_for_startup_restore_blocking(&self) {
+        self.startup_restore_load.wait_blocking();
     }
 
     /// Subscribes to the engine's playback lines (full `state` plus the scalar
@@ -1610,8 +1766,17 @@ impl EngineClient {
         result
     }
 
+    pub fn state_dir(&self) -> &std::path::Path {
+        &self.state_dir
+    }
+
     pub async fn play_playlist_row(
-        &self, selection: &PlaylistRows<Vec<Track>>, index: usize, context: &str, output: &str,
+        &self,
+        selection: &PlaylistRows<Vec<Track>>,
+        index: usize,
+        context: &str,
+        output: &str,
+        automatic_start: bool,
     ) -> Result<Option<QueueReceipt>, String> {
         #[derive(Serialize)]
         struct Selection<'a> {
@@ -1619,8 +1784,14 @@ impl EngineClient {
             index: usize,
             context: &'a str,
             output: &'a str,
+            automatic_start: bool,
         }
-        let reply = self.request("play_playlist_row", Selection { selection, index, context, output }).await?;
+        let reply = self
+            .request(
+                "play_playlist_row",
+                Selection { selection, index, context, output, automatic_start },
+            )
+            .await?;
         let answer: PlaylistRowReply = parse_data(reply, "play_playlist_row")?;
         if answer.receipt.is_some() { self.clear_preview_restore_pending(); }
         Ok(answer.receipt)
@@ -1852,6 +2023,9 @@ impl EngineClient {
 
     pub async fn logout(&self) -> Result<(), String> {
         self.request("logout", Value::Null).await?;
+        // Ensure the startup playback_state.json load has settled before
+        // clearing restore_pending and deleting persisted files.
+        self.wait_for_startup_restore().await;
         // EOF can race a successful logout. Keep this lock order identical to
         // on_eof and on_state so a pre-logout real queue can never be
         // installed after logout has invalidated it.
@@ -2351,6 +2525,7 @@ impl EngineClient {
             }
         }
         self.fail_pending_on_exit();
+        self.wait_for_startup_restore_blocking();
 
         let generation = self.persist_generation.load(Ordering::Acquire);
         let (result_tx, result_rx) = mpsc::channel();
@@ -2412,6 +2587,7 @@ impl EngineClient {
     /// The final shutdown flush keeps an unresolved restore's source ahead of
     /// a replacement's blank authentication state. Established sessions remain
     /// restorable through reconnect/error; only explicit session clearing retires them.
+    #[cfg(test)]
     fn playback_snapshot_for_shutdown(&self) -> Option<PlaybackSnapshot> {
         let pending = self.restore_pending.lock();
         let last_state = self.last_state.lock();
@@ -2423,16 +2599,70 @@ impl EngineClient {
         })
     }
 
+    /// Computes the minimal durable write for `Shutdown` or `Checkpoint`.
+    /// When the queue rows already match `committed`, flushes only the
+    /// ~180-byte `playback_transport.json` sidecar (or nothing at all if the
+    /// transport sidecar is already durable and identical).
+    fn shutdown_write(&self, committed: Option<&PersistedSnapshot>) -> Option<(PersistWrite, u64)> {
+        let pending = self.restore_pending.lock();
+        let last_state = self.last_state.lock();
+        let queue_generation = self.queue_generation.load(Ordering::Acquire);
+        if let Some(plan) = pending.as_ref() {
+            let snapshot = plan.snapshot.durable();
+            if let Some(committed) = committed {
+                if normalized_rows_match(&committed.snapshot.queue, &snapshot.queue) {
+                    return committed
+                        .transport_exact_differs_from_snapshot(&snapshot)
+                        .then(|| {
+                            (
+                                PersistWrite::Transport {
+                                    transport: TransportSnapshot::from_snapshot(
+                                        &snapshot,
+                                        committed.queue_identity,
+                                    ),
+                                    durable: true,
+                                },
+                                committed.queue_generation,
+                            )
+                        });
+                }
+            }
+            return Some((PersistWrite::Snapshot(snapshot), queue_generation));
+        }
+        let state = last_state.as_ref().filter(|state| {
+            self.has_authenticated_state.load(Ordering::Acquire)
+                && !matches!(state.auth_state.as_str(), "needs_login" | "logged_out")
+        })?;
+        if let Some(committed) = committed {
+            if !committed.queue_differs_from(state, queue_generation) {
+                return committed
+                    .transport_exact_differs_from_state(state)
+                    .then(|| {
+                        (
+                            PersistWrite::Transport {
+                                transport: TransportSnapshot::from_playback(
+                                    state,
+                                    committed.queue_identity,
+                                ),
+                                durable: true,
+                            },
+                            queue_generation,
+                        )
+                    });
+            }
+        }
+        Some((
+            PersistWrite::Snapshot(PlaybackSnapshot::from_playback(state)),
+            queue_generation,
+        ))
+    }
+
     /// The writer's deadline arm: borrows the retained state under the lock,
     /// consults the committed snapshot, and clones into an owned snapshot only
-    /// when the whole queue is actually due. The 2-second heartbeat must never
-    /// deep-copy the queue just to decide against writing — and must never
-    /// re-walk it either, so a playhead-only difference answers with the
-    /// sidecar.
-    /// Restore intermediates are never durable state, mirroring
-    /// [`Self::playback_snapshot_for_shutdown`]'s eligibility.
+    /// when the queue rows themselves actually changed. Scalar transport
+    /// changes and drifted playheads emit the ~180-byte transport sidecar.
     fn due_write(&self, committed: Option<&PersistedSnapshot>) -> PersistDecision {
-        if self.restore_pending.lock().is_some() {
+        if !self.startup_restore_load.is_done() || self.restore_pending.lock().is_some() {
             return PersistDecision {
                 compared: None,
                 write: None,
@@ -2445,27 +2675,26 @@ impl EngineClient {
                 write: None,
             };
         };
-        // Read under the same lock that installs a state line: a generation
-        // read beside a queue is a claim about that queue, and the writer's
-        // next pass may skip the row scan on the strength of it.
         let queue_generation = self.queue_generation.load(Ordering::Acquire);
         let write = match committed {
-            // Nothing durable yet: the first commit has to carry the queue.
             None => Some(PersistWrite::Snapshot(PlaybackSnapshot::from_playback(
                 state,
             ))),
-            Some(committed) if committed.differs_structurally_from(state, queue_generation) => {
+            Some(committed) if committed.queue_differs_from(state, queue_generation) => {
                 Some(PersistWrite::Snapshot(PlaybackSnapshot::from_playback(
                     state,
                 )))
             }
-            Some(committed) if committed.playhead_differs_from(state) => {
-                Some(PersistWrite::Playhead {
-                    current_index: state.current_index,
-                    position_ms: state.position_ms,
-                    // Taken from the snapshot this pass compared against, which
-                    // is the snapshot the sidecar will trail on disk.
-                    queue_identity: committed.snapshot.queue_identity(),
+            Some(committed) if committed.transport_scalars_differ_from(state) => {
+                Some(PersistWrite::Transport {
+                    transport: TransportSnapshot::from_playback(state, committed.queue_identity),
+                    durable: true,
+                })
+            }
+            Some(committed) if committed.position_drifted_from(state) => {
+                Some(PersistWrite::Transport {
+                    transport: TransportSnapshot::from_playback(state, committed.queue_identity),
+                    durable: false,
                 })
             }
             Some(_) => None,
@@ -2541,6 +2770,9 @@ impl EngineClient {
                 return;
             }
         };
+        if state.auth_state == "ready" && !self.startup_restore_load.is_done() {
+            self.wait_for_startup_restore_blocking();
+        }
         let mut pending = self.restore_pending.lock();
         *self.observed_state.lock() = Some(state.clone());
         if state.auth_state == "ready" && !state.preview {
@@ -2620,7 +2852,13 @@ impl EngineClient {
             false
         };
         if changed {
-            self.mark_persistence_dirty();
+            let last_persisted = self.last_persisted_position_ms.load(Ordering::Acquire);
+            let drifted = u32::try_from(last_persisted).map_or(true, |persisted| {
+                heartbeat.position_ms.abs_diff(persisted) >= PERSIST_POSITION_DRIFT_MS
+            });
+            if drifted {
+                self.mark_persistence_dirty();
+            }
         }
         let _ = self.state_tx.send(StateLine::Position(heartbeat));
     }
@@ -2658,6 +2896,7 @@ impl EngineClient {
             return;
         }
         log::warn("engine process exited (stdout closed)");
+        self.wait_for_startup_restore_blocking();
         let mut restore = self.restore_pending.lock();
         self.restore_generation.fetch_add(1, Ordering::AcqRel);
         let last = self.last_state.lock().clone();
@@ -2767,6 +3006,15 @@ fn spawn_persistence_writer(
         .expect("could not start playback-state writer")
 }
 
+fn execute_persist_write(write: &PersistWrite) -> Result<(), String> {
+    match write {
+        PersistWrite::Snapshot(snapshot) => save_playback_snapshot(snapshot),
+        PersistWrite::Transport { transport, durable } => {
+            save_transport_snapshot(transport, *durable)
+        }
+    }
+}
+
 fn run_persistence_writer(client: Weak<EngineClient>, receiver: Receiver<PersistCommand>) {
     let mut schedule = PersistenceSchedule::default();
     loop {
@@ -2783,6 +3031,16 @@ fn run_persistence_writer(client: Weak<EngineClient>, receiver: Receiver<Persist
         };
 
         match command {
+            Some(PersistCommand::SeedCommitted(snapshot)) => {
+                if schedule.committed.is_none() {
+                    schedule.committed = Some(PersistedSnapshot::new(
+                        snapshot,
+                        u64::MAX,
+                        Instant::now(),
+                        true,
+                    ));
+                }
+            }
             Some(PersistCommand::Dirty(generation)) => {
                 schedule.mark_dirty(generation);
             }
@@ -2790,9 +3048,13 @@ fn run_persistence_writer(client: Weak<EngineClient>, receiver: Receiver<Persist
                 let result = clear_playback_snapshot();
                 if result.is_ok() {
                     schedule = PersistenceSchedule::default();
-                    schedule.committed_generation = client.upgrade().map_or(0, |client| {
-                        client.persist_generation.load(Ordering::Acquire)
-                    });
+                    if let Some(client) = client.upgrade() {
+                        client
+                            .last_persisted_position_ms
+                            .store(NO_PERSISTED_POSITION, Ordering::Release);
+                        schedule.committed_generation =
+                            client.persist_generation.load(Ordering::Acquire);
+                    }
                 }
                 let _ = result_tx.send(result);
             }
@@ -2800,15 +3062,22 @@ fn run_persistence_writer(client: Weak<EngineClient>, receiver: Receiver<Persist
             Some(PersistCommand::Checkpoint(result_tx)) => {
                 let result = client.upgrade().map_or(Ok(()), |client| {
                     let generation = client.persist_generation.load(Ordering::Acquire);
-                    if let Some(snapshot) = client.playback_snapshot_for_shutdown() {
-                        save_playback_snapshot(&snapshot)?;
-                        // A normal write must not base a sidecar on the old
-                        // snapshot after this unthrottled overwrite.
-                        schedule = PersistenceSchedule {
-                            committed_generation: generation,
-                            ..PersistenceSchedule::default()
-                        };
-                        schedule.mark_dirty(client.persist_generation.load(Ordering::Acquire));
+                    if let Some((write, queue_generation)) =
+                        client.shutdown_write(schedule.committed.as_ref())
+                    {
+                        execute_persist_write(&write)?;
+                        let pos = write.position_ms();
+                        client
+                            .last_persisted_position_ms
+                            .store(u64::from(pos), Ordering::Release);
+                        let latest = client.persist_generation.load(Ordering::Acquire);
+                        schedule.record_success(
+                            write,
+                            generation,
+                            latest,
+                            queue_generation,
+                            Instant::now(),
+                        );
                     }
                     Ok(())
                 });
@@ -2820,19 +3089,19 @@ fn run_persistence_writer(client: Weak<EngineClient>, receiver: Receiver<Persist
             }) => {
                 let result = client.upgrade().map_or(Ok(()), |client| {
                     // Shutdown is ordered after the engine is frozen, but
-                    // retain a finite generation fence around the final clone
+                    // retain a finite generation fence around the final read
                     // so a last reader callback can never overwrite it with
                     // an older snapshot.
                     let current = client.persist_generation.load(Ordering::Acquire);
-                    let mut snapshot = client.playback_snapshot_for_shutdown();
+                    let mut write = client.shutdown_write(schedule.committed.as_ref());
                     if current > generation {
-                        snapshot = client.playback_snapshot_for_shutdown();
+                        write = client.shutdown_write(schedule.committed.as_ref());
                     }
                     let latest = client.persist_generation.load(Ordering::Acquire);
                     if latest > current {
-                        snapshot = client.playback_snapshot_for_shutdown();
+                        write = client.shutdown_write(schedule.committed.as_ref());
                     }
-                    snapshot.map_or(Ok(()), |snapshot| save_playback_snapshot(&snapshot))
+                    write.map_or(Ok(()), |(write, _)| execute_persist_write(&write))
                 });
                 let _ = result_tx.send(result);
                 return;
@@ -2841,38 +3110,34 @@ fn run_persistence_writer(client: Weak<EngineClient>, receiver: Receiver<Persist
                 let Some(client) = client.upgrade() else {
                     return;
                 };
-                // The queued wake may represent an older generation because
-                // the bounded channel coalesces bursts. Snapshot the current
-                // generation at the deadline, and let the borrowed decision
-                // under the lock decide before anything is cloned.
                 let attempted_generation = client.persist_generation.load(Ordering::Acquire);
+                let checked_at = Instant::now();
                 let decision = client.due_write(schedule.committed.as_ref());
                 let Some(queue_generation) = decision.compared else {
-                    // A restore is in flight, or no ready state has been seen
-                    // yet: no live queue was compared, so none may be recorded
-                    // as compared.
                     let latest = client.persist_generation.load(Ordering::Acquire);
-                    schedule.record_unchanged(attempted_generation, latest, None);
+                    schedule.record_unchanged(attempted_generation, latest, None, checked_at);
                     continue;
                 };
                 let Some(write) = decision.write else {
                     let latest = client.persist_generation.load(Ordering::Acquire);
-                    schedule.record_unchanged(attempted_generation, latest, Some(queue_generation));
+                    schedule.record_unchanged(
+                        attempted_generation,
+                        latest,
+                        Some(queue_generation),
+                        checked_at,
+                    );
                     continue;
                 };
 
                 let written_at = Instant::now();
-                let result = match &write {
-                    PersistWrite::Snapshot(snapshot) => save_playback_snapshot(snapshot),
-                    PersistWrite::Playhead {
-                        current_index,
-                        position_ms,
-                        queue_identity,
-                    } => save_playhead_snapshot(*current_index, *position_ms, *queue_identity),
-                };
+                let result = execute_persist_write(&write);
                 let latest = client.persist_generation.load(Ordering::Acquire);
                 match result {
                     Ok(()) => {
+                        let pos = write.position_ms();
+                        client
+                            .last_persisted_position_ms
+                            .store(u64::from(pos), Ordering::Release);
                         schedule.record_success(
                             write,
                             attempted_generation,
@@ -3409,9 +3674,9 @@ mod tests {
             Track { id: "same".into(), uri: "spotify:track:same".into(), ..Track::default() },
         ];
         let initial = PlaybackState { auth_state: "ready".into(), queue: rows.clone().into(),
-            queue_revision: 11, order_revision: 21, upcoming: vec![1], current_index: Some(0), ..PlaybackState::default() };
+            queue_revision: 11, order_revision: 21, upcoming: vec![1].into(), current_index: Some(0), ..PlaybackState::default() };
         let client = client_with_last_state(initial.clone());
-        let update = PlaybackState { queue: Vec::new().into(), upcoming: Vec::new(), order_revision: 22,
+        let update = PlaybackState { queue: Vec::new().into(), upcoming: Arc::default(), order_revision: 22,
             current_index: Some(1), position_ms: 500, ..initial };
         client.on_state(&update, PayloadRows::OrderOnly);
         let state = client.current_state().unwrap();
@@ -3454,9 +3719,11 @@ mod tests {
             delta_base: Mutex::new(delta_base),
             preview_active: AtomicBool::new(false),
             restore_pending: Mutex::new(None),
+            startup_restore_load: Arc::new(StartupRestoreLoad::already_done()),
             persist_tx,
             restore_generation: AtomicU64::new(0),
             persist_generation: AtomicU64::new(0),
+            last_persisted_position_ms: AtomicU64::new(NO_PERSISTED_POSITION),
             queue_generation: AtomicU64::new(0),
             persist_thread: Mutex::new(None),
             next_request_id: AtomicU64::new(1),
@@ -4109,11 +4376,7 @@ $request = [Console]::ReadLine() | ConvertFrom-Json
     }
 
     fn persisted(snapshot: PlaybackSnapshot, queue_generation: u64) -> PersistedSnapshot {
-        PersistedSnapshot {
-            written_at: Instant::now(),
-            snapshot,
-            queue_generation,
-        }
+        PersistedSnapshot::new(snapshot, queue_generation, Instant::now(), true)
     }
 
     #[test]
@@ -4135,10 +4398,6 @@ $request = [Console]::ReadLine() | ConvertFrom-Json
     }
 
 
-    /// Heartbeats notify the writer several times a second. Rewriting the
-    /// queue each time would be pure churn, so only a real change — or a
-    /// playhead that has moved far enough to be worth restoring to — counts;
-    /// and a playhead alone owes the sidecar, not the snapshot.
     #[test]
     fn only_a_real_change_or_a_drifted_playhead_owes_a_write() {
         let mut state = PlaybackState::default();
@@ -4152,96 +4411,60 @@ $request = [Console]::ReadLine() | ConvertFrom-Json
         let written = persisted(PlaybackSnapshot::from_playback(&state), 7);
 
         assert!(
-            !written.differs_structurally_from(&state, 7) && !written.playhead_differs_from(&state),
+            !written.queue_differs_from(&state, 7)
+                && !written.transport_scalars_differ_from(&state)
+                && !written.position_drifted_from(&state),
             "an identical snapshot is not worth a write"
         );
 
-        // The persisted queue strips the session-live download mark, so a
-        // row that only gained a `cached` flag is still the same snapshot.
         let mut marked = state.clone();
         Arc::make_mut(&mut marked.queue)[0].cached = true;
-        assert!(
-            !written.differs_structurally_from(&marked, 8),
-            "a download mark alone is not worth a write"
-        );
-        assert!(
-            !written.playhead_differs_from(&marked),
-            "nor is it a playhead move worth the sidecar"
-        );
+        assert!(!written.queue_differs_from(&marked, 8));
+        assert!(!written.transport_scalars_differ_from(&marked));
+        assert!(!written.position_drifted_from(&marked));
 
-        // A pass that cannot have seen a new state line skips the row scan
-        // entirely, which is only sound because every install of a queue
-        // bumps the generation it is compared under.
         let mut edited = state.clone();
         edited.queue = edited.queue.iter().cloned().chain([Track {
             uri: "spotify:track:0VjIjW4GlUZAMYd2vXMi3b".to_owned(),
             duration_ms: 200_000,
             ..Track::default()
         }]).collect();
-        assert!(
-            !written.differs_structurally_from(&edited, 7),
-            "the same generation cannot have replaced the queue"
-        );
-        assert!(
-            written.differs_structurally_from(&edited, 8),
-            "a queue edit is still detected by the scan that a new generation unlocks"
-        );
+        assert!(!written.queue_differs_from(&edited, 7));
+        assert!(written.queue_differs_from(&edited, 8));
 
         let mut nudged = state.clone();
         nudged.position_ms = 30_000 + PERSIST_POSITION_DRIFT_MS - 1;
-        assert!(
-            !written.playhead_differs_from(&nudged),
-            "the playhead alone is exempt until it has drifted far enough"
-        );
+        assert!(!written.position_drifted_from(&nudged));
 
         let mut drifted = state.clone();
         drifted.position_ms = 30_000 + PERSIST_POSITION_DRIFT_MS;
-        assert!(written.playhead_differs_from(&drifted));
-        assert!(
-            !written.differs_structurally_from(&drifted, 8),
-            "a drifted playhead never rewrites the queue"
-        );
+        assert!(written.position_drifted_from(&drifted));
+        assert!(!written.queue_differs_from(&drifted, 8));
 
-        // A track change is a playhead move, not a queue rewrite: the sidecar
-        // carries the current row index for exactly this.
         let mut next_track = state.clone();
         next_track.current_index = Some(1);
         next_track.position_ms = 0;
-        assert!(written.playhead_differs_from(&next_track));
-        assert!(
-            !written.differs_structurally_from(&next_track, 8),
-            "a new current row never rewrites the queue"
-        );
+        assert!(written.transport_scalars_differ_from(&next_track));
+        assert!(!written.queue_differs_from(&next_track, 8));
 
+        // Scalar transport changes (volume, shuffle, repeat, speed) owe only
+        // the ~180-byte transport sidecar, never a queue rewrite.
         let mut paused_elsewhere = state.clone();
         paused_elsewhere.position_ms = 30_100;
         paused_elsewhere.volume = 41;
-        assert!(
-            written.differs_structurally_from(&paused_elsewhere, 8),
-            "anything but the playhead is worth a write immediately"
-        );
-        assert!(
-            !written.playhead_differs_from(&paused_elsewhere),
-            "a volume change is not a playhead move, however small its drift"
-        );
+        assert!(written.transport_scalars_differ_from(&paused_elsewhere));
+        assert!(!written.queue_differs_from(&paused_elsewhere, 8));
 
-        // The speed the bar does not show right now — episodes', while a song
-        // plays — is persisted as soon as it changes too.
         let mut episodes_faster = state.clone();
         episodes_faster.episode_speed = 1.5;
-        assert!(
-            written.differs_structurally_from(&episodes_faster, 7),
-            "either kind's speed is worth a write"
-        );
+        assert!(written.transport_scalars_differ_from(&episodes_faster));
+        assert!(!written.queue_differs_from(&episodes_faster, 7));
         let rewritten = PlaybackSnapshot::from_playback(&episodes_faster);
         assert_eq!((rewritten.track_speed, rewritten.episode_speed), (1.0, 1.5));
     }
 
-    /// The deadline arm's split, as the writer sees it: a heartbeat that has
-    /// only moved the position owes the sidecar, a state line that replaces
-    /// the queue owes the snapshot, and the row scan runs only for the latter.
     #[test]
-    fn a_heartbeat_owes_the_sidecar_and_a_state_line_the_snapshot() {
+    fn a_heartbeat_and_scalar_change_owe_transport_sidecar_and_queue_edit_owes_snapshot() {
         let mut state = PlaybackState::default();
         state.auth_state = "ready".to_owned();
         state.queue = vec![Track {
@@ -4252,54 +4475,66 @@ $request = [Console]::ReadLine() | ConvertFrom-Json
         state.current_index = Some(0);
         state.position_ms = 30_000;
         let client = client_with_last_state(state.clone());
+        client
+            .last_persisted_position_ms
+            .store(u64::from(state.position_ms), Ordering::Release);
         let written = persisted(
             PlaybackSnapshot::from_playback(&state),
             client.queue_generation.load(Ordering::Acquire),
         );
 
-        assert!(
-            client.due_write(Some(&written)).write.is_none(),
-            "an untouched pass writes nothing"
-        );
+        assert!(client.due_write(Some(&written)).write.is_none());
 
+        // Under 15s drift: on_position does not even bump persist_generation.
+        let before_gen = client.persist_generation.load(Ordering::Acquire);
         client.on_position(PositionHeartbeat {
             position_ms: 33_000,
             duration_ms: 240_000,
         });
-        assert!(
-            client.due_write(Some(&written)).write.is_none(),
-            "a heartbeat that has not drifted far enough writes nothing"
-        );
+        assert_eq!(client.persist_generation.load(Ordering::Acquire), before_gen);
+        assert!(client.due_write(Some(&written)).write.is_none());
 
+        // >= 15s drift: on_position marks dirty and due_write emits fast non-durable transport sidecar.
         client.on_position(PositionHeartbeat {
             position_ms: 46_000,
             duration_ms: 240_000,
         });
+        assert!(client.persist_generation.load(Ordering::Acquire) > before_gen);
         let decision = client.due_write(Some(&written));
         assert_eq!(
             decision.compared,
             Some(client.queue_generation.load(Ordering::Acquire)),
-            "the queue was compared: the generation is recorded against it"
         );
         match decision.write {
-            Some(PersistWrite::Playhead {
-                current_index,
-                position_ms,
-                queue_identity,
-            }) => {
-                assert_eq!(current_index, Some(0));
-                assert_eq!(position_ms, 46_000);
-                assert_eq!(
-                    queue_identity,
-                    written.snapshot.queue_identity(),
-                    "the sidecar is stamped with the queue of the snapshot it trails"
-                );
+            Some(PersistWrite::Transport { transport, durable }) => {
+                assert!(!durable, "periodic 15s playhead ticks use fast atomic write");
+                assert_eq!(transport.current_index, Some(0));
+                assert_eq!(transport.position_ms, 46_000);
+                assert_eq!(transport.queue_identity, written.queue_identity);
             }
-            other => panic!("a drifted playhead owes the sidecar, got {other:?}"),
+            other => panic!("expected fast transport sidecar, got {other:?}"),
         }
 
-        // A state line that replaces the queue needs the whole snapshot, even
-        // though its playhead happens to match what was last written.
+        // Shutdown with unchanged queue flushes ONLY the durable transport sidecar.
+        match client.shutdown_write(Some(&written)) {
+            Some((PersistWrite::Transport { transport, durable }, _)) => {
+                assert!(durable, "shutdown flush must be durable");
+                assert_eq!(transport.position_ms, 46_000);
+            }
+            other => panic!("shutdown with matching queue must not rewrite playback_state.json, got {other:?}"),
+        }
+
+        // Scalar change (volume) emits durable transport sidecar, NOT full queue snapshot.
+        client.on_volume(72);
+        match client.due_write(Some(&written)).write {
+            Some(PersistWrite::Transport { transport, durable }) => {
+                assert!(durable, "scalar changes use durable write");
+                assert_eq!(transport.volume, 72);
+            }
+            other => panic!("volume change must write transport sidecar, got {other:?}"),
+        }
+
+        // Queue edit rewrites playback_state.json durably.
         let mut edited = state.clone();
         edited.queue_revision = state.queue_revision + 1;
         edited.queue = edited.queue.iter().cloned().chain([Track {
@@ -4310,7 +4545,7 @@ $request = [Console]::ReadLine() | ConvertFrom-Json
         client.on_state(&edited, PayloadRows::Sent);
         match client.due_write(Some(&written)).write {
             Some(PersistWrite::Snapshot(snapshot)) => {
-                assert_eq!(snapshot.queue.len(), 2, "the snapshot carries the new row");
+                assert_eq!(snapshot.queue.len(), 2);
             }
             other => panic!("a replaced queue owes the snapshot, got {other:?}"),
         }
@@ -4334,7 +4569,7 @@ $request = [Console]::ReadLine() | ConvertFrom-Json
             duration_ms: 240_000,
             ..Track::default()
         }].into();
-        state.upcoming = vec![7];
+        state.upcoming = vec![7].into();
         let client = client_with_last_state(state.clone());
         let mut lines = client.subscribe_lines();
 
@@ -4371,7 +4606,7 @@ $request = [Console]::ReadLine() | ConvertFrom-Json
         emptied.order_revision = 42;
         emptied.queue = Vec::new().into();
         emptied.current_index = None;
-        emptied.upcoming = Vec::new();
+        emptied.upcoming = Arc::default();
         client.on_state(&emptied, PayloadRows::Sent);
         let retained = client.last_state.lock().clone().expect("state retained");
         assert!(retained.queue.is_empty(), "a new revision's rows stand as sent");
@@ -4429,7 +4664,7 @@ $request = [Console]::ReadLine() | ConvertFrom-Json
         let mut playing = restored.clone();
         playing.playing = true;
         playing.queue = Vec::new().into();
-        playing.upcoming = Vec::new();
+        playing.upcoming = Arc::default();
         client.on_state(&playing, PayloadRows::Omitted);
 
         assert!(
@@ -4494,7 +4729,7 @@ $request = [Console]::ReadLine() | ConvertFrom-Json
         let mut paused = preview.clone();
         paused.playing = false;
         paused.queue = Vec::new().into();
-        paused.upcoming = Vec::new();
+        paused.upcoming = Arc::default();
         client.on_state(&paused, PayloadRows::Omitted);
 
         match lines.try_recv().expect("the paused draft fans out") {
@@ -4640,12 +4875,13 @@ $request = [Console]::ReadLine() | ConvertFrom-Json
                 .committed
                 .as_ref()
                 .unwrap()
-                .differs_structurally_from(&changed_state, 0),
-            "a volume change is structural even on a pass that skips the row scan"
+                .transport_scalars_differ_from(&changed_state),
+            "a volume change is detected even on a pass that skips the row scan"
         );
 
+        let transport = TransportSnapshot::from_playback(&changed_state, original.queue_identity());
         schedule.record_success(
-            PersistWrite::Snapshot(PlaybackSnapshot::from_playback(&changed_state)),
+            PersistWrite::Transport { transport, durable: true },
             2,
             2,
             0,
@@ -4657,6 +4893,13 @@ $request = [Console]::ReadLine() | ConvertFrom-Json
             Some(&PlaybackSnapshot::from_playback(&changed_state))
         );
         assert_eq!(schedule.wait_for(Instant::now()), None);
+
+        // record_unchanged advances the check timestamp so wait_for throttles
+        // subsequent dirty generations instead of spinning with Duration::ZERO.
+        let checked_at = failed_at + PERSIST_RETRY_INTERVAL + Duration::from_secs(10);
+        schedule.mark_dirty(3);
+        schedule.record_unchanged(3, 4, Some(0), checked_at);
+        assert_eq!(schedule.wait_for(checked_at), Some(PERSIST_MIN_INTERVAL));
     }
 
     #[test]
@@ -5381,7 +5624,7 @@ $request = [Console]::ReadLine() | ConvertFrom-Json
                             };
                             assert_eq!(rows, expected_rows);
                             assert_eq!(state.queue.as_ref(), expected_queue.as_slice());
-                            assert_eq!(state.upcoming, expected_upcoming);
+                            assert_eq!(state.upcoming.as_ref(), expected_upcoming.as_slice());
                             assert_eq!(&state.cached_ids, expected_cached);
                             assert_eq!(&state.uncached_ids, expected_uncached);
                             assert_eq!((state.playing, state.position_ms), (true, 12));
@@ -5421,7 +5664,7 @@ $request = [Console]::ReadLine() | ConvertFrom-Json
             } else {
                 assert!(state.queue.is_empty());
             }
-            assert_eq!(state.upcoming, if expected_rows == PayloadRows::OrderOnly { vec![0] } else { vec![] });
+            assert_eq!(state.upcoming.as_ref(), if expected_rows == PayloadRows::OrderOnly { &[0][..] } else { &[][..] });
             assert_eq!((state.username.as_str(), state.uncached_ids.as_deref()), ("me", Some(&marks[..])));
             assert_eq!(state.cached_ids, None);
         }
@@ -5462,14 +5705,16 @@ $request = [Console]::ReadLine() | ConvertFrom-Json
         let rows = vec![Track { id: "dup".into(), name: "first".into(), ..Track::default() },
             Track { id: "dup".into(), name: "second".into(), ..Track::default() }];
         for selection in [PlaylistRows::Rows(rows), PlaylistRows::Reuse(receipt.clone())] {
-            let sending = client.play_playlist_row(&selection, 1, "playlist:p", "");
+            let sending = client.play_playlist_row(&selection, 1, "playlist:p", "", false);
             tokio::pin!(sending);
             assert!(futures_poll_once(sending.as_mut()).await.is_none());
             let line = input.try_recv().unwrap();
             let request: spotifine_common::protocol::Request = serde_json::from_str(&line.line).unwrap();
-            let spotifine_common::protocol::Command::PlayPlaylistRow { selection, index, context, output } = request.command
+            let spotifine_common::protocol::Command::PlayPlaylistRow {
+                selection, index, context, output, automatic_start,
+            } = request.command
                 else { panic!("expected playlist row command") };
-            assert_eq!((index, context.as_str(), output.as_str()), (1, "playlist:p", ""));
+            assert_eq!((index, context.as_str(), output.as_str(), automatic_start), (1, "playlist:p", "", false));
             let answer = match selection {
                 PlaylistRows::Rows(rows) => {
                     assert_eq!(rows.len(), 2);

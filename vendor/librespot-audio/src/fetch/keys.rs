@@ -74,11 +74,12 @@ pub enum KeySource {
 }
 
 type Answer = Result<AudioKey, AudioKeyFailure>;
+type FlightOutcome = Result<(AudioKey, KeySource), AudioKeyFailure>;
 
 #[derive(Default)]
 struct Keys {
     kept: HashMap<FileId, AudioKey>,
-    flights: HashMap<FileId, Vec<oneshot::Sender<Answer>>>,
+    flights: HashMap<FileId, Vec<oneshot::Sender<FlightOutcome>>>,
 }
 
 static KEYS: LazyLock<Mutex<Keys>> = LazyLock::new(Default::default);
@@ -143,24 +144,20 @@ async fn obtain<F>(
 where
     F: Future<Output = Answer> + Send + 'static,
 {
-    if let Some(key) = kept(keys, store.as_deref(), file_id) {
-        return Ok((key, KeySource::Kept));
-    }
-    let (sender, receiver) = oneshot::channel();
-    let lead = {
+    let (receiver, lead) = {
         let mut keys = keys.lock().expect(KEYS_POISON_MSG);
-        // A flight may have landed while the disk was read.
         if let Some(key) = keys.kept.get(&file_id) {
             return Ok((*key, KeySource::Kept));
         }
+        let (sender, receiver) = oneshot::channel();
         match keys.flights.entry(file_id) {
             Entry::Occupied(mut waiters) => {
                 waiters.get_mut().push(sender);
-                false
+                (receiver, false)
             }
             Entry::Vacant(slot) => {
                 slot.insert(vec![sender]);
-                true
+                (receiver, true)
             }
         }
     };
@@ -168,7 +165,7 @@ where
         spawn(Box::pin(flight(keys, store, file_id, epoch, fetch)));
     }
     match receiver.await {
-        Ok(answer) => answer.map(|key| (key, KeySource::Spotify)),
+        Ok(outcome) => outcome,
         // The flight was dropped unanswered: the runtime is going away.
         Err(_) => Err(AudioKeyFailure::Unanswered),
     }
@@ -199,23 +196,46 @@ async fn flight<F: Future<Output = Answer>>(
     }
     let mut guard = Unanswered { keys, file_id, armed: true };
 
-    let answer = fetch.await;
-    if let Ok(key) = answer {
-        keep(keys, store.as_deref(), file_id, key, epoch);
-    }
+    let outcome = if let Some(key) = read_kept_key_async(keys, store.as_deref(), file_id, epoch).await {
+        Ok((key, KeySource::Kept))
+    } else {
+        let answer = fetch.await;
+        if let Ok(key) = answer {
+            keep_async(keys, store, file_id, key, epoch).await;
+        }
+        answer.map(|key| (key, KeySource::Spotify))
+    };
     guard.armed = false;
     let waiters = keys.lock().expect(KEYS_POISON_MSG).flights.remove(&file_id).unwrap_or_default();
     for waiter in waiters {
-        let _ = waiter.send(answer);
+        let _ = waiter.send(outcome);
     }
 }
 
-fn kept(keys: &Mutex<Keys>, store: Option<&Path>, file_id: FileId) -> Option<AudioKey> {
-    if let Some(key) = keys.lock().expect(KEYS_POISON_MSG).kept.get(&file_id) {
-        return Some(*key);
-    }
+async fn read_kept_key_async(
+    keys: &'static Mutex<Keys>,
+    store: Option<&Path>,
+    file_id: FileId,
+    epoch: u64,
+) -> Option<AudioKey> {
     let path = key_path(store?, file_id)?;
-    let bytes = match fs::read(&path) {
+    tokio::task::spawn_blocking(move || {
+        // Read and promote under the same fence used by a cache clear.
+        let active = CACHE_COMMIT_EPOCH.lock().expect("cache commit mutex poisoned");
+        if *active != epoch {
+            return None;
+        }
+        let key = read_kept_key(&path)?;
+        keys.lock().expect(KEYS_POISON_MSG).kept.insert(file_id, key);
+        Some(key)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn read_kept_key(path: &Path) -> Option<AudioKey> {
+    let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(error) => {
@@ -225,25 +245,39 @@ fn kept(keys: &Mutex<Keys>, store: Option<&Path>, file_id: FileId) -> Option<Aud
     };
     let Ok(key) = <[u8; 16]>::try_from(bytes.as_slice()) else {
         warn!("Discarding malformed audio key {path:?}");
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path);
         return None;
     };
-    let key = AudioKey(key);
-    keys.lock().expect(KEYS_POISON_MSG).kept.insert(file_id, key);
-    Some(key)
+    Some(AudioKey(key))
 }
 
-fn keep(keys: &Mutex<Keys>, store: Option<&Path>, file_id: FileId, key: AudioKey, epoch: u64) {
-    // The same lock a clear advances the epoch under, so a key fetched for a
-    // cache that has since been cleared cannot reappear inside the new one.
-    let active = CACHE_COMMIT_EPOCH.lock().expect("cache commit mutex poisoned");
-    if *active != epoch {
-        return;
-    }
-    keys.lock().expect(KEYS_POISON_MSG).kept.insert(file_id, key);
-    let Some(path) = store.and_then(|store| key_path(store, file_id)) else { return };
-    if let Err(error) = write_key(&path, key) {
-        warn!("Could not keep the audio key for {file_id}: {error}");
+async fn keep_async(
+    keys: &'static Mutex<Keys>,
+    store: Option<PathBuf>,
+    file_id: FileId,
+    key: AudioKey,
+    epoch: u64,
+) {
+    let path = store.as_deref().and_then(|store| key_path(store, file_id));
+    let write_to_disk = path.is_some();
+    let persist = move || {
+        // Publish the key only after the disk write. A decoder that rejects
+        // a visible key must not race a still-pending write of that same key.
+        let active = CACHE_COMMIT_EPOCH.lock().expect("cache commit mutex poisoned");
+        if *active != epoch {
+            return;
+        }
+        if let Some(path) = &path {
+            if let Err(error) = write_key(path, key) {
+                warn!("Could not keep the audio key for {file_id}: {error}");
+            }
+        }
+        keys.lock().expect(KEYS_POISON_MSG).kept.insert(file_id, key);
+    };
+    if write_to_disk {
+        let _ = tokio::task::spawn_blocking(persist).await;
+    } else {
+        persist();
     }
 }
 
@@ -402,17 +436,22 @@ mod tests {
         let asked = Arc::new(AtomicUsize::new(0));
         let memory = keys();
         let (release, released) = oneshot::channel::<()>();
+        let (entered, started) = oneshot::channel();
         let refused = async move {
+            entered.send(()).unwrap();
             released.await.unwrap();
             Err(AudioKeyFailure::Refused)
         };
         let first = tokio::spawn(obtain(memory, Some(store.clone()), file_id, cache_epoch(), refused, spawn));
-        tokio::task::yield_now().await;
-        let second = tokio::spawn(obtain(memory, Some(store.clone()), file_id, cache_epoch(), spotify(&asked, Ok(KEY)), spawn));
-        tokio::task::yield_now().await;
+        started.await.unwrap();
+        let mut second = std::pin::pin!(obtain(
+            memory, Some(store.clone()), file_id, cache_epoch(), spotify(&asked, Ok(KEY)), spawn,
+        ));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(second.as_mut().poll(&mut context).is_pending());
         release.send(()).unwrap();
         assert_eq!(first.await.unwrap(), Err(AudioKeyFailure::Refused));
-        assert_eq!(second.await.unwrap(), Err(AudioKeyFailure::Refused));
+        assert_eq!(second.await, Err(AudioKeyFailure::Refused));
         assert!(!store.exists(), "a refusal writes nothing");
         let retried = obtain(memory, Some(store), file_id, cache_epoch(), spotify(&asked, Ok(KEY)), spawn);
         assert_eq!(retried.await, Ok((KEY, KeySource::Spotify)));

@@ -244,7 +244,7 @@ pub fn align_artist_ids(track: &mut Track) {
 pub struct PlaylistDetail {
     #[serde(flatten)]
     pub playlist: Playlist,
-    pub tracks: Vec<Track>,
+    pub tracks: Arc<[Track]>,
     /// True only when the engine accounted for every source position.
     pub rows_complete: bool,
     /// Track ids excluded from automatic playback for this playlist.
@@ -270,7 +270,7 @@ impl From<PlaylistBrowse> for PlaylistDetail {
     fn from(browse: PlaylistBrowse) -> Self {
         let revision = browse.revision.unwrap_or_default();
         let excluded_track_ids = browse.excluded_track_ids;
-        let tracks = browse.tracks;
+        let tracks: Arc<[Track]> = browse.tracks.into();
         Self {
             playlist: Playlist {
                 id: browse.id,
@@ -993,7 +993,7 @@ pub struct PlaybackState {
     /// the sequential walk, with exclusions and unavailable rows removed, so it
     /// is never restored or persisted — only forwarded. It may be omitted
     /// independently of `queue` when `order_revision` is unchanged.
-    pub upcoming: Vec<usize>,
+    pub upcoming: Arc<[usize]>,
     /// The row the engine is fetching ahead for a gapless start, empty when
     /// none. Only forwarded: the Now playing panel warms that row's Canvas
     /// then, and at no other time.
@@ -1039,7 +1039,7 @@ impl Default for PlaybackState {
             queue: Arc::default(),
             queue_revision: 0,
             order_revision: 0,
-            upcoming: Vec::new(),
+            upcoming: Arc::default(),
             preload_uri: String::new(),
             cached_ids: None,
             uncached_ids: None,
@@ -1134,7 +1134,7 @@ mod tests {
     fn compact_events_preserve_plan_and_current_context_without_queue_rows() {
         let state = PlaybackState { queue: vec![Track { id: "song".into(), ..Track::default() }].into(),
             current_index: Some(0), context: "playlist:p".into(), queue_revision: 17,
-            upcoming: vec![3, 2], playing: true, preload_uri: "spotify:track:next".into(), ..PlaybackState::default() };
+            upcoming: vec![3, 2].into(), playing: true, preload_uri: "spotify:track:next".into(), ..PlaybackState::default() };
         let compact = serde_json::to_value(PlaybackEvent::new(&state, false, true)).unwrap();
         assert!(compact.get("queue").is_none());
         assert_eq!(compact["preload_uri"], "spotify:track:next");
@@ -1803,6 +1803,7 @@ mod tests {
             interval_ms: 1,
             bin_count: 3,
             peaks_base64: "AAAAAAAAAAAAAAAA".into(),
+            file_id: None,
         });
         let json = serde_json::to_value(waveform).unwrap();
         assert_eq!(json["track_id"], "0123456789ABCDEFGHIJKL");

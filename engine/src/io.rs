@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::sync::{Arc, Mutex};
 
@@ -6,6 +7,17 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use spotifine_common::protocol::{BrowseResponse, Request, MAX_REQUEST_BYTES};
+
+/// 256 KiB pipe output buffer so large queue/browse/waveform frames flush in a
+/// single write instead of fragmenting across 8 KiB chunks.
+const PROTOCOL_WRITER_BUFFER_BYTES: usize = 256 * 1024;
+/// Upper bound on retained thread-local serialization buffer capacity so a
+/// one-off multi-MB browse reply does not pin oversized heap memory forever.
+const PROTOCOL_SCRATCH_MAX_CAPACITY: usize = 512 * 1024;
+
+thread_local! {
+    static SERIALIZE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Debug)]
 pub enum Input {
@@ -23,21 +35,41 @@ impl ProtocolWriter {
     pub fn capture_stdout() -> io::Result<Self> {
         let output = protocol_output()?;
         Ok(Self {
-            inner: Arc::new(Mutex::new(BufWriter::new(output))),
+            inner: Arc::new(Mutex::new(BufWriter::with_capacity(
+                PROTOCOL_WRITER_BUFFER_BYTES,
+                output,
+            ))),
         })
     }
 
     pub fn send<T: Serialize>(&self, value: &T) -> Result<(), String> {
-        let mut output = self
-            .inner
-            .lock()
-            .map_err(|_| "protocol output lock was poisoned".to_owned())?;
-        serde_json::to_writer(&mut *output, value)
-            .map_err(|error| format!("could not serialize protocol message: {error}"))?;
-        output
-            .write_all(b"\n")
-            .and_then(|_| output.flush())
-            .map_err(|error| format!("could not write protocol message: {error}"))
+        SERIALIZE_SCRATCH.with(|cell| {
+            let mut buffer = cell.borrow_mut();
+            buffer.clear();
+            // Serialize off the writer mutex into a reusable thread-local
+            // buffer so concurrent browse/waveform replies do not contend while
+            // formatting JSON.
+            serde_json::to_writer(&mut *buffer, value)
+                .map_err(|error| format!("could not serialize protocol message: {error}"))?;
+            buffer.push(b'\n');
+
+            let result = {
+                let mut output = self
+                    .inner
+                    .lock()
+                    .map_err(|_| "protocol output lock was poisoned".to_owned())?;
+                output
+                    .write_all(&buffer)
+                    .and_then(|_| output.flush())
+                    .map_err(|error| format!("could not write protocol message: {error}"))
+            };
+
+            if buffer.capacity() > PROTOCOL_SCRATCH_MAX_CAPACITY {
+                buffer.clear();
+                buffer.shrink_to(PROTOCOL_SCRATCH_MAX_CAPACITY);
+            }
+            result
+        })
     }
 
     /// Sends a typed `browse_*` response: `data` carries the payload on
@@ -100,7 +132,10 @@ impl ProtocolWriter {
         let writer: Box<dyn Write + Send> = Box::new(CaptureBuffer(Arc::clone(&buffer)));
         (
             Self {
-                inner: Arc::new(Mutex::new(BufWriter::new(writer))),
+                inner: Arc::new(Mutex::new(BufWriter::with_capacity(
+                    PROTOCOL_WRITER_BUFFER_BYTES,
+                    writer,
+                ))),
             },
             buffer,
         )

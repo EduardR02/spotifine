@@ -6,6 +6,10 @@
     togglePlay,
     navigate,
     positionMs,
+    currentPositionMs,
+    playheadVisible,
+    playheadEpoch,
+    playheadHeartbeat,
     playbackIdentity,
     ui,
     setNowPlayingOpen,
@@ -21,6 +25,7 @@
   import Slider from "./Slider.svelte";
   import DevicePicker from "./DevicePicker.svelte";
   import Menu from "./Menu.svelte";
+  import GlassRim from "./GlassRim.svelte";
   import { formatTime } from "../lib/time.js";
   import { morphLayout } from "../lib/layout.js";
   import { frost, haze } from "../lib/ambient.svelte.js";
@@ -486,6 +491,13 @@
   const HEART = "M12 20.2l-1.25-1.13C6.2 14.95 3.3 12.3 3.3 9.05 3.3 6.4 5.37 4.35 8 4.35c1.48 0 2.9.69 4 1.8 1.1-1.11 2.52-1.8 4-1.8 2.63 0 4.7 2.05 4.7 4.7 0 3.25-2.9 5.9-7.45 10.03L12 20.2Z";
 
   const pos = $derived(dragPos !== null ? dragPos : positionMs());
+  const seekMotion = $derived({
+    active: playback.playing && !playback.buffering && playheadVisible() && dragPos === null,
+    getPosition: currentPositionMs,
+    speed: playback.audible_playback_speed,
+    syncEpoch: `${playbackIdentity()}:${playheadEpoch()}`,
+    heartbeat: playheadHeartbeat(),
+  });
   // `track` is the engine's name for repeat-one; anything outside
   // off/context/track is rejected outright by the Rust command layer.
   function cycleRepeat() {
@@ -856,7 +868,8 @@
           <Slider
             min={0}
             max={playback.duration_ms || 0}
-            value={positionMs()}
+            value={pos}
+            motion={seekMotion}
             label="Seek"
             step={5000}
             formatValue={formatTime}
@@ -994,6 +1007,7 @@
       </div>
     </div>
   </div>
+  <GlassRim />
 </div>
 
 {#if barMenu}

@@ -72,12 +72,13 @@ impl Default for AppSettings {
 /// Version 4 remembers the speed apart for songs and podcast episodes.
 pub const PLAYBACK_STATE_VERSION: u32 = 4;
 
-/// Version of the playhead sidecar. Versioned apart from the snapshot it
-/// refines: the two files are written on different cadences and either can be
-/// replaced without the other. Version 2 added `queue_identity`; a version-1
-/// sidecar carries no token and is therefore never applied (the snapshot's own
-/// playhead is used and the next drift rewrites the sidecar).
-pub const PLAYBACK_PLAYHEAD_VERSION: u32 = 2;
+/// Version of the transport sidecar (`playback_transport.json`).
+/// Carries playhead (`current_index`, `position_ms`) and scalar transport
+/// settings (`volume`, `shuffle`, `repeat`, `track_speed`, `episode_speed`)
+/// stamped with the queue's identity so scalar edits, track changes, periodic
+/// playhead ticks, and clean exits never rewrite the multi-MB queue file when
+/// queue rows are unchanged.
+pub const PLAYBACK_TRANSPORT_VERSION: u32 = 1;
 
 /// App-owned durable playback state. Deliberately excludes `playing`: every
 /// normal process start restores paused, while crash-only resume intent stays
@@ -156,49 +157,86 @@ impl PlaybackSnapshot {
     /// source on its own — it can only move the playhead of a queue that is
     /// already known to be this one.
     pub fn queue_identity(&self) -> u64 {
-        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-        const PRIME: u64 = 0x0000_0100_0000_01b3;
-        fn fold(mut hash: u64, bytes: &[u8]) -> u64 {
-            for byte in bytes {
-                hash ^= u64::from(*byte);
-                hash = hash.wrapping_mul(PRIME);
-            }
-            hash
-        }
-        // The length is folded in first so that no two different row counts
-        // can collide on a concatenation of uris, and each uri is followed by
-        // a byte a uri cannot contain (the engine only ever sends
-        // `spotify:track:...`), so `["ab", "c"]` and `["a", "bc"]` differ.
-        let mut hash = fold(OFFSET, &(self.queue.len() as u64).to_le_bytes());
-        for track in &self.queue {
-            hash = fold(hash, track.uri.as_bytes());
-            hash = fold(hash, &[0xff]);
-        }
-        hash
+        queue_identity_of(&self.queue)
     }
 }
 
-/// The playhead half of the durable state: which queue row is playing and how
-/// far into it.
-///
-/// Written on its own far more often than [`PlaybackSnapshot`], because a
-/// fifteen-second position change must not rewrite and fsync the whole queue
-/// to record one integer. It is only ever read as an overlay on the snapshot
-/// it trails — a playhead with no queue says nothing about what to restore.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
-pub struct PlayheadSnapshot {
+/// FNV-1a identity of a queue's ordered URIs.
+pub fn queue_identity_of(queue: &[Track]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    fn fold(mut hash: u64, bytes: &[u8]) -> u64 {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash
+    }
+    let mut hash = fold(OFFSET, &(queue.len() as u64).to_le_bytes());
+    for track in queue {
+        hash = fold(hash, track.uri.as_bytes());
+        hash = fold(hash, &[0xff]);
+    }
+    hash
+}
+
+pub fn empty_queue_identity() -> u64 {
+    queue_identity_of(&[])
+}
+
+/// The ~180-byte transport sidecar: playhead plus scalar settings (`volume`,
+/// `shuffle`, `repeat`, `track_speed`, `episode_speed`) stamped with the queue
+/// identity it refines.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct TransportSnapshot {
     pub version: u32,
-    /// [`PlaybackSnapshot::queue_identity`] of the snapshot this playhead was
-    /// written for.
-    ///
-    /// File timestamps alone cannot say which snapshot a sidecar belongs to:
-    /// two writes inside one filesystem tick tie, and a clock that steps back
-    /// makes the newer file look older. A sidecar whose token disagrees with
-    /// the snapshot beside it describes another queue — restoring it would
-    /// silently seek the wrong row — so the snapshot's own playhead wins.
     pub queue_identity: u64,
     pub current_index: Option<usize>,
     pub position_ms: u32,
+    pub volume: u8,
+    pub shuffle: bool,
+    pub repeat: String,
+    pub track_speed: f32,
+    pub episode_speed: f32,
+}
+
+impl TransportSnapshot {
+    pub fn from_playback(state: &PlaybackState, queue_identity: u64) -> Self {
+        Self {
+            version: PLAYBACK_TRANSPORT_VERSION,
+            queue_identity,
+            current_index: state.current_index,
+            position_ms: state.position_ms,
+            volume: state.volume,
+            shuffle: state.shuffle,
+            repeat: state.repeat.clone(),
+            track_speed: state.track_speed,
+            episode_speed: state.episode_speed,
+        }
+    }
+
+    pub fn from_snapshot(snapshot: &PlaybackSnapshot, queue_identity: u64) -> Self {
+        Self {
+            version: PLAYBACK_TRANSPORT_VERSION,
+            queue_identity,
+            current_index: snapshot.current_index,
+            position_ms: snapshot.position_ms,
+            volume: snapshot.volume,
+            shuffle: snapshot.shuffle,
+            repeat: snapshot.repeat.clone(),
+            track_speed: snapshot.track_speed,
+            episode_speed: snapshot.episode_speed,
+        }
+    }
+
+    pub fn scalars_valid(&self) -> bool {
+        self.version == PLAYBACK_TRANSPORT_VERSION
+            && self.volume <= 100
+            && matches!(self.repeat.as_str(), "off" | "context" | "track")
+            && [self.track_speed, self.episode_speed]
+                .iter()
+                .all(|speed| speed.is_finite() && (0.5..=4.0).contains(speed))
+    }
 }
 
 /// Managed application state. Only the contract fields are serialized; the
@@ -222,9 +260,21 @@ pub struct AppState {
     /// namespace snapshot can make its retained source unreachable.
     #[serde(skip)]
     library_import_pending: bool,
-    /// Most-recently-opened first; limited to [`TRACKS_CACHE_MAX`] entries.
+    /// Most-recently-opened first LRU metadata index; limited to [`TRACKS_CACHE_MAX`] entries.
     #[serde(skip)]
-    pub tracks_cache: Vec<PlaylistTracksEntry>,
+    pub tracks_index: Vec<PlaylistTracksIndexEntry>,
+    /// At most one recently opened/browsed playlist held in RAM (shared via
+    /// `Arc<[Track]>`). All other cached playlists stay on disk under
+    /// `tracks/<id>.json` and are read on demand.
+    #[serde(skip)]
+    pub active_tracks: Option<PlaylistTracksEntry>,
+    /// Signals when the current account's asynchronous disk load
+    /// (`playlist_membership.json` and `tracks/index.json`) has completed.
+    #[serde(skip)]
+    pub(crate) account_disk_load: Arc<tokio::sync::watch::Sender<bool>>,
+    /// Coalesces rapid `hydrate_library_covers` writes to `playlist_list.json`.
+    #[serde(skip)]
+    pub(crate) cover_hydration_flush_scheduled: bool,
     #[serde(skip)]
     pub data_dir: PathBuf,
     /// Current-generation background detail owner per playlist. Obsolete
@@ -317,7 +367,10 @@ impl AppState {
             library_fresh: false,
             library_identity_published: false,
             library_import_pending: false,
-            tracks_cache: Vec::new(),
+            tracks_index: Vec::new(),
+            active_tracks: None,
+            account_disk_load: Arc::new(tokio::sync::watch::channel(true).0),
+            cover_hydration_flush_scheduled: false,
             data_dir,
             playlist_refreshing: HashMap::new(),
             playlist_persistence: Arc::new(tokio::sync::Mutex::new(())),
@@ -348,6 +401,7 @@ impl AppState {
     /// [`present_account`](Self::present_account)). A different account at
     /// `ready` is then an ordinary account switch, which the shell and the
     /// window already reset for.
+    #[cfg(test)]
     pub(crate) fn select_last_account(&mut self) -> bool {
         // A presentation run shows no stored library, not even for a moment.
         if crate::presentation::active() { return false; }
@@ -356,6 +410,27 @@ impl AppState {
         self.playback.auth_state = "authenticating".to_owned();
         self.playback.username = account;
         true
+    }
+
+    /// Cold-start fast path: loads ONLY `playlist_list.json` synchronously for
+    /// first paint and returns the account/gate needed to load
+    /// `playlist_membership.json` and `tracks/index.json` asynchronously via
+    /// `spawn_blocking` in parallel with engine boot + WebView load.
+    pub(crate) fn select_last_account_list_only(
+        &mut self,
+    ) -> Option<(String, u64, PathBuf, Arc<tokio::sync::watch::Sender<bool>>)> {
+        if crate::presentation::active() {
+            return None;
+        }
+        let account = load_last_account(&self.data_dir)?;
+        let loaded = load_account_list_only(&self.data_dir, &account);
+        self.install_library_account(&account, Some(loaded));
+        let gate = Arc::new(tokio::sync::watch::channel(false).0);
+        let previous = std::mem::replace(&mut self.account_disk_load, gate.clone());
+        previous.send_replace(true);
+        self.playback.auth_state = "authenticating".to_owned();
+        self.playback.username = account.clone();
+        Some((account, self.account_generation, self.library_dir(), gate))
     }
 
     /// Names the selected account on a state that has no username of its own:
@@ -394,6 +469,7 @@ impl AppState {
 
     /// Account namespaces retain offline data across disconnects without ever
     /// borrowing another account's library or listening history.
+    #[cfg(test)]
     pub(crate) fn select_library_account(&mut self, account: &str) -> bool {
         if self.me_id == account { return false; }
         let loaded = (!account.is_empty() && !crate::presentation::active())
@@ -418,11 +494,16 @@ impl AppState {
         self.playlists_fetched_at = None;
         self.playlists.clear();
         self.playlist_tree.clear();
-        self.tracks_cache.clear();
+        self.tracks_index.clear();
+        self.active_tracks = None;
         self.memberships.clear();
         self.playlist_generations.clear();
         self.liked_walk_wanted = false;
         self.liked_walked_at = None;
+        self.cover_hydration_flush_scheduled = false;
+        let ready = Arc::new(tokio::sync::watch::channel(true).0);
+        let previous = std::mem::replace(&mut self.account_disk_load, ready);
+        previous.send_replace(true);
         // A presentation run's library is the configured one, built in memory
         // (`presentation`): the account's stored namespace is never read.
         if account.is_empty() || crate::presentation::active() { return true; }
@@ -433,7 +514,7 @@ impl AppState {
                 self.playlist_tree = cache.playlist_tree;
                 self.playlists_fetched_at = cache.fetched_at;
             }
-            self.tracks_cache = loaded.tracks_cache;
+            self.tracks_index = loaded.tracks_index;
             self.memberships = loaded.memberships;
         }
         true
@@ -474,9 +555,11 @@ impl AppState {
     pub(crate) fn record_playlist_edit(&mut self, id: &str) -> bool {
         let generation = self.playlist_generations.entry(id.to_owned()).or_default();
         *generation = generation.wrapping_add(1);
-        let before = self.tracks_cache.len();
-        self.tracks_cache.retain(|entry| entry.id != id);
-        before != self.tracks_cache.len()
+        let cleared_active = self.active_tracks.as_ref().is_some_and(|entry| entry.id == id);
+        if cleared_active {
+            self.active_tracks = None;
+        }
+        remove_from_tracks_index(&mut self.tracks_index, id) || cleared_active
     }
 
     pub(crate) fn record_playlist_rename(&mut self, id: &str, name: &str) {
@@ -512,7 +595,7 @@ impl AppState {
         Some(upsert_membership(&mut self.memberships, MembershipEntry {
             id: LIKED_MEMBERSHIP_ID.to_owned(),
             revision: String::new(),
-            uris,
+            uris: Arc::new(uris),
         }))
     }
 
@@ -620,7 +703,20 @@ impl CacheStatsMemo {
     }
 }
 
-/// One cached playlist tracks payload, matching the on-disk entry shape.
+/// Tiny LRU metadata entry stored in `library/<hash>/tracks/index.json`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlaylistTracksIndexEntry {
+    pub id: String,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracks_key: Option<String>,
+    #[serde(default)]
+    pub rows_complete: bool,
+}
+
+/// One cached playlist tracks payload, stored in its own per-playlist file
+/// `library/<hash>/tracks/<playlist_id>.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlaylistTracksEntry {
     pub id: String,
@@ -628,24 +724,45 @@ pub struct PlaylistTracksEntry {
     /// Playlist4 revision hex; the Web API snapshot id.
     pub revision: String,
     /// Stored without their session-live fields; see [`StoredTrack`].
+    /// Shared via `Arc` so returning cached details and serializing off-lock
+    /// never deep-clone track rows under `AppState`'s mutex.
     #[serde(serialize_with = "store_tracks")]
-    pub tracks: Vec<Track>,
+    pub tracks: Arc<[Track]>,
     /// Proof belongs to these exact rows, not the library's song count.
-    /// Legacy cache entries remain non-reorderable until refreshed.
     #[serde(default)]
     pub rows_complete: bool,
     /// Playlist-local tracks skipped by automatic playback.
-    ///
-    /// Older cache files do not carry this field; missing data means no
-    /// exclusions, while fresh engine browses replace it authoritatively.
     #[serde(default)]
     pub excluded_track_ids: Vec<String>,
-    /// The engine's name for exactly these rows (`PlaylistBrowse::tracks_key`),
-    /// sent back with the next read of a followed playlist: while it still
-    /// holds, the engine resolves and sends no rows. Absent when the engine
-    /// could not vouch for them, which leaves the next read a full one.
+    /// The engine's name for exactly these rows (`PlaylistBrowse::tracks_key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracks_key: Option<String>,
+}
+
+impl PlaylistTracksEntry {
+    pub fn index_entry(&self) -> PlaylistTracksIndexEntry {
+        PlaylistTracksIndexEntry {
+            id: self.id.clone(),
+            revision: self.revision.clone(),
+            tracks_key: self.tracks_key.clone(),
+            rows_complete: self.rows_complete,
+        }
+    }
+
+    /// Compares the durable fields written to disk (ignoring `fetched_at` and
+    /// session-live track fields such as `cached`).
+    pub fn content_eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.revision == other.revision
+            && self.rows_complete == other.rows_complete
+            && self.excluded_track_ids == other.excluded_track_ids
+            && self.tracks_key == other.tracks_key
+            && self
+                .tracks
+                .iter()
+                .map(StoredTrack::from)
+                .eq(other.tracks.iter().map(StoredTrack::from))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -714,12 +831,15 @@ pub(crate) fn library_dir_for(data_dir: &Path, account: &str) -> PathBuf {
 
 pub(crate) struct LoadedAccountLibrary {
     pub(crate) list: Option<PlaylistListCache>,
-    pub(crate) tracks_cache: Vec<PlaylistTracksEntry>,
+    pub(crate) tracks_index: Vec<PlaylistTracksIndexEntry>,
     pub(crate) memberships: Vec<MembershipEntry>,
     pub(crate) import_ok: bool,
 }
 
-pub(crate) fn load_account_library_from_disk(data_dir: &Path, account: &str) -> LoadedAccountLibrary {
+/// Loads ONLY `playlist_list.json` synchronously for cold-start first paint.
+/// `playlist_membership.json` and `tracks/index.json` load off-thread in
+/// parallel with engine boot and WebView startup.
+pub(crate) fn load_account_list_only(data_dir: &Path, account: &str) -> LoadedAccountLibrary {
     let dir = library_dir_for(data_dir, account);
     let import_ok = match import_owned_library_list(data_dir, &dir, account) {
         Ok(()) => true,
@@ -738,14 +858,20 @@ pub(crate) fn load_account_library_from_disk(data_dir: &Path, account: &str) -> 
     } else {
         None
     };
-    let tracks_cache = load_tracks_cache(&dir);
-    let memberships = load_membership(&dir);
     LoadedAccountLibrary {
         list,
-        tracks_cache,
-        memberships,
+        tracks_index: Vec::new(),
+        memberships: Vec::new(),
         import_ok,
     }
+}
+
+pub(crate) fn load_account_library_from_disk(data_dir: &Path, account: &str) -> LoadedAccountLibrary {
+    let mut loaded = load_account_list_only(data_dir, account);
+    let dir = library_dir_for(data_dir, account);
+    loaded.tracks_index = load_tracks_index(&dir);
+    loaded.memberships = load_membership(&dir);
+    loaded
 }
 
 pub fn update_app_settings(change: impl FnOnce(&mut AppSettings)) -> Result<AppSettings, String> {
@@ -776,34 +902,67 @@ fn playback_state_path(dir: &Path) -> PathBuf {
     dir.join("playback_state.json")
 }
 
-fn playback_playhead_path(dir: &Path) -> PathBuf {
+fn playback_transport_path(dir: &Path) -> PathBuf {
+    dir.join("playback_transport.json")
+}
+
+fn legacy_playback_playhead_path(dir: &Path) -> PathBuf {
     dir.join("playback_playhead.json")
 }
 
-/// Loads the durable snapshot with the fresher of the two playheads applied.
+/// Loads the durable snapshot with the fresher transport sidecar applied.
 ///
-/// The sidecar carries no queue, so it is never a restore source on its own:
-/// it only moves the playhead of the snapshot it belongs to, and only while it
-/// is at least as new as that snapshot and names the same queue. A queue edit
-/// (or a clean exit) rewrites the snapshot with the live position, and that
-/// snapshot then outranks a sidecar the previous playhead left behind.
+/// The transport sidecar carries playhead + scalar transport settings
+/// (`volume`, `shuffle`, `repeat`, `track_speed`, `episode_speed`) stamped with
+/// the queue's identity. It refines `playback_state.json` when it is at least
+/// as new and names the same queue; for an empty queue with no `playback_state.json`,
+/// a valid empty-queue transport sidecar restores scalar settings directly.
 fn load_playback_snapshot_from(dir: &Path) -> Option<PlaybackSnapshot> {
-    let mut snapshot: PlaybackSnapshot =
-        serde_json::from_slice(&std::fs::read(playback_state_path(dir)).ok()?).ok()?;
-    if !snapshot.is_valid() {
-        return None;
+    let state_path = playback_state_path(dir);
+    match std::fs::read(&state_path) {
+        Ok(bytes) => {
+            let mut snapshot: PlaybackSnapshot = serde_json::from_slice(&bytes).ok()?;
+            if !snapshot.is_valid() {
+                return None;
+            }
+            if let Some(transport) = load_transport(dir, &snapshot) {
+                snapshot.current_index = transport.current_index;
+                snapshot.position_ms = transport.position_ms;
+                snapshot.volume = transport.volume;
+                snapshot.shuffle = transport.shuffle;
+                snapshot.repeat = transport.repeat;
+                snapshot.track_speed = transport.track_speed;
+                snapshot.episode_speed = transport.episode_speed;
+            }
+            Some(snapshot)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let transport: TransportSnapshot =
+                serde_json::from_slice(&std::fs::read(playback_transport_path(dir)).ok()?).ok()?;
+            (transport.scalars_valid()
+                && transport.queue_identity == empty_queue_identity()
+                && transport.current_index.is_none()
+                && transport.position_ms == 0)
+            .then_some(PlaybackSnapshot {
+                version: PLAYBACK_STATE_VERSION,
+                queue: Vec::new(),
+                current_index: None,
+                position_ms: 0,
+                volume: transport.volume,
+                shuffle: transport.shuffle,
+                repeat: transport.repeat,
+                track_speed: transport.track_speed,
+                episode_speed: transport.episode_speed,
+            })
+        }
+        Err(_) => None,
     }
-    if let Some(playhead) = load_playhead(dir, &snapshot) {
-        snapshot.current_index = playhead.current_index;
-        snapshot.position_ms = playhead.position_ms;
-    }
-    Some(snapshot)
 }
 
-/// Reads the sidecar when it names `snapshot`'s queue, is at least as new as
-/// it, and its playhead resolves inside those rows.
-fn load_playhead(dir: &Path, snapshot: &PlaybackSnapshot) -> Option<PlayheadSnapshot> {
-    let path = playback_playhead_path(dir);
+/// Reads the transport sidecar when it names `snapshot`'s queue, is at least as
+/// new as it, carries valid scalars, and its playhead resolves inside those rows.
+fn load_transport(dir: &Path, snapshot: &PlaybackSnapshot) -> Option<TransportSnapshot> {
+    let path = playback_transport_path(dir);
     let written = std::fs::metadata(&path).ok()?.modified().ok()?;
     let snapshot_written = std::fs::metadata(playback_state_path(dir))
         .ok()?
@@ -812,28 +971,20 @@ fn load_playhead(dir: &Path, snapshot: &PlaybackSnapshot) -> Option<PlayheadSnap
     if written < snapshot_written {
         return None;
     }
-    let playhead: PlayheadSnapshot = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
-    (playhead.version == PLAYBACK_PLAYHEAD_VERSION
-        // The token is what makes the sidecar belong to *this* snapshot: the
-        // bounds checks below cannot tell one queue from another of the same
-        // shape, and the timestamps above cannot tell two writes apart inside
-        // one filesystem tick or across a clock that stepped back.
-        && playhead.queue_identity == snapshot.queue_identity()
-        && playhead_resolves(&playhead, snapshot))
-    .then_some(playhead)
+    let transport: TransportSnapshot = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    (transport.scalars_valid()
+        && transport.queue_identity == snapshot.queue_identity()
+        && transport_resolves(&transport, snapshot))
+    .then_some(transport)
 }
 
-/// Whether a sidecar's playhead can be applied to a snapshot's queue. An
-/// index that does not exist there means the sidecar belongs to another
-/// queue, and a stray position inside a row that cannot hold it means the
-/// same; both fall back to the snapshot's own playhead.
-fn playhead_resolves(playhead: &PlayheadSnapshot, snapshot: &PlaybackSnapshot) -> bool {
-    match playhead.current_index {
+fn transport_resolves(transport: &TransportSnapshot, snapshot: &PlaybackSnapshot) -> bool {
+    match transport.current_index {
         Some(index) => snapshot
             .queue
             .get(index)
-            .is_some_and(|track| playhead.position_ms <= track.duration_ms),
-        None => playhead.position_ms == 0,
+            .is_some_and(|track| transport.position_ms <= track.duration_ms),
+        None => transport.position_ms == 0,
     }
 }
 
@@ -857,44 +1008,43 @@ pub fn save_playback_snapshot(snapshot: &PlaybackSnapshot) -> Result<(), String>
     save_playback_snapshot_to(&data_dir(), snapshot)
 }
 
-fn save_playhead_snapshot_to(
+fn save_transport_snapshot_to(
     dir: &Path,
-    current_index: Option<usize>,
-    position_ms: u32,
-    queue_identity: u64,
+    transport: &TransportSnapshot,
+    durable: bool,
 ) -> Result<(), String> {
+    if !transport.scalars_valid() {
+        return Err("refusing to persist an invalid playback transport snapshot".to_owned());
+    }
+    if !persistent() {
+        return Ok(());
+    }
     std::fs::create_dir_all(dir)
         .map_err(|error| format!("could not create playback state directory: {error}"))?;
-    write_json_atomic_result(
-        playback_playhead_path(dir),
-        &PlayheadSnapshot {
-            version: PLAYBACK_PLAYHEAD_VERSION,
-            queue_identity,
-            current_index,
-            position_ms,
-        },
-    )
+    let path = playback_transport_path(dir);
+    if durable {
+        write_json_atomic_result(path, transport)
+    } else {
+        write_json_atomic_fast(path, transport)
+    }
 }
 
-/// Persists the playhead alone. The writer only reaches this when the queue,
-/// the volume and every other persisted field already match the snapshot on
-/// disk, so the two files together still describe one coherent state — and
-/// `queue_identity` is that snapshot's own token, taken from the copy the
-/// comparison ran against rather than recomputed here.
-pub fn save_playhead_snapshot(
-    current_index: Option<usize>,
-    position_ms: u32,
-    queue_identity: u64,
-) -> Result<(), String> {
-    save_playhead_snapshot_to(&data_dir(), current_index, position_ms, queue_identity)
+/// Persists the ~180-byte transport sidecar (playhead + scalar settings).
+/// Periodic 15s playhead ticks pass `durable: false` (atomic rename without
+/// `sync_all`/`MOVEFILE_WRITE_THROUGH`); `Shutdown`, `Checkpoint`, and
+/// structural transport changes pass `durable: true`.
+pub fn save_transport_snapshot(transport: &TransportSnapshot, durable: bool) -> Result<(), String> {
+    save_transport_snapshot_to(&data_dir(), transport, durable)
 }
 
 pub fn clear_playback_snapshot() -> Result<(), String> {
     if !persistent() { return Ok(()); }
-    // The sidecar is cleared with the snapshot: a playhead left behind would
-    // otherwise outlive the queue it belongs to and refine the next one.
     let dir = data_dir();
-    for path in [playback_state_path(&dir), playback_playhead_path(&dir)] {
+    for path in [
+        playback_state_path(&dir),
+        playback_transport_path(&dir),
+        legacy_playback_playhead_path(&dir),
+    ] {
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -947,6 +1097,14 @@ pub fn save_playlist_list(dir: &Path, cache: &PlaylistListCache) {
     // are not. Never truncate their only durable copy.
     if let Err(error) = write_json_atomic_result(dir.join("playlist_list.json"), cache) {
         eprintln!("Spotifine: could not persist library: {error}");
+    }
+}
+
+/// Fast atomic persistence for rebuildable metadata updates (such as cover
+/// hydration) that do not modify local activity timestamps.
+pub fn save_playlist_list_fast(dir: &Path, cache: &PlaylistListCache) {
+    if let Err(error) = write_json_atomic_fast(dir.join("playlist_list.json"), cache) {
+        eprintln!("Spotifine: could not persist hydrated library covers: {error}");
     }
 }
 
@@ -1010,25 +1168,37 @@ pub fn remember_last_account(data_dir: &Path, account: &str) -> Result<(), Strin
 }
 
 // ---------------------------------------------------------------------------
-// playlist_tracks_cache.json
+// tracks/<playlist_id>.json + tracks/index.json
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PlaylistTracksCache {
-    pub version: u32,
-    pub saved_at: Option<i64>,
-    /// Most-recently-opened first.
-    pub playlists: Vec<PlaylistTracksEntry>,
+/// Validates that `id` is strictly alphanumeric plus `_`/`-` before joining it
+/// as a filename under `tracks/`.
+pub fn is_valid_playlist_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
-#[derive(Serialize)]
-struct PlaylistTracksCacheRef<'a> {
-    version: u32,
-    saved_at: Option<i64>,
-    playlists: &'a [PlaylistTracksEntry],
+fn tracks_dir(dir: &Path) -> PathBuf {
+    dir.join("tracks")
 }
 
-/// A track as `playlist_tracks_cache.json` stores it: its durable fields only.
+fn tracks_index_path(dir: &Path) -> PathBuf {
+    tracks_dir(dir).join("index.json")
+}
+
+fn playlist_tracks_path(dir: &Path, id: &str) -> Option<PathBuf> {
+    is_valid_playlist_id(id).then(|| tracks_dir(dir).join(format!("{id}.json")))
+}
+
+fn remove_legacy_monolithic_tracks_cache(dir: &Path) {
+    let legacy = dir.join("playlist_tracks_cache.json");
+    let _ = std::fs::remove_file(legacy);
+}
+
+/// A track as `tracks/<playlist_id>.json` stores it: its durable fields only.
 /// The download mark is about the audio cache, which this file knows nothing
 /// about and which may be pruned or cleared at any time; queue contexts and
 /// edit snapshots belong to one queue. Read back, they take their defaults.
@@ -1064,98 +1234,124 @@ fn store_tracks<S: serde::Serializer>(tracks: &[Track], serializer: S) -> Result
     serializer.collect_seq(tracks.iter().map(StoredTrack::from))
 }
 
-pub fn load_tracks_cache(dir: &Path) -> Vec<PlaylistTracksEntry> {
-    let bytes = match std::fs::read(dir.join("playlist_tracks_cache.json")) {
+#[derive(Deserialize)]
+struct LoadedPlaylistTracksEntry {
+    id: String,
+    fetched_at: Option<i64>,
+    revision: String,
+    tracks: Vec<Track>,
+    #[serde(default)]
+    rows_complete: bool,
+    #[serde(default)]
+    excluded_track_ids: Vec<String>,
+    #[serde(default)]
+    tracks_key: Option<String>,
+}
+
+pub fn load_tracks_index(dir: &Path) -> Vec<PlaylistTracksIndexEntry> {
+    let bytes = match std::fs::read(tracks_index_path(dir)) {
         Ok(bytes) => bytes,
         Err(_) => return Vec::new(),
     };
-    match serde_json::from_slice::<PlaylistTracksCache>(&bytes) {
-        Ok(mut cache) => {
-            // Entries written before `artist_ids` existed carry names but no
-            // ids; align them on the way in so the two lists are always the
-            // same length, whatever wrote the file.
-            for entry in &mut cache.playlists {
-                for track in &mut entry.tracks {
-                    align_artist_ids(track);
-                }
-            }
-            cache.playlists
-        }
-        Err(_) => Vec::new(),
-    }
-}
-
-fn tracks_cache_ref(playlists: &[PlaylistTracksEntry]) -> PlaylistTracksCacheRef<'_> {
-    PlaylistTracksCacheRef {
-        version: 1,
-        saved_at: Some(now_secs()),
-        playlists,
-    }
-}
-
-pub fn save_tracks_cache(dir: &Path, playlists: &[PlaylistTracksEntry]) {
-    write_json_cache(dir.join("playlist_tracks_cache.json"),
-    &tracks_cache_ref(playlists),);
-}
-
-/// The cache serialized to the exact bytes [`write_tracks_cache_bytes`]
-/// writes. Split from the write because the caller holds the state lock while
-/// the cache is borrowed — serializing into a buffer costs a fraction of the
-/// clone that handing the rows to another thread would — and because this
-/// cache is 1.5 MB of the app's disk churn. Failures are reported and skipped
-/// exactly as [`save_tracks_cache`] treats them: best-effort cache IO.
-pub fn tracks_cache_bytes(playlists: &[PlaylistTracksEntry]) -> Option<Vec<u8>> {
-    match serde_json::to_vec(&tracks_cache_ref(playlists)) {
-        Ok(bytes) => Some(bytes),
-        Err(error) => {
-            eprintln!("Spotifine: could not serialize the playlist tracks cache: {error}");
-            None
-        }
-    }
-}
-
-/// Writes bytes from [`tracks_cache_bytes`], with the same failure reporting
-/// as [`save_tracks_cache`]. A partial cache is discarded on its next read.
-pub fn write_tracks_cache_bytes(dir: &Path, bytes: &[u8]) {
-    if !persistent() { return; }
-    let path = dir.join("playlist_tracks_cache.json");
-    let result = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, bytes));
-    if let Err(error) = result {
-        eprintln!(
-            "Spotifine: could not write cache {}: {error}",
-            path.display()
-        );
-    }
-}
-
-/// Inserts (or refreshes) one playlist's tracks at the front of the cache,
-/// dropping the oldest entries beyond the cap, and reports whether the stored
-/// entry actually changed.
-///
-/// The comparison keeps an open from rewriting the whole rebuildable cache
-/// to store what it already holds. `fetched_at` is deliberately
-/// not part of it: nothing reads that field back, and counting it would make
-/// every browse a change. Nor are the fields the file never stores, such as
-/// download marks. Moving an unchanged entry to the front is not worth a
-/// write either; the next real change persists the list in this order.
-pub fn upsert_tracks_cache(
-    entries: &mut Vec<PlaylistTracksEntry>,
-    entry: PlaylistTracksEntry,
-) -> bool {
-    let changed = entries
-        .iter()
-        .find(|existing| existing.id == entry.id)
-        .is_none_or(|existing| {
-            existing.revision != entry.revision
-                || !existing.tracks.iter().map(StoredTrack::from).eq(entry.tracks.iter().map(StoredTrack::from))
-                || existing.excluded_track_ids != entry.excluded_track_ids
-                || existing.tracks_key != entry.tracks_key
-                || existing.rows_complete != entry.rows_complete
-        });
-    entries.retain(|existing| existing.id != entry.id);
-    entries.insert(0, entry);
+    let mut entries: Vec<PlaylistTracksIndexEntry> = match serde_json::from_slice(&bytes) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+    entries.retain(|entry| is_valid_playlist_id(&entry.id));
     entries.truncate(TRACKS_CACHE_MAX);
-    changed
+    entries
+}
+
+pub fn load_playlist_tracks_entry(dir: &Path, id: &str) -> Option<PlaylistTracksEntry> {
+    let path = playlist_tracks_path(dir, id)?;
+    let bytes = std::fs::read(path).ok()?;
+    let mut loaded: LoadedPlaylistTracksEntry = serde_json::from_slice(&bytes).ok()?;
+    if loaded.id != id {
+        return None;
+    }
+    for track in &mut loaded.tracks {
+        align_artist_ids(track);
+    }
+    Some(PlaylistTracksEntry {
+        id: loaded.id,
+        fetched_at: loaded.fetched_at,
+        revision: loaded.revision,
+        tracks: loaded.tracks.into(),
+        rows_complete: loaded.rows_complete,
+        excluded_track_ids: loaded.excluded_track_ids,
+        tracks_key: loaded.tracks_key,
+    })
+}
+
+/// Inserts or promotes one entry at the front of the LRU index, returning any
+/// playlist IDs evicted past [`TRACKS_CACHE_MAX`].
+pub fn upsert_tracks_index(
+    index: &mut Vec<PlaylistTracksIndexEntry>,
+    entry: PlaylistTracksIndexEntry,
+) -> Vec<String> {
+    index.retain(|existing| existing.id != entry.id);
+    index.insert(0, entry);
+    if index.len() > TRACKS_CACHE_MAX {
+        index.drain(TRACKS_CACHE_MAX..).map(|evicted| evicted.id).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn remove_from_tracks_index(index: &mut Vec<PlaylistTracksIndexEntry>, id: &str) -> bool {
+    let before = index.len();
+    index.retain(|existing| existing.id != id);
+    index.len() != before
+}
+
+/// Serializes and writes ONLY the single changed playlist file plus the tiny
+/// LRU `tracks/index.json`, prunes evicted files past [`TRACKS_CACHE_MAX`],
+/// and deletes any legacy monolithic `playlist_tracks_cache.json`.
+pub fn save_playlist_tracks_entry(
+    dir: &Path,
+    entry: &PlaylistTracksEntry,
+    index: &[PlaylistTracksIndexEntry],
+    evicted: &[String],
+) {
+    if !persistent() {
+        return;
+    }
+    let Some(path) = playlist_tracks_path(dir, &entry.id) else {
+        return;
+    };
+    if let Err(error) = write_json_atomic_fast(path, entry) {
+        eprintln!("Spotifine: could not write playlist tracks cache {}: {error}", entry.id);
+    }
+    if let Err(error) = write_json_atomic_fast(tracks_index_path(dir), index) {
+        eprintln!("Spotifine: could not write playlist tracks index: {error}");
+    }
+    for id in evicted {
+        if let Some(evicted_path) = playlist_tracks_path(dir, id) {
+            let _ = std::fs::remove_file(evicted_path);
+        }
+    }
+    remove_legacy_monolithic_tracks_cache(dir);
+}
+
+/// Deletes the per-playlist cache files for `ids`, writes the updated LRU
+/// `tracks/index.json`, and cleans up any legacy monolithic file.
+pub fn remove_playlist_tracks_files(
+    dir: &Path,
+    ids: &[String],
+    index: &[PlaylistTracksIndexEntry],
+) {
+    if !persistent() {
+        return;
+    }
+    for id in ids {
+        if let Some(path) = playlist_tracks_path(dir, id) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    if let Err(error) = write_json_atomic_fast(tracks_index_path(dir), index) {
+        eprintln!("Spotifine: could not write playlist tracks index: {error}");
+    }
+    remove_legacy_monolithic_tracks_cache(dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -1173,8 +1369,10 @@ pub const LIKED_MEMBERSHIP_ID: &str = "liked";
 pub struct MembershipEntry {
     pub id: String,
     pub revision: String,
-    /// Track URIs (`spotify:track:<id>`), deduplicated.
-    pub uris: HashSet<String>,
+    /// Track URIs (`spotify:track:<id>`), deduplicated and shared via `Arc`
+    /// so heart-clicks and off-lock persistence never clone 20k+ strings under
+    /// `AppState`'s mutex.
+    pub uris: Arc<HashSet<String>>,
 }
 
 impl MembershipEntry {
@@ -1241,22 +1439,33 @@ pub fn upsert_membership(entries: &mut Vec<MembershipEntry>, entry: MembershipEn
 /// "not liked", so an unlike there changes nothing). Returns whether anything
 /// changed.
 pub fn apply_liked_write(entries: &mut Vec<MembershipEntry>, uris: &[String], saved: bool) -> bool {
-    let tracks = uris.iter().filter(|uri| uri.starts_with("spotify:track:"));
+    let has_tracks = uris.iter().any(|uri| uri.starts_with("spotify:track:"));
+    if !has_tracks {
+        return false;
+    }
     let liked = match entries.iter_mut().position(|entry| entry.id == LIKED_MEMBERSHIP_ID) {
         Some(index) => &mut entries[index],
         None if saved => {
             entries.push(MembershipEntry {
                 id: LIKED_MEMBERSHIP_ID.to_owned(),
                 revision: String::new(),
-                uris: HashSet::new(),
+                uris: Arc::new(HashSet::new()),
             });
             entries.last_mut().expect("just pushed")
         }
         None => return false,
     };
+    let needs_change = uris
+        .iter()
+        .filter(|uri| uri.starts_with("spotify:track:"))
+        .any(|uri| saved != liked.uris.contains(uri.as_str()));
+    if !needs_change {
+        return false;
+    }
+    let set = Arc::make_mut(&mut liked.uris);
     let mut changed = false;
-    for uri in tracks {
-        changed |= if saved { liked.uris.insert(uri.clone()) } else { liked.uris.remove(uri) };
+    for uri in uris.iter().filter(|uri| uri.starts_with("spotify:track:")) {
+        changed |= if saved { set.insert(uri.clone()) } else { set.remove(uri) };
     }
     changed
 }
@@ -1600,6 +1809,16 @@ fn write_json_cache<T: Serialize>(path: PathBuf, value: &T) {
     }
 }
 
+fn write_json_atomic_fast<T: Serialize + ?Sized>(path: PathBuf, value: &T) -> Result<(), String> {
+    if !persistent() {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| format!("could not serialize {}: {error}", path.display()))?;
+    spotifine_common::atomic::write_bytes_atomic_fast(&path, &bytes)
+        .map_err(|error| format!("could not replace {}: {error}", path.display()))
+}
+
 fn write_json_atomic_result<T: Serialize>(path: PathBuf, value: &T) -> Result<(), String> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| format!("could not serialize {}: {error}", path.display()))?;
@@ -1658,8 +1877,7 @@ mod tests {
     fn matching_legacy_history_moves_only_after_authentication_and_never_imports_unstamped_caches() {
         let root = std::env::temp_dir().join(format!("renderer-history-import-{}", std::process::id()));
         legacy_history(&root, "account-a", 456);
-        save_tracks_cache(&root, &[PlaylistTracksEntry { id: "shared".into(), fetched_at: None,
-            revision: "old".into(), tracks: vec![track("private")], rows_complete: false, excluded_track_ids: Vec::new(), tracks_key: None }]);
+        std::fs::write(root.join("playlist_tracks_cache.json"), b"{}").unwrap();
         save_membership(&root, &[membership(LIKED_MEMBERSHIP_ID, "", &["spotify:track:private"])]);
         let mut state = AppState::new(root.clone());
         assert!(state.playlists.is_empty());
@@ -1667,7 +1885,7 @@ mod tests {
         state.select_library_account("account-a");
         assert_eq!(state.playlists[0].last_played, Some(456));
         assert!(matches!(&state.playlist_tree[0], LibraryNodeDetail::Folder { last_activity: Some(456), .. }));
-        assert!(state.tracks_cache.is_empty() && state.memberships.is_empty());
+        assert!(state.tracks_index.is_empty() && state.memberships.is_empty());
         assert!(!root.join("playlist_list.json").exists());
         assert!(!root.join("playlist_tracks_cache.json").exists() && !root.join("playlist_membership.json").exists(),
             "unstamped caches nobody reads any more are deleted, not left behind");
@@ -1750,15 +1968,17 @@ mod tests {
         let cache = PlaylistListCache { version: 1, fetched_at: Some(100), me_id: first.me_id.clone(),
             playlists: first.playlists.clone(), playlist_tree: first.playlist_tree.clone() };
         save_playlist_list(&a_dir, &cache);
-        save_tracks_cache(&a_dir, &[PlaylistTracksEntry { id: "shared".into(), fetched_at: Some(100),
-            revision: "r".into(), tracks: vec![track("a")], rows_complete: false, excluded_track_ids: Vec::new(), tracks_key: None }]);
+        let entry = PlaylistTracksEntry { id: "shared".into(), fetched_at: Some(100),
+            revision: "r".into(), tracks: vec![track("a")].into(), rows_complete: false, excluded_track_ids: Vec::new(), tracks_key: None };
+        save_playlist_tracks_entry(&a_dir, &entry, &[entry.index_entry()], &[]);
         save_membership(&a_dir, &[membership(LIKED_MEMBERSHIP_ID, "", &["spotify:track:a"])]);
 
         let mut restarted = AppState::new(root.clone());
         assert!(restarted.playlists.is_empty(), "identity must be known before cache exposure");
         restarted.select_library_account("account-a");
         assert_eq!(restarted.playlists[0].last_played, Some(123));
-        assert_eq!(restarted.tracks_cache[0].tracks[0].id, "a");
+        assert_eq!(restarted.tracks_index[0].id, "shared");
+        assert_eq!(load_playlist_tracks_entry(&restarted.library_dir(), "shared").unwrap().tracks[0].id, "a");
         assert!(restarted.memberships[0].contains("spotify:track:a"));
         let generation = restarted.account_generation;
         restarted.fence_library_reads();
@@ -1769,7 +1989,7 @@ mod tests {
         restarted.select_library_account("account-b");
         assert_ne!(a_dir, restarted.library_dir());
         assert!(restarted.playlists.is_empty() && restarted.playlist_tree.is_empty());
-        assert!(restarted.tracks_cache.is_empty() && restarted.memberships.is_empty());
+        assert!(restarted.tracks_index.is_empty() && restarted.memberships.is_empty());
         let mut fresh_shared = vec![playlist("shared")];
         carry_local_fields(&restarted.playlists, &mut fresh_shared);
         assert_eq!(fresh_shared[0].last_played, None);
@@ -1848,10 +2068,10 @@ mod tests {
         assert_eq!(state.commit_liked_read(read_generation, HashSet::from([a]), now), None);
         assert!(state.membership_refresh_queued);
         assert!(state.liked_walk_wanted, "an overtaken walk is still owed");
-        assert_eq!(state.memberships[0].uris, HashSet::from([b.clone()]));
+        assert_eq!(*state.memberships[0].uris, HashSet::from([b.clone()]));
         assert_eq!(state.commit_liked_read(state.liked_generation, HashSet::from([b.clone()]), now), Some(false));
         assert!(!state.liked_walk_wanted);
-        assert_eq!(state.memberships[0].uris, HashSet::from([b]));
+        assert_eq!(*state.memberships[0].uris, HashSet::from([b]));
     }
 
     #[test]
@@ -1886,8 +2106,9 @@ mod tests {
         let dir = state.library_dir();
         save_playlist_list(&dir, &PlaylistListCache { version: 1, fetched_at: Some(10), me_id: account.into(),
             playlists: vec![playlist(playlist_id)], playlist_tree: vec![LibraryNodeDetail::Playlist { id: playlist_id.into() }] });
-        save_tracks_cache(&dir, &[PlaylistTracksEntry { id: playlist_id.into(), fetched_at: Some(10),
-            revision: "r".into(), tracks: vec![track(playlist_id)], rows_complete: false, excluded_track_ids: Vec::new(), tracks_key: None }]);
+        let entry = PlaylistTracksEntry { id: playlist_id.into(), fetched_at: Some(10),
+            revision: "r".into(), tracks: vec![track(playlist_id)].into(), rows_complete: false, excluded_track_ids: Vec::new(), tracks_key: None };
+        save_playlist_tracks_entry(&dir, &entry, &[entry.index_entry()], &[]);
         save_membership(&dir, &[membership(LIKED_MEMBERSHIP_ID, "", &["spotify:track:liked"])]);
     }
 
@@ -1936,7 +2157,7 @@ mod tests {
         assert!(load_playback_snapshot_from(&root).is_some(), "the queue is still on disk");
         assert!(state.select_library_account("owner"));
         assert!(state.playlists.is_empty(), "the account's library is not loaded");
-        assert!(state.playlist_tree.is_empty() && state.tracks_cache.is_empty() && state.memberships.is_empty());
+        assert!(state.playlist_tree.is_empty() && state.tracks_index.is_empty() && state.memberships.is_empty());
 
         // Everything an ordinary run would write as the configured library is
         // opened, played and refreshed.
@@ -1946,14 +2167,19 @@ mod tests {
         save_playlist_list(&dir, &PlaylistListCache { version: 1, fetched_at: Some(20), me_id: "owner".into(),
             playlists: vec![configured], playlist_tree: vec![LibraryNodeDetail::Playlist { id: "configured".into() }] });
         let entry = PlaylistTracksEntry { id: "configured".into(), fetched_at: Some(20), revision: "r".into(),
-            tracks: vec![track("configured")], rows_complete: true, excluded_track_ids: Vec::new(), tracks_key: None };
-        save_tracks_cache(&dir, std::slice::from_ref(&entry));
-        write_tracks_cache_bytes(&dir, &tracks_cache_bytes(&[entry]).unwrap());
+            tracks: vec![track("configured")].into(), rows_complete: true, excluded_track_ids: Vec::new(), tracks_key: None };
+        save_playlist_tracks_entry(&dir, &entry, &[entry.index_entry()], &[]);
+        remove_playlist_tracks_files(&dir, &["owners-mix".into()], &[]);
         save_membership(&dir, &[membership("configured", "r", &["spotify:track:configured"])]);
         remember_last_account(&root, "someone-else").unwrap();
         remember_last_account(&root, "").unwrap();
         save_playback_snapshot_to(&root, &queue("presented")).unwrap();
-        save_playhead_snapshot_to(&root, Some(0), 1_000, 7).unwrap();
+        save_transport_snapshot_to(
+            &root,
+            &TransportSnapshot::from_snapshot(&queue("presented"), 7),
+            true,
+        )
+        .unwrap();
         let held = effective(AppSettings::default());
         assert!(!held.spotify_listening_enabled && !held.devices_enabled, "listening reports and devices are held off");
         assert_eq!(stored_files(&root), before, "not one stored byte changed");
@@ -1980,7 +2206,8 @@ mod tests {
         assert!(state.library_visible(), "shown before the engine says a word");
         assert!(!state.library_fresh, "a disk snapshot is never the fresh rootlist");
         assert_eq!(state.playlists[0].id, "a-mix");
-        assert_eq!(state.tracks_cache[0].tracks[0].id, "a-mix");
+        assert_eq!(state.tracks_index[0].id, "a-mix");
+        assert_eq!(load_playlist_tracks_entry(&state.library_dir(), "a-mix").unwrap().tracks[0].id, "a-mix");
         assert!(state.memberships[0].contains("spotify:track:liked"), "saved marks work offline too");
         assert_eq!((state.playback.auth_state.as_str(), state.playback.username.as_str()), ("authenticating", "account-a"));
 
@@ -2016,7 +2243,8 @@ mod tests {
         // and while A's identity is still the published one nothing is shown.
         assert!(state.select_library_account("account-b"));
         assert_eq!(state.playlists[0].id, "b-mix");
-        assert_eq!(state.tracks_cache[0].tracks[0].id, "b-mix");
+        assert_eq!(state.tracks_index[0].id, "b-mix");
+        assert_eq!(load_playlist_tracks_entry(&state.library_dir(), "b-mix").unwrap().tracks[0].id, "b-mix");
         assert!(!state.library_visible(), "B's rows never pair with A's identity");
         let mut ready = state_line("ready", "account-b");
         state.present_account(&mut ready);
@@ -2080,7 +2308,7 @@ mod tests {
         MembershipEntry {
             id: id.to_owned(),
             revision: revision.to_owned(),
-            uris: uris.iter().map(|uri| uri.to_string()).collect(),
+            uris: Arc::new(uris.iter().map(|uri| uri.to_string()).collect()),
         }
     }
 
@@ -2261,9 +2489,9 @@ mod tests {
     }
 
     #[test]
-    fn playhead_sidecar_refines_the_snapshot_it_is_not_older_than() {
+    fn transport_sidecar_refines_playhead_and_scalars_when_not_older_and_matching_queue() {
         let dir = std::env::temp_dir().join(format!(
-            "renderer-playhead-state-{}-{}",
+            "renderer-transport-state-{}-{}",
             std::process::id(),
             now_secs()
         ));
@@ -2289,65 +2517,111 @@ mod tests {
         };
         save_playback_snapshot_to(&dir, &snapshot).unwrap();
 
-        // With no sidecar the snapshot is its own playhead.
+        // With no sidecar the snapshot stands alone.
         assert_eq!(load_playback_snapshot_from(&dir), Some(snapshot.clone()));
 
-        // A sidecar written after it carries what playback has moved on to,
-        // including a track change the snapshot never saw.
-        save_playhead_snapshot_to(&dir, Some(1), 12_000, snapshot.queue_identity()).unwrap();
+        // A transport sidecar refines playhead AND scalar fields without
+        // rewriting playback_state.json.
+        let updated = TransportSnapshot {
+            version: PLAYBACK_TRANSPORT_VERSION,
+            queue_identity: snapshot.queue_identity(),
+            current_index: Some(1),
+            position_ms: 12_000,
+            volume: 37,
+            shuffle: true,
+            repeat: "context".to_owned(),
+            track_speed: 1.25,
+            episode_speed: 1.5,
+        };
+        save_transport_snapshot_to(&dir, &updated, false).unwrap();
         assert_eq!(
             load_playback_snapshot_from(&dir),
             Some(PlaybackSnapshot {
                 current_index: Some(1),
                 position_ms: 12_000,
+                volume: 37,
+                shuffle: true,
+                repeat: "context".to_owned(),
+                track_speed: 1.25,
+                episode_speed: 1.5,
                 ..snapshot.clone()
             })
         );
 
-        // A snapshot rewritten after the sidecar — a queue edit, or the exit
-        // flush — carries the live playhead itself and outranks the sidecar.
+        // An older sidecar is ignored when playback_state.json is newer.
         let older = std::fs::metadata(playback_state_path(&dir))
             .unwrap()
             .modified()
             .unwrap()
             - std::time::Duration::from_secs(60);
-        stamp_modified(&playback_playhead_path(&dir), older);
+        stamp_modified(&playback_transport_path(&dir), older);
         assert_eq!(load_playback_snapshot_from(&dir), Some(snapshot.clone()));
 
-        // Written in the same filesystem tick counts as no older, and this
-        // sidecar names this snapshot's own queue, so the tie still goes to
-        // the sidecar. A tie alone is not enough: see
-        // `a_sidecar_from_another_queue_never_moves_this_snapshots_playhead`.
+        // Same timestamp + matching queue_identity still applies the sidecar.
         let together = std::fs::metadata(playback_state_path(&dir))
             .unwrap()
             .modified()
             .unwrap();
-        stamp_modified(&playback_playhead_path(&dir), together);
+        stamp_modified(&playback_transport_path(&dir), together);
         assert_eq!(
             load_playback_snapshot_from(&dir),
             Some(PlaybackSnapshot {
                 current_index: Some(1),
                 position_ms: 12_000,
+                volume: 37,
+                shuffle: true,
+                repeat: "context".to_owned(),
+                track_speed: 1.25,
+                episode_speed: 1.5,
                 ..snapshot.clone()
             })
         );
 
-        // A playhead that cannot belong to this queue falls back to the
-        // snapshot's own, however fresh it is.
-        save_playhead_snapshot_to(&dir, Some(7), 1_000, snapshot.queue_identity()).unwrap();
+        // Out-of-bounds index or position falls back to the snapshot's own state.
+        save_transport_snapshot_to(
+            &dir,
+            &TransportSnapshot { current_index: Some(7), position_ms: 1_000, ..updated.clone() },
+            true,
+        )
+        .unwrap();
         assert_eq!(load_playback_snapshot_from(&dir), Some(snapshot.clone()));
-        save_playhead_snapshot_to(&dir, Some(0), 240_001, snapshot.queue_identity()).unwrap();
+        save_transport_snapshot_to(
+            &dir,
+            &TransportSnapshot { current_index: Some(0), position_ms: 240_001, ..updated },
+            true,
+        )
+        .unwrap();
         assert_eq!(load_playback_snapshot_from(&dir), Some(snapshot.clone()));
+
+        // Empty-queue scalar restore works via transport sidecar alone too.
+        let empty_dir = std::env::temp_dir().join(format!(
+            "renderer-transport-empty-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let empty_transport = TransportSnapshot {
+            version: PLAYBACK_TRANSPORT_VERSION,
+            queue_identity: empty_queue_identity(),
+            current_index: None,
+            position_ms: 0,
+            volume: 28,
+            shuffle: true,
+            repeat: "track".to_owned(),
+            track_speed: 1.1,
+            episode_speed: 1.75,
+        };
+        save_transport_snapshot_to(&empty_dir, &empty_transport, true).unwrap();
+        let restored_empty = load_playback_snapshot_from(&empty_dir).expect("empty-queue scalars restore");
+        assert!(restored_empty.queue.is_empty());
+        assert_eq!(restored_empty.volume, 28);
+        assert!(restored_empty.shuffle);
+        assert_eq!(restored_empty.repeat, "track");
+        assert_eq!((restored_empty.track_speed, restored_empty.episode_speed), (1.1, 1.75));
 
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty_dir);
     }
 
-    /// A sidecar belongs to one snapshot, and the file timestamps cannot say
-    /// which: two writes inside one filesystem tick tie, and a clock that steps
-    /// back makes the newer file look older. Without the token, a playhead
-    /// written for the queue the user left behind is applied to the queue that
-    /// replaced it whenever its index and position happen to fit — silently
-    /// restoring the wrong row and position.
     #[test]
     fn a_sidecar_from_another_queue_never_moves_this_snapshots_playhead() {
         let dir = std::env::temp_dir().join(format!(
@@ -2376,11 +2650,19 @@ mod tests {
             episode_speed: 1.0,
         };
         save_playback_snapshot_to(&dir, &first).unwrap();
-        save_playhead_snapshot_to(&dir, Some(1), 12_000, first.queue_identity()).unwrap();
+        let sidecar = TransportSnapshot {
+            version: PLAYBACK_TRANSPORT_VERSION,
+            queue_identity: first.queue_identity(),
+            current_index: Some(1),
+            position_ms: 12_000,
+            volume: 50,
+            shuffle: false,
+            repeat: "off".to_owned(),
+            track_speed: 1.0,
+            episode_speed: 1.0,
+        };
+        save_transport_snapshot_to(&dir, &sidecar, true).unwrap();
 
-        // The user opens another playlist: the snapshot now holds rows the
-        // sidecar knows nothing about. Both of them are long enough for index
-        // 1 and 12s to fit, which is what used to make this silent.
         let second = PlaybackSnapshot {
             queue: vec![
                 Track {
@@ -2396,28 +2678,23 @@ mod tests {
         };
         save_playback_snapshot_to(&dir, &second).unwrap();
 
-        // Even with the sidecar's timestamp made equal to the snapshot's — the
-        // tie that used to hand it the snapshot's playhead — the token rejects
-        // it: the snapshot's own playhead stands.
         let together = std::fs::metadata(playback_state_path(&dir))
             .unwrap()
             .modified()
             .unwrap();
-        stamp_modified(&playback_playhead_path(&dir), together);
+        stamp_modified(&playback_transport_path(&dir), together);
         assert_eq!(
             load_playback_snapshot_from(&dir),
             Some(second),
             "a sidecar for another queue must not seek inside this one"
         );
 
-        // And it is still the sidecar for the queue it *does* name: the guard
-        // is the identity, not the freshness.
         save_playback_snapshot_to(&dir, &first).unwrap();
         let together = std::fs::metadata(playback_state_path(&dir))
             .unwrap()
             .modified()
             .unwrap();
-        stamp_modified(&playback_playhead_path(&dir), together);
+        stamp_modified(&playback_transport_path(&dir), together);
         assert_eq!(
             load_playback_snapshot_from(&dir),
             Some(PlaybackSnapshot {
@@ -2589,89 +2866,59 @@ mod tests {
 
 
     #[test]
-    fn tracks_cache_keeps_recent_entries_within_its_resource_bound() {
-        let mut cache = Vec::new();
+    fn tracks_index_evicts_oldest_entries_and_prunes_per_playlist_files() {
+        let dir = std::env::temp_dir().join(format!("renderer-tracks-lru-{}-{}", std::process::id(), now_secs()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Plant a legacy monolithic file to verify cleanup on write.
+        std::fs::write(dir.join("playlist_tracks_cache.json"), b"{}").unwrap();
+        let mut index = Vec::new();
         for id in 0..TRACKS_CACHE_MAX + 5 {
-            upsert_tracks_cache(
-                &mut cache,
-                PlaylistTracksEntry {
-                    id: format!("p{id}"),
-                    fetched_at: Some(id as i64),
-                    revision: String::new(),
-                    tracks: vec![track("t")],
-                    rows_complete: false,
-                    excluded_track_ids: Vec::new(), tracks_key: None,
-                },
-            );
-        }
-        assert_eq!(cache.len(), TRACKS_CACHE_MAX);
-        assert_eq!(cache[0].id, format!("p{}", TRACKS_CACHE_MAX + 4));
-        assert_eq!(cache.last().unwrap().id, "p5");
-    }
-
-    #[test]
-    fn upsert_refreshes_an_existing_entry_in_place() {
-        let mut cache = vec![PlaylistTracksEntry {
-            id: "p1".into(),
-            fetched_at: Some(1),
-            revision: "old".into(),
-            tracks: vec![track("a")],
-            rows_complete: false,
-            excluded_track_ids: Vec::new(), tracks_key: None,
-        }];
-        upsert_tracks_cache(
-            &mut cache,
-            PlaylistTracksEntry {
-                id: "p1".into(),
-                fetched_at: Some(2),
-                revision: "new".into(),
-                tracks: vec![track("b")],
+            let entry = PlaylistTracksEntry {
+                id: format!("p{id}"),
+                fetched_at: Some(id as i64),
+                revision: String::new(),
+                tracks: vec![track("t")].into(),
                 rows_complete: false,
-                excluded_track_ids: vec!["b".into()], tracks_key: None,
-            },
-        );
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache[0].revision, "new");
-        assert_eq!(cache[0].tracks[0].id, "b");
+                excluded_track_ids: Vec::new(),
+                tracks_key: None,
+            };
+            let evicted = upsert_tracks_index(&mut index, entry.index_entry());
+            save_playlist_tracks_entry(&dir, &entry, &index, &evicted);
+        }
+        assert_eq!(index.len(), TRACKS_CACHE_MAX);
+        assert_eq!(index[0].id, format!("p{}", TRACKS_CACHE_MAX + 4));
+        assert_eq!(index.last().unwrap().id, "p5");
+        assert!(!dir.join("playlist_tracks_cache.json").exists(), "legacy monolithic file is deleted");
+        assert!(!dir.join("tracks").join("p0.json").exists(), "evicted file is pruned");
+        assert!(dir.join("tracks").join("p5.json").exists(), "retained file stays on disk");
+        assert_eq!(load_tracks_index(&dir), index);
+        assert!(!is_valid_playlist_id("../escape"));
+        assert!(!is_valid_playlist_id("a/b"));
+        assert!(!is_valid_playlist_id(""));
+        assert!(is_valid_playlist_id("abc_123-XYZ"));
+        assert!(load_playlist_tracks_entry(&dir, "../escape").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_browse_that_confirms_the_cached_entry_is_not_a_change() {
-        let mut cache = Vec::new();
-        let entry = |revision: &str, track_id: &str| PlaylistTracksEntry {
+    fn tracks_entry_content_eq_ignores_fetched_at_and_session_marks() {
+        let entry = |revision: &str, track_id: &str, cached: bool| PlaylistTracksEntry {
             id: "p1".into(),
             fetched_at: Some(1),
             revision: revision.into(),
-            tracks: vec![track(track_id)],
+            tracks: vec![Track { cached, context: "playlist:p1".into(), ..track(track_id) }].into(),
             rows_complete: false,
-            excluded_track_ids: Vec::new(), tracks_key: None,
+            excluded_track_ids: Vec::new(),
+            tracks_key: None,
         };
-
-        assert!(upsert_tracks_cache(&mut cache, entry("rev1", "a")));
-        assert!(
-            !upsert_tracks_cache(&mut cache, entry("rev1", "a")),
-            "a re-browse only refreshes fetched_at, which is never read back"
-        );
-
-        assert!(
-            upsert_tracks_cache(&mut cache, entry("rev2", "a")),
-            "a new revision is a change"
-        );
-        assert!(
-            upsert_tracks_cache(&mut cache, entry("rev2", "b")),
-            "a replaced row is a change"
-        );
-        assert!(
-            !upsert_tracks_cache(&mut cache, entry("rev2", "b")),
-            "the same revision and rows are not a change"
-        );
-
-        let mut excluded = entry("rev2", "b");
-        excluded.excluded_track_ids = vec!["b".into()];
-        assert!(
-            upsert_tracks_cache(&mut cache, excluded),
-            "an exclusion edit is a change"
-        );
+        let mut a = entry("rev1", "a", true);
+        let mut b = entry("rev1", "a", false);
+        b.fetched_at = Some(99);
+        assert!(a.content_eq(&b));
+        assert!(!a.content_eq(&entry("rev2", "a", false)));
+        assert!(!a.content_eq(&entry("rev1", "b", false)));
+        a.excluded_track_ids = vec!["a".into()];
+        assert!(!a.content_eq(&b));
     }
 
     #[test]
@@ -2684,17 +2931,13 @@ mod tests {
         let entry: PlaylistTracksEntry = serde_json::from_value(legacy).unwrap();
         assert!(!entry.rows_complete, "neither row count nor an old key proves completeness");
         assert!(!playlist_detail_from_cache(&state, entry.clone()).rows_complete);
-        let mut cache = vec![entry.clone()];
         let mut complete = entry.clone();
         complete.rows_complete = true;
-        assert!(upsert_tracks_cache(&mut cache, complete));
-        let stored = tracks_cache_bytes(&cache).unwrap();
+        assert!(!entry.content_eq(&complete));
+        let stored = serde_json::to_vec(&complete).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&stored).unwrap();
-        assert_eq!(json["playlists"][0]["rows_complete"], true);
-        assert!(playlist_detail_from_cache(&state, cache[0].clone()).rows_complete);
-        assert!(upsert_tracks_cache(&mut cache, entry));
-        assert!(!playlist_detail_from_cache(&state, cache[0].clone()).rows_complete,
-            "a later incomplete payload must revoke earlier proof even for matching rows");
+        assert_eq!(json["rows_complete"], true);
+        assert!(playlist_detail_from_cache(&state, complete).rows_complete);
     }
 
     #[test]
@@ -2704,7 +2947,7 @@ mod tests {
             id: "p1".into(),
             fetched_at: Some(1),
             revision: "rev".into(),
-            tracks: vec![track("t")],
+            tracks: vec![track("t")].into(),
             rows_complete: false,
             excluded_track_ids: vec!["t".into()], tracks_key: None,
         };
@@ -2728,7 +2971,7 @@ mod tests {
                 track_with_cover("a", "cover-a"),
                 track_with_cover("b", "cover-a"),
                 track_with_cover("c", "cover-b"),
-            ],
+            ].into(),
             rows_complete: false,
             excluded_track_ids: Vec::new(), tracks_key: None,
         };
@@ -3042,17 +3285,18 @@ mod tests {
     #[test]
     fn a_tracks_cache_written_before_artist_ids_loads_with_aligned_lists() {
         let dir = std::env::temp_dir().join(format!("renderer-old-tracks-{}", now_secs()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tracks_dir = dir.join("tracks");
+        std::fs::create_dir_all(&tracks_dir).unwrap();
         std::fs::write(
-            dir.join("playlist_tracks_cache.json"),
-            r#"{"version":1,"saved_at":42,"playlists":[{"id":"p1","fetched_at":1,"revision":"rev",
+            tracks_dir.join("p1.json"),
+            r#"{"id":"p1","fetched_at":1,"revision":"rev",
                 "tracks":[{"id":"t1","uri":"spotify:track:t1","name":"Track",
                            "artist_names":["A","B","C"],"artist_id":"a1",
-                           "album_id":"al","album_name":"Album","cover_url":"","duration_ms":1000}]}]}"#,
+                           "album_id":"al","album_name":"Album","cover_url":"","duration_ms":1000}]}"#,
         )
         .unwrap();
-        let loaded = load_tracks_cache(&dir);
-        let track = &loaded[0].tracks[0];
+        let loaded = load_playlist_tracks_entry(&dir, "p1").unwrap();
+        let track = &loaded.tracks[0];
         assert_eq!(track.artist_names.len(), 3);
         assert_eq!(
             track.artist_ids.len(),
@@ -3062,16 +3306,12 @@ mod tests {
         assert!(track.artist_ids.iter().all(|id| id.is_empty()));
         assert_eq!(track.artist_id, "a1");
         assert!(
-            loaded[0].excluded_track_ids.is_empty(),
+            loaded.excluded_track_ids.is_empty(),
             "legacy detail caches default to no exclusions"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The audio cache can be cleared or pruned between two runs of the app,
-    /// and this file would not know. A download mark on disk would be a claim
-    /// about a directory this cache does not own, so it is never written, and
-    /// a browse that only changed marks owes the file nothing.
     #[test]
     fn a_tracks_cache_never_stores_a_download_mark() {
         let dir = std::env::temp_dir().join(format!("renderer-cached-{}", now_secs()));
@@ -3080,19 +3320,19 @@ mod tests {
             id: "p1".into(),
             fetched_at: Some(42),
             revision: "rev".into(),
-            tracks: vec![Track { cached, context: "playlist:p1".into(), ..track("t") }],
+            tracks: vec![Track { cached, context: "playlist:p1".into(), ..track("t") }].into(),
             rows_complete: false,
             excluded_track_ids: Vec::new(), tracks_key: None,
         };
-        let mut entries = vec![entry(true)];
-        save_tracks_cache(&dir, &entries);
-        let bytes = std::fs::read(dir.join("playlist_tracks_cache.json")).unwrap();
+        let marked = entry(true);
+        save_playlist_tracks_entry(&dir, &marked, &[marked.index_entry()], &[]);
+        let bytes = std::fs::read(dir.join("tracks").join("p1.json")).unwrap();
         let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let track = &stored["playlists"][0]["tracks"][0];
+        let track = &stored["tracks"][0];
         assert_eq!(track["id"], "t");
         assert!(track.get("cached").is_none() && track.get("context").is_none(), "{track}");
-        assert!(!load_tracks_cache(&dir)[0].tracks[0].cached, "only a live browse may claim a track is on disk");
-        assert!(!upsert_tracks_cache(&mut entries, entry(false)));
+        assert!(!load_playlist_tracks_entry(&dir, "p1").unwrap().tracks[0].cached, "only a live browse may claim a track is on disk");
+        assert!(marked.content_eq(&entry(false)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3100,21 +3340,20 @@ mod tests {
     fn tracks_cache_round_trips_through_the_disk_format() {
         let dir = std::env::temp_dir().join(format!("renderer-test-{}", now_secs()));
         std::fs::create_dir_all(&dir).unwrap();
-        let entries = vec![PlaylistTracksEntry {
+        let entry = PlaylistTracksEntry {
             id: "p1".into(),
             fetched_at: Some(42),
             revision: "rev".into(),
-            tracks: vec![track("t")],
+            tracks: vec![track("t")].into(),
             rows_complete: false,
             excluded_track_ids: vec!["t".into()], tracks_key: None,
-        }];
-        save_tracks_cache(&dir, &entries);
-        let loaded = load_tracks_cache(&dir);
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].id, "p1");
-        assert_eq!(loaded[0].revision, "rev");
-        assert_eq!(loaded[0].excluded_track_ids, vec!["t"]);
-        assert_eq!(loaded[0].tracks[0].id, "t");
+        };
+        save_playlist_tracks_entry(&dir, &entry, &[entry.index_entry()], &[]);
+        let loaded = load_playlist_tracks_entry(&dir, "p1").unwrap();
+        assert_eq!(loaded.id, "p1");
+        assert_eq!(loaded.revision, "rev");
+        assert_eq!(loaded.excluded_track_ids, vec!["t"]);
+        assert_eq!(loaded.tracks[0].id, "t");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

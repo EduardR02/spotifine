@@ -2,7 +2,7 @@
   import { untrack } from "svelte";
   import { playback, session, ui, coverUrl as imageUrl } from "../lib/state.svelte.js";
   import { coverTone, toneSettled, warmCoverTone } from "../lib/covertone.svelte.js";
-  import { haze, publishLight, frost, watchFrost, watchShift } from "../lib/ambient.svelte.js";
+  import { haze, publishLight, publishHazeBackdrop, frost, watchFrost, watchShift } from "../lib/ambient.svelte.js";
   import { rgbOf, parseFrost, parseEdge, RESTRAINED } from "../lib/haze.js";
   import { layoutEdges, drawStrip, holdTwin } from "../lib/edges.js";
   import { frame } from "../lib/window-frame.svelte.js";
@@ -301,6 +301,7 @@
     slide(entry, dragEdge);
     paintEdges(entry);
     stack.push(entry);
+    publishHazeBackdrop(entry.el.children[0], entry.shift);
     haze.tone = entry.tone;
     lit = true;
     grey = entry.grey;
@@ -363,7 +364,11 @@
     dragEdge = edge;
     if (edge != null || cancel) for (const entry of stack) slide(entry, edge);
     // Released or cancelled: the edges once, where the picture now lies.
-    if (edge == null) for (const entry of stack) paintEdges(entry, true);
+    if (edge == null) {
+      for (const entry of stack) paintEdges(entry, true);
+      const top = stack.at(-1);
+      if (top) publishHazeBackdrop(top.el.children[0], top.shift);
+    }
   }));
 
   /** Slide a layer's pictures so their seam is at `edge`; null puts them
@@ -441,6 +446,7 @@
       discardQueued();
       for (const entry of stack) retire(entry);
       stack = [];
+      publishHazeBackdrop(null);
       forgetRetired();
       sampledKey = null;
       asked = held = null;

@@ -94,9 +94,13 @@ pub struct Resampler {
 }
 
 enum FilterBank {
-    /// `table_phases * TAPS` coefficients, oldest tap first.
+    /// `table_phases * TAPS` coefficients, oldest tap first. Dispatches to
+    /// stereo AVX2+FMA (x86_64) or NEON (aarch64) when `channels == 2`.
     Scalar(Vec<f32>),
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(test)]
+    /// Pure sequential scalar oracle for bit-exactness verification in tests.
+    ScalarOracle(Vec<f32>),
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     Stereo48k(&'static stereo_48k::Bank),
 }
 
@@ -130,7 +134,13 @@ impl Resampler {
         } else {
             FilterBank::Scalar(build_bank(table_phases, cutoff))
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        let bank = if (input_rate, output_rate, channels) == (44_100, 48_000, 2) {
+            FilterBank::Stereo48k(&stereo_48k::BANK)
+        } else {
+            FilterBank::Scalar(build_bank(table_phases, cutoff))
+        };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let bank = FilterBank::Scalar(build_bank(table_phases, cutoff));
 
         let mut resampler = Resampler {
@@ -181,15 +191,53 @@ impl Resampler {
     }
 
     fn emit_available(&mut self, out: &mut Vec<f32>) {
-        let phases = match &self.bank {
-            FilterBank::Scalar(phases) => phases,
-            #[cfg(target_arch = "x86_64")]
+        let (phases, allow_stereo_simd) = match &self.bank {
+            FilterBank::Scalar(phases) => (phases, true),
+            #[cfg(test)]
+            FilterBank::ScalarOracle(phases) => (phases, false),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             FilterBank::Stereo48k(bank) => {
-                // SAFETY: new only selects this bank for AVX2 stereo, step 147/160.
+                // SAFETY: new only selects this bank for AVX2/NEON stereo, step 147/160.
                 unsafe { bank.emit(&self.history, &mut self.cursor, &mut self.phase, out) };
                 return;
             }
         };
+        if allow_stereo_simd && self.channels == 2 {
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                // SAFETY: guarded by runtime AVX2 + FMA detection and `channels == 2`.
+                unsafe {
+                    emit_stereo_avx2_fma(
+                        phases,
+                        self.table_phases,
+                        self.step,
+                        self.phase_count,
+                        &self.history,
+                        &mut self.cursor,
+                        &mut self.phase,
+                        out,
+                    );
+                }
+                return;
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                // SAFETY: NEON is mandatory on aarch64 and `channels == 2`.
+                unsafe {
+                    emit_stereo_neon(
+                        phases,
+                        self.table_phases,
+                        self.step,
+                        self.phase_count,
+                        &self.history,
+                        &mut self.cursor,
+                        &mut self.phase,
+                        out,
+                    );
+                }
+                return;
+            }
+        }
         let frames = self.history.len() / self.channels;
         while self.cursor + TAPS - CENTER <= frames {
             let base = (self.cursor - CENTER) * self.channels;
@@ -301,6 +349,129 @@ fn bessel_i0(x: f64) -> f64 {
         }
     }
     sum
+}
+
+/// General stereo polyphase FIR kernel for arbitrary rate ratios on x86_64
+/// (96/192 kHz DACs, downsampling, etc.): processes 8 taps (16 stereo floats)
+/// per loop step with two independent AVX2+FMA accumulators.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn emit_stereo_avx2_fma(
+    phases: &[f32],
+    table_phases: usize,
+    step: usize,
+    phase_count: usize,
+    history: &[f32],
+    cursor: &mut usize,
+    phase: &mut usize,
+    out: &mut Vec<f32>,
+) {
+    use std::arch::x86_64::*;
+
+    const _: () = assert!(TAPS % 8 == 0);
+    let frames = history.len() / 2;
+    while *cursor + TAPS - CENTER <= frames {
+        let base = (*cursor - CENTER) * 2;
+        let index = if table_phases == phase_count {
+            *phase
+        } else {
+            *phase * table_phases / phase_count
+        };
+        let coeff_ptr = unsafe { phases.as_ptr().add(index * TAPS) };
+        let win_ptr = unsafe { history.as_ptr().add(base) };
+
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut tap = 0usize;
+        while tap < TAPS {
+            // SAFETY: `index * TAPS + tap + 8 <= phases.len()` and
+            // `base + (tap + 8) * 2 <= history.len()`.
+            unsafe {
+                let c0 = _mm_loadu_ps(coeff_ptr.add(tap));
+                let c0_lo = _mm_unpacklo_ps(c0, c0);
+                let c0_hi = _mm_unpackhi_ps(c0, c0);
+                let c0_dup = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(c0_lo), c0_hi);
+                let x0 = _mm256_loadu_ps(win_ptr.add(tap * 2));
+                acc0 = _mm256_fmadd_ps(x0, c0_dup, acc0);
+
+                let c1 = _mm_loadu_ps(coeff_ptr.add(tap + 4));
+                let c1_lo = _mm_unpacklo_ps(c1, c1);
+                let c1_hi = _mm_unpackhi_ps(c1, c1);
+                let c1_dup = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(c1_lo), c1_hi);
+                let x1 = _mm256_loadu_ps(win_ptr.add((tap + 4) * 2));
+                acc1 = _mm256_fmadd_ps(x1, c1_dup, acc1);
+            }
+            tap += 8;
+        }
+        let acc = _mm256_add_ps(acc0, acc1);
+        let sum4 = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
+        let sum2 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+        let mut pair = [0.0f32; 4];
+        unsafe { _mm_storeu_ps(pair.as_mut_ptr(), sum2) };
+        out.push(pair[0]);
+        out.push(pair[1]);
+
+        let advanced = *phase + step;
+        *cursor += advanced / phase_count;
+        *phase = advanced % phase_count;
+    }
+}
+
+/// General stereo polyphase FIR kernel for arbitrary rate ratios on aarch64
+/// (Apple Silicon 96/192 kHz, downsampling, etc.): processes 4 taps (8 stereo
+/// floats) per loop step with two independent NEON FMA accumulators.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn emit_stereo_neon(
+    phases: &[f32],
+    table_phases: usize,
+    step: usize,
+    phase_count: usize,
+    history: &[f32],
+    cursor: &mut usize,
+    phase: &mut usize,
+    out: &mut Vec<f32>,
+) {
+    use std::arch::aarch64::*;
+
+    const _: () = assert!(TAPS % 4 == 0);
+    let frames = history.len() / 2;
+    while *cursor + TAPS - CENTER <= frames {
+        let base = (*cursor - CENTER) * 2;
+        let index = if table_phases == phase_count {
+            *phase
+        } else {
+            *phase * table_phases / phase_count
+        };
+        let coeff_ptr = unsafe { phases.as_ptr().add(index * TAPS) };
+        let win_ptr = unsafe { history.as_ptr().add(base) };
+
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut tap = 0usize;
+        while tap < TAPS {
+            unsafe {
+                let c4 = vld1q_f32(coeff_ptr.add(tap));
+                let c_lo = vzip1q_f32(c4, c4);
+                let c_hi = vzip2q_f32(c4, c4);
+                let x_lo = vld1q_f32(win_ptr.add(tap * 2));
+                let x_hi = vld1q_f32(win_ptr.add(tap * 2 + 4));
+                acc0 = vfmaq_f32(acc0, x_lo, c_lo);
+                acc1 = vfmaq_f32(acc1, x_hi, c_hi);
+            }
+            tap += 4;
+        }
+        let sum4 = vaddq_f32(acc0, acc1);
+        let sum2 = vadd_f32(vget_low_f32(sum4), vget_high_f32(sum4));
+        out.push(vget_lane_f32::<0>(sum2));
+        out.push(vget_lane_f32::<1>(sum2));
+
+        let advanced = *phase + step;
+        *cursor += advanced / phase_count;
+        *phase = advanced % phase_count;
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -444,6 +615,148 @@ mod stereo_48k {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+mod stereo_48k {
+    use std::{arch::aarch64::*, sync::LazyLock};
+
+    use super::{CENTER, TAPS};
+
+    const STEP: usize = 147;
+    const PHASES: usize = 160;
+    const BATCH: usize = 16;
+
+    pub(super) struct Bank {
+        pub(super) phases: Vec<f32>,
+        tiles: Box<[Tile]>,
+    }
+
+    pub(super) static BANK: LazyLock<Bank> = LazyLock::new(|| {
+        let phases = super::build_bank(PHASES, 0.5); // exact cutoff for upsampling
+        // A batch advances the phase by a multiple of 16. Only ten starting
+        // phases need tiles, shared across streams (~83 KiB altogether).
+        let tiles = (0..PHASES)
+            .step_by(BATCH)
+            .map(|p| Tile::new(p, &phases))
+            .collect();
+        Bank { phases, tiles }
+    });
+
+    // Eight 128-bit NEON vectors cover 16 consecutive stereo outputs (2 frames
+    // per vector). When the second frame of a pair lags by one source frame,
+    // shift its coefficients by one tap so the inner loop loads consecutive
+    // input frames without gathers.
+    #[repr(C, align(16))]
+    struct Tile {
+        coeff: [[[f32; 4]; 8]; TAPS + 1],
+        offset: [usize; 8],
+        lag_mask: [[u32; 4]; 8],
+    }
+
+    impl Tile {
+        fn new(phase: usize, phases: &[f32]) -> Self {
+            let mut tile = Self {
+                coeff: [[[0.0; 4]; 8]; TAPS + 1],
+                offset: [0; 8],
+                lag_mask: [[0; 4]; 8],
+            };
+            for group in 0..8 {
+                let start = phase + group * 2 * STEP;
+                let base = start / PHASES;
+                tile.offset[group] = base * 2;
+                for frame in 0..2 {
+                    let position = start + frame * STEP;
+                    let lag = base + frame - position / PHASES;
+                    debug_assert!(lag <= 1);
+                    let lanes = frame * 2..frame * 2 + 2;
+                    tile.lag_mask[group][lanes.clone()].fill(if lag == 1 { u32::MAX } else { 0 });
+                    let index = position % PHASES * TAPS;
+                    for (tap, &coefficient) in phases[index..index + TAPS].iter().enumerate() {
+                        tile.coeff[tap + 1 - lag][group][lanes.clone()].fill(coefficient);
+                    }
+                }
+            }
+            tile
+        }
+    }
+
+    impl Bank {
+        #[target_feature(enable = "neon")]
+        pub(super) unsafe fn emit(
+            &self,
+            history: &[f32],
+            cursor: &mut usize,
+            phase: &mut usize,
+            out: &mut Vec<f32>,
+        ) {
+            let frames = history.len() / 2;
+            while *cursor + TAPS - CENTER <= frames {
+                let base = *cursor - CENTER;
+                let advance = if *phase % BATCH == 0 && frames - base >= TAPS + BATCH - 1 {
+                    let tile = &self.tiles[*phase / BATCH];
+                    out.reserve(BATCH * 2);
+                    // SAFETY: `frames - base >= TAPS + BATCH - 1` guarantees
+                    // every group's 2-frame load at tap `TAPS - 1` stays within
+                    // `history`, and `reserve` guarantees room for 8 4-float stores.
+                    unsafe {
+                        tile.write(
+                            history.as_ptr().add(base * 2),
+                            out.as_mut_ptr().add(out.len()),
+                        );
+                        out.set_len(out.len() + BATCH * 2);
+                    }
+                    STEP * BATCH
+                } else {
+                    let window = &history[base * 2..(base + TAPS) * 2];
+                    let index = *phase * TAPS;
+                    let mut pair = [0.0; 2];
+                    for (sample, &c) in
+                        window.chunks_exact(2).zip(&self.phases[index..index + TAPS])
+                    {
+                        pair[0] += sample[0] * c;
+                        pair[1] += sample[1] * c;
+                    }
+                    out.extend_from_slice(&pair);
+                    STEP
+                };
+                let advanced = *phase + advance;
+                *cursor += advanced / PHASES;
+                *phase = advanced % PHASES;
+            }
+        }
+    }
+
+    impl Tile {
+        #[target_feature(enable = "neon")]
+        unsafe fn write(&self, src: *const f32, dst: *mut f32) {
+            let zero = vdupq_n_f32(0.0);
+            let mut sum = [zero; 8];
+            let mut lag = [vdupq_n_u32(0); 8];
+            unsafe {
+                for group in 0..8 {
+                    lag[group] = vld1q_u32(self.lag_mask[group].as_ptr());
+                    let first = vld1_f32(src.add(self.offset[group]));
+                    let x = vcombine_f32(first, first);
+                    let c = vld1q_f32(self.coeff[0][group].as_ptr());
+                    sum[group] = vbslq_f32(lag[group], vmulq_f32(x, c), zero);
+                }
+                for tap in 0..TAPS - 1 {
+                    for (group, acc) in sum.iter_mut().enumerate() {
+                        let x = vld1q_f32(src.add(self.offset[group] + tap * 2));
+                        let c = vld1q_f32(self.coeff[tap + 1][group].as_ptr());
+                        *acc = vaddq_f32(*acc, vmulq_f32(x, c));
+                    }
+                }
+                for group in 0..8 {
+                    let x = vld1q_f32(src.add(self.offset[group] + (TAPS - 1) * 2));
+                    let c = vld1q_f32(self.coeff[TAPS][group].as_ptr());
+                    let last = vaddq_f32(sum[group], vmulq_f32(x, c));
+                    vst1q_f32(dst.add(group * 4), vbslq_f32(lag[group], sum[group], last));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,7 +768,7 @@ mod tests {
     /// Keep the original, general convolution as a separately selected oracle.
     fn scalar_48k() -> Resampler {
         let mut r = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).unwrap();
-        r.bank = FilterBank::Scalar(build_bank(160, 0.5));
+        r.bank = FilterBank::ScalarOracle(build_bank(160, 0.5));
         r
     }
 
@@ -526,6 +839,8 @@ mod tests {
         let mut actual = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).unwrap();
         #[cfg(target_arch = "x86_64")]
         assert_eq!(matches!(actual.bank, FilterBank::Stereo48k(_)), is_x86_feature_detected!("avx2"));
+        #[cfg(target_arch = "aarch64")]
+        assert!(matches!(actual.bank, FilterBank::Stereo48k(_)));
         let mut scalar = scalar_48k();
         let noise = stereo_noise(4_097);
         let mut impulses = vec![0.0; noise.len()];
@@ -728,8 +1043,8 @@ mod tests {
     fn every_phase_has_unity_gain() {
         let resampler = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).expect("rates differ");
         let phases = match &resampler.bank {
-            FilterBank::Scalar(phases) => phases,
-            #[cfg(target_arch = "x86_64")]
+            FilterBank::Scalar(phases) | FilterBank::ScalarOracle(phases) => phases,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             FilterBank::Stereo48k(bank) => &bank.phases,
         };
         for phase in 0..resampler.table_phases {
@@ -790,6 +1105,43 @@ mod tests {
                 frames <= expected && expected - frames <= lookahead,
                 "{rate} Hz produced {frames} frames in one second, expected \
                  {expected} less at most {lookahead:.0} frames of look-ahead"
+            );
+        }
+    }
+
+    #[test]
+    fn general_stereo_simd_matches_scalar_oracle_across_rates() {
+        let noise = stereo_noise(1_024);
+        for (input_rate, output_rate) in [
+            (44_100u32, 96_000u32),
+            (44_100, 192_000),
+            (48_000, 44_100),
+            (88_200, 96_000),
+        ] {
+            let mut simd = Resampler::new(input_rate, output_rate, CHANNELS).unwrap();
+            let mut oracle = Resampler::new(input_rate, output_rate, CHANNELS).unwrap();
+            let FilterBank::Scalar(phases) = &oracle.bank else {
+                panic!("expected general filter bank");
+            };
+            oracle.bank = FilterBank::ScalarOracle(phases.clone());
+
+            let (mut got, mut want) = (Vec::new(), Vec::new());
+            for chunk in noise.chunks(257 * 2) {
+                simd.process(chunk, &mut got);
+                oracle.process(chunk, &mut want);
+            }
+            simd.finish(&mut got);
+            oracle.finish(&mut want);
+
+            assert_eq!(got.len(), want.len());
+            let max_diff = got
+                .iter()
+                .zip(want.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-6,
+                "{input_rate}->{output_rate}: max SIMD/scalar diff {max_diff} exceeded 1e-6"
             );
         }
     }

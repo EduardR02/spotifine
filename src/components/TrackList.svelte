@@ -1176,7 +1176,7 @@
     <div
       bind:this={bodyEl}
       role="presentation"
-      style="overflow-anchor: none; position: relative"
+      style="overflow-anchor: none; position: relative; contain: size layout style"
       style:height="{tracks.length * ROW_H}px"
       onpointerdown={onBodyPointerDown}
       onfocusin={retainRowFocus}

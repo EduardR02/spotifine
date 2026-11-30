@@ -347,20 +347,16 @@
 
   .dx-controls-sentinel { height: 0; pointer-events: none; }
   .dx-controls {
-    position: sticky; top: var(--topbar-h); z-index: 15;
+    position: sticky; top: var(--topbar-h); z-index: 20;
     display: flex; align-items: center; justify-content: space-between;
     gap: var(--s4) var(--s5); flex-wrap: wrap;
     padding: var(--s3) 0;
     /* Same rule as the track-list head: no plate until it is covering
-       something, and then the same strip glass as the topbar it sticks
-       under. */
+       something; once stuck, .scroll-top-band extends behind it in one pass. */
     background: transparent;
-    transition: background-color var(--d2) var(--ease), box-shadow var(--d2) var(--ease);
+    transition: box-shadow var(--d2) var(--ease);
   }
   .dx-controls.stuck {
-    background: var(--tint-strip);
-    -webkit-backdrop-filter: var(--frost-strip);
-            backdrop-filter: var(--frost-strip);
     box-shadow: inset 0 -1px 0 var(--line-2);
   }
   /* `space-between` puts a lone item at flex-START on a wrapped line, so on a

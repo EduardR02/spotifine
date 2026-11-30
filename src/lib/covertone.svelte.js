@@ -337,7 +337,7 @@ function touchTone(key) {
     demander's identity seed; its successful sample is already memoized. */
 export function warmCoverTone(url) {
   if (!url || tones[url] || inflight.has(url) || warming.has(url)) return;
-  const sample = readHueOnce(url, coverUrl(url));
+  const sample = readHueOnce(url, coverUrl(url, 48));
   warming.set(url, sample);
   sample.then((found) => {
     if (found !== "mono" && !inflight.has(url)) {
@@ -348,7 +348,7 @@ export function warmCoverTone(url) {
 }
 
 function sampleFor(url) {
-  const read = () => readHueOnce(url, coverUrl(url));
+  const read = () => readHueOnce(url, coverUrl(url, 48));
   // Demand which arrived during a failed speculative read still gets its
   // own attempt, just like demand arriving after that failure.
   return (warming.get(url)?.catch(read) ?? read()).catch(() => null);

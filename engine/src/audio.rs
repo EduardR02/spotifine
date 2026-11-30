@@ -969,6 +969,18 @@ impl LiveSource {
         }
     }
 
+    #[inline]
+    fn discard_current_packet(&mut self, generation: u64) {
+        self.generation = generation;
+        // Advance to the end of the discarded packet so the next pop recycles
+        // its Vec<f32> back into the pool in one lock without freeing heap
+        // memory on the real-time thread.
+        self.packet.boundary_id = 0;
+        self.packet.timing = None;
+        self.packet.listening = None;
+        self.pos = self.packet.samples.len();
+    }
+
     fn render<T: cpal::Sample + cpal::FromSample<f32>>(
         &mut self,
         data: &mut [T],
@@ -980,28 +992,111 @@ impl LiveSource {
             data.fill(T::EQUILIBRIUM);
             return;
         }
-        let mut frames = data.chunks_exact_mut(channels);
-        while let Some(frame) = frames.next() {
+        if channels == 0 || data.is_empty() {
+            return;
+        }
+        let usable = (data.len() / channels) * channels;
+        let mut out = &mut data[..usable];
+
+        // If a caller previously consumed a half-frame via `Iterator::next()`,
+        // finish that single frame so the slice loop always runs on stereo
+        // frame boundaries.
+        if self.silence_remaining > 0 || !self.pos.is_multiple_of(NUM_CHANNELS as usize) {
+            let (first, rest) = out.split_at_mut(channels);
             let left = self.next().unwrap_or(0.0) * gain;
             if self.underrun {
-                // Do not lock an empty ring once per silent frame. The next
-                // native callback checks for newly produced audio.
-                frame.fill(T::EQUILIBRIUM);
-                for remaining in frames {
-                    remaining.fill(T::EQUILIBRIUM);
-                }
+                first.fill(T::EQUILIBRIUM);
+                rest.fill(T::EQUILIBRIUM);
                 self.silence_remaining = 0;
                 return;
             }
             let right = self.next().unwrap_or(0.0) * gain;
             if channels == 1 {
-                frame[0] = T::from_sample((left + right) * 0.5);
+                first[0] = T::from_sample((left + right) * 0.5);
             } else {
-                frame[0] = T::from_sample(left);
-                frame[1] = T::from_sample(right);
-                frame[2..].fill(T::EQUILIBRIUM);
+                first[0] = T::from_sample(left);
+                first[1] = T::from_sample(right);
+                first[2..].fill(T::EQUILIBRIUM);
             }
+            out = rest;
         }
+
+        // Check generation once per callback at frame alignment (instead of
+        // per sample) so the hot gain+copy loop stays tight and vectorizable.
+        let mut generation = self.ring.generation.load(Ordering::Acquire);
+        if generation != self.generation {
+            self.discard_current_packet(generation);
+        }
+
+        while !out.is_empty() {
+            while self.pos == self.packet.samples.len() {
+                // Release the consumed receipt before an empty pop can return
+                // early from render. Its Drop flushes frames without counting
+                // the underrun silence or retaining a finished packet until stop.
+                self.packet.listening = None;
+                // The loop pass is now heard; the waiting producer reports it.
+                self.ring
+                    .acknowledge_boundary(std::mem::take(&mut self.packet.boundary_id));
+                let returned = std::mem::take(&mut self.packet.samples);
+                match self.ring.pop_recycling(returned) {
+                    Some(packet) => {
+                        self.packet = packet;
+                        self.pos = 0;
+                        // Re-check generation once per packet pop.
+                        generation = self.ring.generation.load(Ordering::Acquire);
+                        if generation != self.generation {
+                            self.discard_current_packet(generation);
+                        }
+                    }
+                    None => {
+                        // Do not lock an empty ring once per silent frame. The
+                        // next native callback checks for newly produced audio.
+                        self.pos = 0;
+                        self.silence_remaining = 0;
+                        self.underrun = true;
+                        out.fill(T::EQUILIBRIUM);
+                        return;
+                    }
+                }
+            }
+
+            self.underrun = false;
+            let avail_frames = (self.packet.samples.len() - self.pos) / NUM_CHANNELS as usize;
+            if avail_frames == 0 {
+                self.pos = self.packet.samples.len();
+                continue;
+            }
+            let out_frames = out.len() / channels;
+            let frames = avail_frames.min(out_frames);
+            let src = &self.packet.samples[self.pos..self.pos + frames * NUM_CHANNELS as usize];
+            let (dst, rest) = out.split_at_mut(frames * channels);
+
+            if channels == NUM_CHANNELS as usize {
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = T::from_sample(s * gain);
+                }
+            } else if channels == 1 {
+                for (d, pair) in dst.iter_mut().zip(src.chunks_exact(NUM_CHANNELS as usize)) {
+                    *d = T::from_sample((pair[0] * gain + pair[1] * gain) * 0.5);
+                }
+            } else {
+                for (frame, pair) in dst
+                    .chunks_exact_mut(channels)
+                    .zip(src.chunks_exact(NUM_CHANNELS as usize))
+                {
+                    frame[0] = T::from_sample(pair[0] * gain);
+                    frame[1] = T::from_sample(pair[1] * gain);
+                    frame[2..].fill(T::EQUILIBRIUM);
+                }
+            }
+
+            self.pos += frames * NUM_CHANNELS as usize;
+            if let Some(listening) = self.packet.listening.as_mut() {
+                listening.frames += frames;
+            }
+            out = rest;
+        }
+
         if let Some(listening) = self.packet.listening.as_mut() {
             listening.flush();
         }
@@ -1022,19 +1117,11 @@ impl Iterator for LiveSource {
         }
 
         // Dropping buffered audio part-way through a frame would swap the
-        // channels, so only act on a stop once the frame is complete. The
-        // check costs one uncontended atomic load per sample.
+        // channels, so only act on a stop once the frame is complete.
         if self.pos % NUM_CHANNELS as usize == 0 {
             let generation = self.ring.generation.load(Ordering::Acquire);
             if generation != self.generation {
-                self.generation = generation;
-                // Advance to the end of the discarded packet so the loop below
-                // recycles its Vec<f32> back into the pool in one lock without
-                // freeing heap memory on the real-time thread.
-                self.packet.boundary_id = 0;
-                self.packet.timing = None;
-                self.packet.listening = None;
-                self.pos = self.packet.samples.len();
+                self.discard_current_packet(generation);
             }
         }
 
@@ -1260,7 +1347,8 @@ impl AudioProcessing {
 
     /// Shared by the real sink and device-free audio regression tests. Exact
     /// 1x/no edit returns the caller's (recycled) buffer untouched; processed
-    /// packets copy back into it so steady-state playback allocates nothing.
+    /// packets swap with the staging buffer so steady-state playback neither
+    /// allocates nor copies the rendered samples a second time.
     fn render_packet(
         &mut self,
         mut samples: Vec<f32>,
@@ -1295,11 +1383,10 @@ impl AudioProcessing {
                 None => (false, loop_to),
             }
         };
-        samples.clear();
         if use_resampler {
-            samples.extend_from_slice(resampler_scratch);
+            std::mem::swap(&mut samples, resampler_scratch);
         } else {
-            samples.extend_from_slice(pipeline_scratch);
+            std::mem::swap(&mut samples, pipeline_scratch);
         }
         (samples, loop_to)
     }
@@ -1692,9 +1779,16 @@ impl Sink for OutputSink {
         }
         Ok(())
     }
+    fn take_buffer(&mut self) -> Vec<f32> {
+        self.ring.take_recycled()
+    }
+
     fn write(&mut self, position: AudioPacketPosition, packet: AudioPacket, _converter: &mut Converter) -> SinkResult<()> {
         let revision = position.revision;
         if !current_decoder_revision(revision) {
+            if let AudioPacket::Samples(samples) = packet {
+                self.ring.recycle_from_producer(samples);
+            }
             return Ok(());
         }
         let ring_generation = self.ring.generation.load(Ordering::Acquire);
@@ -1743,11 +1837,11 @@ impl Sink for OutputSink {
             self.ready_revision = Some(revision);
             signal(AudioSignal::OutputReady { revision });
         }
-        // Converter::f64_to_f32 is a plain cast (no dithering); fill a recycled
-        // buffer directly so steady-state packets allocate nothing.
-        let mut samples_f32 = self.ring.take_recycled();
-        samples_f32.reserve(samples.len());
-        samples_f32.extend(samples.iter().map(|&sample| sample as f32));
+        // Packets arrive as native `f32` buffers recycled through `take_buffer`,
+        // so hand them directly into processing without copying or casting.
+        let samples_f32 = packet
+            .into_samples()
+            .expect("packet validated as Samples above");
 
         let processing = Arc::clone(&self.processing);
         let mut processing = processing.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1769,7 +1863,7 @@ impl Sink for OutputSink {
             }
             if !self.resampler_scratch.is_empty() {
                 let mut tail = self.ring.take_recycled();
-                tail.extend_from_slice(&self.resampler_scratch);
+                std::mem::swap(&mut tail, &mut self.resampler_scratch);
                 drop(processing);
                 self.queue(ring_generation, revision, tail, None, speed)?;
                 processing = self.processing.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2130,7 +2224,7 @@ mod tests {
         let _guard = customization_guard();
         configured(None, 1.0, 0, 1);
         let mut sink = open(cpal::default_host(), AudioFormat::F32);
-        let samples: Vec<f64> = (0..1024).map(|n| (n as f64 / 64.0).sin() * 0.25).collect();
+        let samples: Vec<f32> = (0..1024).map(|n| ((n as f64 / 64.0).sin() * 0.25) as f32).collect();
         sink.ring.pause_at(Instant::now());
         for (index, chunk) in samples.chunks(512).enumerate() {
             sink.write(packet_position(index as u64 * 256), AudioPacket::Samples(chunk.to_vec()), &mut Converter::new(None)).unwrap();
@@ -2147,7 +2241,7 @@ mod tests {
         sink.drain_deferred().unwrap();
         let mut expected = Vec::new();
         Resampler::new(SAMPLE_RATE, OUT_RATE, NUM_CHANNELS as u16).unwrap()
-            .process(&samples.iter().map(|sample| *sample as f32).collect::<Vec<_>>(), &mut expected);
+            .process(&samples, &mut expected);
         let mut source = LiveSource::new(Arc::clone(&sink.ring));
         let mut rendered = vec![0.0f32; expected.len()];
         source.render(&mut rendered, NUM_CHANNELS as usize, true, 1.0);

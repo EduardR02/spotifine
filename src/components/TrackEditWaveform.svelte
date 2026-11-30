@@ -1,6 +1,7 @@
 <script>
   import { formatExactTime } from "../lib/time.js";
   import { indexWaveform, traceWaveform } from "../lib/track-waveform.js";
+  import { frame } from "../lib/window-frame.svelte.js";
 
   let {
     durationMs,
@@ -276,7 +277,7 @@
   }
 
   function previewAnimationRunning() {
-    return previewActive && previewPlaying && typeof previewPositionReader === "function";
+    return previewActive && previewPlaying && !frame.minimized && typeof previewPositionReader === "function";
   }
 
   function applyPreviewFrame() {

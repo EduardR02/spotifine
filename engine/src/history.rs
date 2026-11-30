@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use spotifine_common::atomic::replace_file_atomically;
@@ -71,22 +71,32 @@ struct PersistedActive {
 
 struct ActivePlay {
     persisted: PersistedActive,
-    keys: SearchKeys,
+    keys: Option<SearchKeys>,
     playing_since: Option<Instant>,
 }
 
 impl ActivePlay {
     fn new(persisted: PersistedActive, playing_since: Option<Instant>) -> Self {
-        let keys = SearchKeys::of(&persisted.item);
-        Self { persisted, keys, playing_since }
+        Self {
+            persisted,
+            keys: None,
+            playing_since,
+        }
+    }
+
+    fn ensure_keys(&mut self) {
+        if self.keys.is_none() {
+            self.keys = Some(SearchKeys::of(&self.persisted.item));
+        }
     }
 }
 
-/// A row's title and artists, case-folded once when the row enters memory.
+/// A row's title and artists, case-folded lazily on the first filtered or
+/// name-ordered query.
 ///
-/// Search and the name orders compare these, so a query re-folds nothing: a
-/// keystroke in the history filter used to lowercase every title (and every
-/// artist the title did not match) in a fifty-thousand-row archive.
+/// Unfiltered chronological views (`Recent` / `Oldest`) never touch these keys,
+/// so deferring them skips 100k+ string allocations at startup while keeping
+/// subsequent search keystrokes allocation-free.
 struct SearchKeys {
     title: Box<str>,
     /// The artist names, folded and joined by [`ARTIST_SEPARATOR`] — a
@@ -119,17 +129,34 @@ impl SearchKeys {
     }
 }
 
-/// A finalized row together with its folded search keys.
+/// A finalized row together with its lazily folded search keys.
 struct ArchivedRow {
     item: HistoryItem,
-    keys: SearchKeys,
+    keys: Option<SearchKeys>,
 }
 
 impl ArchivedRow {
     fn new(item: HistoryItem) -> Self {
-        let keys = SearchKeys::of(&item);
-        Self { item, keys }
+        Self { item, keys: None }
     }
+
+    fn ensure_keys(&mut self) {
+        if self.keys.is_none() {
+            self.keys = Some(SearchKeys::of(&self.item));
+        }
+    }
+}
+
+enum LoadState {
+    /// Async load has not been started yet (will start on `start_loading` or
+    /// lazily on first read/clear).
+    Pending,
+    /// Async load is currently running on `spawn_blocking`.
+    Loading,
+    /// Archive loaded cleanly.
+    Ready,
+    /// Archive failed to load; store is strictly read-only.
+    Failed(String),
 }
 
 /// A position in the archive as an ordering sees it. The in-progress play is
@@ -169,8 +196,8 @@ struct CachedOrdering {
 /// playback event cannot replace the owner's record with a fresh empty one.
 pub struct ListeningHistory {
     root: PathBuf,
-    load_error: Option<String>,
     core: Arc<Mutex<HistoryCore>>,
+    load_done: Arc<Condvar>,
 }
 
 /// Pages the archive from any thread. The command loop hands one to a
@@ -178,13 +205,15 @@ pub struct ListeningHistory {
 /// whole archive never holds up transport or browse replies.
 #[derive(Clone)]
 pub struct HistoryReader {
-    load_error: Option<String>,
+    root: PathBuf,
     core: Arc<Mutex<HistoryCore>>,
+    load_done: Arc<Condvar>,
 }
 
 /// Playback state, the ordering cache, and the generation bookkeeping that
 /// keeps exactly one background writer draining to disk.
 struct HistoryCore {
+    load_state: LoadState,
     finalized: VecDeque<ArchivedRow>,
     active: Option<ActivePlay>,
     /// Rows already in `finalized` that the journal has not accepted yet.
@@ -328,7 +357,7 @@ fn play_qualifies(ms_played: u64, completed: bool, duration_ms: u32) -> bool {
 impl ListeningHistory {
     pub fn new(root: PathBuf) -> Self {
         if root.as_os_str().is_empty() {
-            return Self::from_parts(root, VecDeque::new(), None, false, None);
+            return Self::from_parts(root, VecDeque::new(), None, false, LoadState::Ready);
         }
 
         match load_archive(&root) {
@@ -337,12 +366,52 @@ impl ListeningHistory {
                 loaded.finalized,
                 loaded.active,
                 loaded.needs_rewrite,
-                None,
+                LoadState::Ready,
             ),
             Err(error) => {
                 eprintln!("listening history persistence disabled: {error}");
-                Self::from_parts(root, VecDeque::new(), None, false, Some(error))
+                Self::from_parts(root, VecDeque::new(), None, false, LoadState::Failed(error))
             }
+        }
+    }
+
+    /// Creates a store whose disk archive loads asynchronously once
+    /// [`Self::start_loading`] is called (after auth starts), avoiding any
+    /// synchronous 50k-row disk read on engine boot. Outside a Tokio runtime
+    /// (sync unit tests), loads synchronously so behavior stays deterministic.
+    pub fn new_deferred(root: PathBuf) -> Self {
+        if root.as_os_str().is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return Self::new(root);
+        }
+        Self::from_parts(root, VecDeque::new(), None, false, LoadState::Pending)
+    }
+
+    /// Kicks off the background `spawn_blocking` archive load if it has not
+    /// already started. Idempotent.
+    pub fn start_loading(&self) {
+        if self.root.as_os_str().is_empty() {
+            return;
+        }
+        let should_start = {
+            let mut core = self.lock_core();
+            if matches!(core.load_state, LoadState::Pending) {
+                core.load_state = LoadState::Loading;
+                true
+            } else {
+                false
+            }
+        };
+        if !should_start {
+            return;
+        }
+        let core = Arc::clone(&self.core);
+        let load_done = Arc::clone(&self.load_done);
+        let root = self.root.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(move || finish_async_load(core, load_done, root));
+            }
+            Err(_) => finish_async_load(core, load_done, root),
         }
     }
 
@@ -351,12 +420,12 @@ impl ListeningHistory {
         finalized: VecDeque<ArchivedRow>,
         active: Option<ActivePlay>,
         needs_rewrite: bool,
-        load_error: Option<String>,
+        load_state: LoadState,
     ) -> Self {
         let store = Self {
             root,
-            load_error,
             core: Arc::new(Mutex::new(HistoryCore {
+                load_state,
                 finalized,
                 active,
                 pending: VecDeque::new(),
@@ -369,6 +438,7 @@ impl ListeningHistory {
                 mutation: 0,
                 ordering: None,
             })),
+            load_done: Arc::new(Condvar::new()),
         };
         // A trimmed or replaced archive is only in memory until this lands.
         if needs_rewrite {
@@ -387,6 +457,9 @@ impl ListeningHistory {
 
         {
             let mut core = self.lock_core();
+            if matches!(core.load_state, LoadState::Failed(_)) {
+                return;
+            }
             core.retire_active(false);
             core.active = Some(ActivePlay::new(
                 PersistedActive {
@@ -490,12 +563,14 @@ impl ListeningHistory {
     /// A handle that pages this archive from another thread.
     pub fn reader(&self) -> HistoryReader {
         HistoryReader {
-            load_error: self.load_error.clone(),
+            root: self.root.clone(),
             core: Arc::clone(&self.core),
+            load_done: Arc::clone(&self.load_done),
         }
     }
 
     pub fn clear(&mut self) -> Result<(), String> {
+        ensure_loaded(&self.root, &self.core, &self.load_done);
         self.ensure_writable()?;
         if self.root.as_os_str().is_empty() {
             return Ok(());
@@ -515,13 +590,15 @@ impl ListeningHistory {
 }
 
 impl HistoryReader {
-    /// One filtered, ordered window of the archive.
+    /// One filtered, ordered window of the archive. Holds until the background
+    /// startup load finishes if it is still in flight.
     pub fn page(&self, request: &HistoryQuery) -> Result<HistoryPage, String> {
-        if let Some(error) = &self.load_error {
+        ensure_loaded(&self.root, &self.core, &self.load_done);
+        let mut core = lock_history_core(&self.core);
+        if let LoadState::Failed(error) = &core.load_state {
             return Err(format!("listening history is read-only: {error}"));
         }
 
-        let mut core = lock_history_core(&self.core);
         let active_qualified = core.active_qualified();
         let recorded = core.finalized.len() + usize::from(active_qualified);
         let needle = request.query.trim().to_lowercase();
@@ -573,7 +650,8 @@ impl HistoryReader {
 
 impl ListeningHistory {
     fn writable(&self) -> bool {
-        if let Some(error) = &self.load_error {
+        let core = self.lock_core();
+        if let LoadState::Failed(error) = &core.load_state {
             eprintln!("listening history mutation rejected: {error}");
             false
         } else {
@@ -582,9 +660,10 @@ impl ListeningHistory {
     }
 
     fn ensure_writable(&self) -> Result<(), String> {
-        match &self.load_error {
-            Some(error) => Err(format!("listening history is read-only: {error}")),
-            None => Ok(()),
+        let core = self.lock_core();
+        match &core.load_state {
+            LoadState::Failed(error) => Err(format!("listening history is read-only: {error}")),
+            _ => Ok(()),
         }
     }
 
@@ -599,11 +678,21 @@ impl ListeningHistory {
     /// deterministic. `written_generation` advances on success only, so a
     /// failed write is retried by the next playback event.
     fn persist(&self) {
-        if self.root.as_os_str().is_empty() || self.load_error.is_some() {
+        if self.root.as_os_str().is_empty() {
             return;
         }
         let start_worker = {
             let mut core = self.lock_core();
+            match &core.load_state {
+                LoadState::Failed(_) => return,
+                // Buffer the dirty generation until async startup load merges
+                // the disk archive and kicks off persistence itself.
+                LoadState::Pending | LoadState::Loading => {
+                    core.requested_generation = core.requested_generation.wrapping_add(1).max(1);
+                    return;
+                }
+                LoadState::Ready => {}
+            }
             core.requested_generation = core.requested_generation.wrapping_add(1).max(1);
             let start_worker = !core.worker_running;
             core.worker_running = true;
@@ -677,18 +766,34 @@ fn ensure_ordering(
         return;
     }
 
-    // Every row carries its folded keys (see [`SearchKeys`]), so a rebuild
-    // allocates nothing per row: the filter and the comparator only read
-    // strings folded when the row entered memory.
+    // Fold search keys lazily on the first filtered or name-ordered query.
+    // Subsequent keystrokes reuse the cached keys without per-row allocation.
+    if let Some(active) = core.active.as_mut() {
+        active.ensure_keys();
+    }
+    for row in &mut core.finalized {
+        row.ensure_keys();
+    }
+
     let slots = {
         let core = &*core;
         let active = core
             .active
             .as_ref()
             .filter(|_| active_qualified)
-            .map(|active| (Slot::Active, &active.keys, active.persisted.item.row.started_at));
+            .map(|active| {
+                (
+                    Slot::Active,
+                    active.keys.as_ref().expect("active keys populated above"),
+                    active.persisted.item.row.started_at,
+                )
+            });
         let rows = core.finalized.iter().enumerate().map(|(index, row)| {
-            (Slot::Finalized(index as u32), &row.keys, row.item.row.started_at)
+            (
+                Slot::Finalized(index as u32),
+                row.keys.as_ref().expect("row keys populated above"),
+                row.item.row.started_at,
+            )
         });
         // The scan walks oldest-first with the in-progress row ahead of it.
         let matching = active
@@ -732,6 +837,100 @@ fn ensure_ordering(
         active_qualified,
         slots,
     });
+}
+
+/// Ensures the disk archive has finished loading, either running it inline if
+/// `start_loading` was never called or waiting on the in-flight blocking task.
+fn ensure_loaded(root: &Path, core: &Arc<Mutex<HistoryCore>>, load_done: &Arc<Condvar>) {
+    let run_inline = {
+        let mut guard = lock_history_core(core);
+        match guard.load_state {
+            LoadState::Ready | LoadState::Failed(_) => return,
+            LoadState::Pending => {
+                guard.load_state = LoadState::Loading;
+                true
+            }
+            LoadState::Loading => {
+                let _guard = load_done
+                    .wait_while(guard, |c| matches!(c.load_state, LoadState::Loading))
+                    .unwrap_or_else(PoisonError::into_inner);
+                return;
+            }
+        }
+    };
+    if run_inline {
+        finish_async_load(Arc::clone(core), Arc::clone(load_done), root.to_path_buf());
+    }
+}
+
+/// Runs on a blocking thread to load the archive, merge any plays buffered
+/// while boot was in flight, wake waiting readers, and flush buffered writes.
+fn finish_async_load(core: Arc<Mutex<HistoryCore>>, load_done: Arc<Condvar>, root: PathBuf) {
+    let loaded = load_archive(&root);
+    let drain_now = {
+        let mut guard = lock_history_core(&core);
+        match loaded {
+            Ok(mut loaded) => {
+                let buffered_finalized = std::mem::take(&mut guard.finalized);
+                let buffered_active = guard.active.take();
+                let buffered_pending = std::mem::take(&mut guard.pending);
+
+                let mut merged_pending = VecDeque::new();
+                // If playback already started or finalized while the archive
+                // was loading, retire any recovered prior-run sidecar ahead of
+                // the new session's plays.
+                if buffered_active.is_some() || !buffered_finalized.is_empty() {
+                    if let Some(recovered) = loaded.active.take() {
+                        let item = recovered.persisted.item;
+                        if play_qualifies(
+                            item.row.ms_played,
+                            item.row.completed,
+                            recovered.persisted.duration_ms,
+                        ) {
+                            merged_pending.push_back(item.clone());
+                            loaded.finalized.push_back(ArchivedRow::new(item));
+                        }
+                    }
+                    guard.active = buffered_active;
+                } else {
+                    guard.active = loaded.active;
+                }
+
+                loaded.finalized.extend(buffered_finalized);
+                guard.finalized = loaded.finalized;
+                merged_pending.extend(buffered_pending);
+                guard.pending = merged_pending;
+
+                if loaded.needs_rewrite {
+                    guard.rewrite_requested = guard.rewrite_requested.wrapping_add(1);
+                    guard.requested_generation = guard.requested_generation.wrapping_add(1).max(1);
+                }
+                guard.enforce_bound();
+                guard.invalidate();
+                guard.load_state = LoadState::Ready;
+
+                let needs_drain = guard.requested_generation > guard.attempted_generation
+                    && !guard.worker_running;
+                if needs_drain {
+                    guard.worker_running = true;
+                }
+                needs_drain
+            }
+            Err(error) => {
+                eprintln!("listening history persistence disabled: {error}");
+                guard.finalized.clear();
+                guard.active = None;
+                guard.pending.clear();
+                guard.invalidate();
+                guard.load_state = LoadState::Failed(error);
+                false
+            }
+        }
+    };
+    load_done.notify_all();
+    if drain_now {
+        drain_persistence(core, root);
+    }
 }
 
 /// Lock recovery: every history field update is one uninterruptible step
@@ -874,30 +1073,63 @@ enum JournalFormat {
     V1,
 }
 
-/// A journal line on the way in.
+/// Flat shadow of a journal line on the way in: identical JSON format to
+/// `JournalLine` / `HistoryItem` without nested `#[serde(flatten)]`, avoiding
+/// two `serde::Content` heap trees per line during startup load.
 #[derive(Deserialize)]
-struct JournalLine {
-    /// Never read in Rust: deserializing it *is* the check, and a line that
-    /// carries no tag of ours cannot produce one of these.
-    #[allow(dead_code)]
-    format: JournalFormat,
-    #[serde(flatten)]
-    item: HistoryItem,
+struct FlatJournalLine {
+    #[serde(default)]
+    format: Option<JournalFormat>,
+    #[serde(default)]
+    track_id: String,
+    #[serde(default)]
+    started_at: i64,
+    #[serde(default)]
+    ms_played: u64,
+    #[serde(default)]
+    completed: bool,
+    #[serde(default)]
+    context: String,
+    #[serde(default)]
+    track: TrackRef,
 }
 
-/// A journal line on the way out. Separate from [`JournalLine`] only so a row
-/// can be tagged without being cloned.
+impl FlatJournalLine {
+    fn into_item(self) -> HistoryItem {
+        HistoryItem {
+            row: HistoryRow {
+                track_id: self.track_id,
+                started_at: self.started_at,
+                ms_played: self.ms_played,
+                completed: self.completed,
+                context: self.context,
+            },
+            track: self.track,
+        }
+    }
+}
+
+/// Flat shadow of a tagged journal line on the way out (zero `#[serde(flatten)]`).
 #[derive(Serialize)]
-struct TaggedRow<'a> {
+struct FlatTaggedRow<'a> {
     format: JournalFormat,
-    #[serde(flatten)]
-    item: &'a HistoryItem,
+    track_id: &'a str,
+    started_at: i64,
+    ms_played: u64,
+    completed: bool,
+    context: &'a str,
+    track: &'a TrackRef,
 }
 
 fn write_line(bytes: &mut Vec<u8>, item: &HistoryItem) -> Result<(), String> {
-    let line = TaggedRow {
+    let line = FlatTaggedRow {
         format: JournalFormat::V1,
-        item,
+        track_id: &item.row.track_id,
+        started_at: item.row.started_at,
+        ms_played: item.row.ms_played,
+        completed: item.row.completed,
+        context: &item.row.context,
+        track: &item.track,
     };
     serde_json::to_writer(&mut *bytes, &line)
         .map_err(|error| format!("could not serialize a history row: {error}"))?;
@@ -1101,23 +1333,19 @@ fn parse_journal(path: &Path, bytes: &[u8]) -> Result<Journal, String> {
 
 /// Whether one line is evidence that this journal is ours.
 fn line_is_ours(line: &[u8]) -> bool {
-    if serde_json::from_slice::<JournalLine>(line).is_ok() {
-        return true;
+    match serde_json::from_slice::<FlatJournalLine>(line) {
+        Ok(parsed) if parsed.format.is_some() => true,
+        // A tag can only mark lines written from the day it shipped, so a journal
+        // an earlier build of this engine wrote carries none. Those rows are still
+        // recognisably ours: a row carries the track it is a row *of*, and the two
+        // ids agree — which is precisely what the prototype's rows never had.
+        Ok(parsed) => validate_item(&parsed.into_item()).is_ok(),
+        Err(_) => false,
     }
-    // A tag can only mark lines written from the day it shipped, so a journal
-    // an earlier build of this engine wrote carries none. Those rows are still
-    // recognisably ours: a row carries the track it is a row *of*, and the two
-    // ids agree — which is precisely what the prototype's rows never had.
-    serde_json::from_slice::<HistoryItem>(line).is_ok_and(|item| validate_item(&item).is_ok())
 }
 
 fn parse_line(line: &[u8]) -> Result<HistoryItem, serde_json::Error> {
-    match serde_json::from_slice::<JournalLine>(line) {
-        Ok(line) => Ok(line.item),
-        // Untagged, from an earlier build of ours. `validate_item` in the
-        // caller is what still rejects a row no build of ours wrote.
-        Err(_) => serde_json::from_slice::<HistoryItem>(line),
-    }
+    serde_json::from_slice::<FlatJournalLine>(line).map(FlatJournalLine::into_item)
 }
 
 fn validate_item(item: &HistoryItem) -> Result<(), String> {

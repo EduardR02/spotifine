@@ -489,15 +489,22 @@ export class PlaylistRowQueue {
       this.#held.queue_revision === playback.queue_revision;
   }
 
-  async play(index) {
+  async play(index, options = undefined) {
     if (this.epoch !== sessionEpoch() || !this.rows[index]) return false;
     const choice = beginPlayback();
     const session = dataReadGeneration;
     const output = playback.output_device_id;
+    const automaticStart = Boolean(options?.automaticStart);
     const edits = queueEditGeneration, playing = playingRequestGeneration, seek = seekRequestGeneration;
     const ownsChoice = () => choice === lazyQueue.generation && this.epoch === sessionEpoch() &&
       session === dataReadGeneration && output === playback.output_device_id;
-    const send = (selection) => invoke("play_playlist_row", { selection, index, context: this.context });
+    const send = (selection) =>
+      invoke("play_playlist_row", {
+        selection,
+        index,
+        context: this.context,
+        ...(automaticStart ? { automaticStart: true } : {}),
+      });
     let answer;
     // The state event may lag the install reply. Only the engine decides
     // whether its issued receipt still names this installation and revision.
@@ -688,7 +695,7 @@ function presentationShows(name, id) {
    progress bar costs one number assignment instead of re-parsing the whole
    queue and rebuilding its Svelte proxies once a second. */
 
-const playhead = $state({ base_ms: 0, at: 0, now: 0 });
+const playhead = $state({ base_ms: 0, at: 0, now: 0, epoch: 0, heartbeat: 0, visible: true });
 let playheadTimer = null;
 /* Whether anyone can see the playhead: false while the window is minimized or
    its document hidden. App.svelte owns the signal, because WebView2 can keep a
@@ -696,70 +703,121 @@ let playheadTimer = null;
    otherwise (window-frame.svelte.js). */
 let playheadSeen = true;
 
-function startPlayheadTicker() {
-  if (playheadTimer !== null) return;
-  playhead.now = performance.now();
-  playheadTimer = setInterval(() => {
+function effectivePlaybackSpeed() {
+  const speed = Number(playback.audible_playback_speed);
+  return Number.isFinite(speed) && speed > 0 ? speed : 1;
+}
+
+function projectPositionAt(now) {
+  const speed = effectivePlaybackSpeed();
+  const elapsed = playback.playing && !playback.buffering ? Math.max(0, now - playhead.at) * speed : 0;
+  const projected = playhead.base_ms + elapsed;
+  return playback.duration_ms > 0
+    ? Math.min(projected, playback.duration_ms)
+    : projected;
+}
+
+function schedulePlayheadTick() {
+  if (!playheadSeen || !playback.playing || playback.buffering) {
+    stopPlayheadTicker();
+    return;
+  }
+  const now = performance.now();
+  const pos = projectPositionAt(now);
+  if (playback.duration_ms > 0 && pos >= playback.duration_ms) {
+    stopPlayheadTicker();
+    return;
+  }
+  const speed = effectivePlaybackSpeed();
+  const remainder = pos % 1000;
+  const mediaUntilNextSecond = remainder === 0 ? 1000 : 1000 - remainder;
+  const delay = Math.max(16, Math.ceil(mediaUntilNextSecond / speed) + 2);
+  playheadTimer = setTimeout(() => {
+    playheadTimer = null;
     playhead.now = performance.now();
-  }, 250);
+    schedulePlayheadTick();
+  }, delay);
+}
+
+function startPlayheadTicker(reschedule = false) {
+  if (playheadTimer !== null) {
+    if (!reschedule) return;
+    clearTimeout(playheadTimer);
+    playheadTimer = null;
+  }
+  playhead.now = performance.now();
+  schedulePlayheadTick();
 }
 
 function stopPlayheadTicker() {
   if (playheadTimer === null) return;
-  clearInterval(playheadTimer);
+  clearTimeout(playheadTimer);
   playheadTimer = null;
 }
 
 /** Reads the store rather than a caller's requested target: the ticker follows
     playback as a whole, so a play request that arrives while the engine is
-    still loading cannot leave a 4 Hz invalidation running over a playhead that
-    has nothing to advance from. Nor over one nobody can see. */
-function syncPlayheadTicker() {
-  if (playheadSeen && playback.playing && !playback.buffering) startPlayheadTicker();
+    still loading cannot leave a timer running over a playhead that has nothing
+    to advance from. Nor over one nobody can see. */
+function syncPlayheadTicker(reschedule = false) {
+  if (playheadSeen && playback.playing && !playback.buffering) startPlayheadTicker(reschedule);
   else stopPlayheadTicker();
 }
 
 /**
- * Stops the 4 Hz invalidation while the playhead cannot be seen and starts it
- * again when it can.
+ * Stops the 1 Hz whole-second clock while the playhead cannot be seen and
+ * starts it again when it can.
  *
  * Nothing is lost in between: the projection runs off the monotonic clock, not
- * off the tick, so `positionMs()` is exact at any moment. Coming back, the
- * playhead is re-anchored at that projected position before anything renders,
- * so the first frame shows the time it is now rather than the one the window
- * was hidden at — the tick alone would leave that stale time up for a quarter
- * of a second. A resync the shell sends on restore, a `position` or a full
- * `state`, then lands on a fresh anchor whichever order the two arrive in.
+ * off the tick, so `currentPositionMs()` is exact at any moment. Coming back,
+ * the playhead is re-anchored at that projected position before anything
+ * renders, so the first frame shows the time it is now rather than the one the
+ * window was hidden at.
  */
 export function setPlayheadVisible(visible) {
   const seen = !!visible;
   if (seen === playheadSeen) return;
   playheadSeen = seen;
-  if (seen) anchorPlayhead(positionMs());
-  syncPlayheadTicker();
+  playhead.visible = seen;
+  if (seen) anchorPlayhead(currentPositionMs());
+  syncPlayheadTicker(true);
+}
+
+export function playheadVisible() {
+  return playhead.visible;
+}
+
+export function playheadEpoch() {
+  return playhead.epoch;
+}
+
+export function playheadHeartbeat() {
+  return playhead.heartbeat;
 }
 
 /** Pins the playhead to `ms` as of right now; projection restarts from here. */
-function anchorPlayhead(ms) {
+function anchorPlayhead(ms, { heartbeat = false } = {}) {
   const t = performance.now();
   playhead.base_ms = ms;
   playhead.at = t;
   playhead.now = t;
+  playhead.heartbeat += 1;
+  if (!heartbeat) playhead.epoch += 1;
 }
 
-/** The playhead in ms, projected forward from the last engine sync. */
+/** Exact projected playhead in ms without subscribing to the 1 Hz clock tick. */
+export function currentPositionMs() {
+  return projectPositionAt(performance.now());
+}
+
+/** The playhead in ms, projected forward from the last engine sync and
+    invalidated at whole-second boundaries while visible and playing. */
 export function positionMs() {
-  // Keep the 250 ms ticker as a reactive invalidation source for ordinary
-  // progress UI, but use the monotonic clock directly for callers that sample
-  // the projection at display refresh cadence (the editor preview marker).
+  // Keep the 1 Hz whole-second timer as a reactive invalidation source for
+  // elapsed clock and a11y readouts, while still reading the monotonic clock
+  // directly for callers that sample at display refresh cadence.
   const now = Math.max(playhead.now, performance.now());
-  const speed = Number(playback.audible_playback_speed);
-  const playbackSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1;
-  const elapsed = playback.playing && !playback.buffering ? Math.max(0, now - playhead.at) * playbackSpeed : 0;
-  const projected = playhead.base_ms + elapsed;
-  return playback.duration_ms > 0
-    ? Math.min(projected, playback.duration_ms)
-    : projected;
+  return projectPositionAt(now);
 }
 
 /**
@@ -809,8 +867,15 @@ export function applyPlayback(payload) {
     !("position_ms" in payload) &&
     "audible_playback_speed" in payload &&
     payload.audible_playback_speed !== playback.audible_playback_speed
-      ? positionMs()
+      ? currentPositionMs()
       : null;
+  const clockBoundaryChanged =
+    ("playing" in payload && payload.playing !== playback.playing) ||
+    ("buffering" in payload && payload.buffering !== playback.buffering) ||
+    ("audible_playback_speed" in payload && payload.audible_playback_speed !== playback.audible_playback_speed) ||
+    ("duration_ms" in payload && payload.duration_ms !== playback.duration_ms) ||
+    ("current_uri" in payload && payload.current_uri !== playback.current_uri) ||
+    ("current_index" in payload && payload.current_index !== playback.current_index);
   if ("playing" in payload) playingAuthorityGeneration += 1;
   if ("volume" in payload) {
     volumeAuthorityGeneration += 1;
@@ -849,12 +914,13 @@ export function applyPlayback(payload) {
     // Event wiring already protects it from overwriting a newer session.
     session.username = payload.username;
   }
-  if ("position_ms" in payload) anchorPlayhead(payload.position_ms);
+  const anchored = "position_ms" in payload || rateBoundaryPosition !== null;
+  if ("position_ms" in payload) anchorPlayhead(payload.position_ms, { heartbeat: !clockBoundaryChanged });
   else if (rateBoundaryPosition !== null) anchorPlayhead(rateBoundaryPosition);
   /* Unconditional, not "only when the advancing flag changed": a payload that
      reports no change then repairs any ticker that drifted, at the price of a
      null check, and no caller has to remember the `buffering` term. */
-  syncPlayheadTicker();
+  syncPlayheadTicker(anchored || clockBoundaryChanged);
   if (!queueHeld) {
     // Queue rows remain authoritative when a new generation is adopted.
     playback.queue = incomingQueue;
@@ -2771,9 +2837,26 @@ export function clearCache(kind) {
   return pending;
 }
 
-/** The image request itself fetches and caches missing artwork. */
-export function coverUrl(url) {
-  return url ? convertFileSrc(url, "cover") : "";
+/** True when `src` is served by the Tauri custom `cover` protocol. */
+export function isCoverProtocolUrl(src) {
+  return typeof src === "string" && (
+    src.startsWith("http://cover.localhost/")
+    || src.startsWith("https://cover.localhost/")
+    || src.startsWith("cover://")
+  );
+}
+
+/** The image request itself fetches and caches missing artwork. When a display
+    size is given for a cover-protocol URL, request the matching fixed
+    thumbnail bucket (`w=96` for <=48px icons, `w=320` for <=160px tiles) so
+    small rows never decode full 640px JPEGs and share Blink's MemoryCache. */
+export function coverUrl(url, size = 0) {
+  if (!url) return "";
+  const converted = convertFileSrc(url, "cover");
+  if (!(size > 0) || !isCoverProtocolUrl(converted)) return converted;
+  const bucket = size <= 48 ? 96 : size <= 160 ? 320 : 0;
+  if (!bucket) return converted;
+  return `${converted}${converted.includes("?") ? "&" : "?"}w=${bucket}`;
 }
 
 /* ---------------- Commands (exact contract names) ---------------- */
@@ -2806,20 +2889,20 @@ let playbackSpeedRequestGeneration = 0;
  */
 function requestPlaying(target) {
   const previous = playback.playing;
-  const at = positionMs();
+  const at = currentPositionMs();
   const generation = ++playingRequestGeneration;
   const authority = playingAuthorityGeneration;
   seekAuthorityGeneration += 1;
   playback.playing = target;
   anchorPlayhead(at);
-  syncPlayheadTicker();
+  syncPlayheadTicker(true);
   // Only the newest press, and only while no engine state has answered it.
   const rollback = () => {
     if (generation !== playingRequestGeneration || authority !== playingAuthorityGeneration) return;
-    const rollbackAt = positionMs();
+    const rollbackAt = currentPositionMs();
     playback.playing = previous;
     anchorPlayhead(rollbackAt);
-    syncPlayheadTicker();
+    syncPlayheadTicker(true);
   };
   const command = target ? "play" : "pause";
   // A start that has already given way to a newer choice is not pending.
@@ -2935,16 +3018,18 @@ export const api = {
     const target = Math.max(0, Math.round(ms));
     const generation = ++seekRequestGeneration;
     const authority = seekAuthorityGeneration;
-    const previousPosition = positionMs();
+    const previousPosition = currentPositionMs();
     // Anchor optimistically: without this the knob snaps back to the last
     // engine sync until the next heartbeat lands, then jumps forward again.
     // Seeking never changes `playing`; the engine preserves this intent on
     // both the paused and playing paths.
     anchorPlayhead(target);
+    syncPlayheadTicker(true);
     return invoke("seek", { positionMs: target }).catch((error) => {
       // A seek owns only its projection, not play/pause or a newer engine sync.
       if (generation === seekRequestGeneration && authority === seekAuthorityGeneration) {
         anchorPlayhead(previousPosition);
+        syncPlayheadTicker(true);
       }
       throw error;
     });
@@ -3417,7 +3502,8 @@ export async function initEvents() {
         positionEvents += 1;
         seekAuthorityGeneration += 1;
         playback.position_ms = Math.max(0, Math.round(position));
-        anchorPlayhead(playback.position_ms);
+        anchorPlayhead(playback.position_ms, { heartbeat: true });
+        syncPlayheadTicker(true);
       },
     ],
     ["playlist", handlePlaylistRefresh],

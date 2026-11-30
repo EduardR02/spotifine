@@ -30,6 +30,9 @@ pub trait Sink {
     fn stop(&mut self) -> SinkResult<()> {
         Ok(())
     }
+    fn take_buffer(&mut self) -> Vec<f32> {
+        Vec::new()
+    }
     fn write(&mut self, position: AudioPacketPosition, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()>;
 }
 
@@ -52,25 +55,25 @@ macro_rules! sink_as_bytes {
             use zerocopy::IntoBytes;
             match packet {
                 AudioPacket::Samples(samples) => match self.format {
-                    AudioFormat::F64 => self.write_bytes(samples.as_bytes()),
-                    AudioFormat::F32 => {
-                        let samples_f32: &[f32] = &converter.f64_to_f32(&samples);
-                        self.write_bytes(samples_f32.as_bytes())
+                    AudioFormat::F64 => {
+                        let samples_f64: &[f64] = &converter.f32_to_f64(&samples);
+                        self.write_bytes(samples_f64.as_bytes())
                     }
+                    AudioFormat::F32 => self.write_bytes(samples.as_bytes()),
                     AudioFormat::S32 => {
-                        let samples_s32: &[i32] = &converter.f64_to_s32(&samples);
+                        let samples_s32: &[i32] = &converter.f32_to_s32(&samples);
                         self.write_bytes(samples_s32.as_bytes())
                     }
                     AudioFormat::S24 => {
-                        let samples_s24: &[i32] = &converter.f64_to_s24(&samples);
+                        let samples_s24: &[i32] = &converter.f32_to_s24(&samples);
                         self.write_bytes(samples_s24.as_bytes())
                     }
                     AudioFormat::S24_3 => {
-                        let samples_s24_3: &[i24] = &converter.f64_to_s24_3(&samples);
+                        let samples_s24_3: &[i24] = &converter.f32_to_s24_3(&samples);
                         self.write_bytes(samples_s24_3.as_bytes())
                     }
                     AudioFormat::S16 => {
-                        let samples_s16: &[i16] = &converter.f64_to_s16(&samples);
+                        let samples_s16: &[i16] = &converter.f32_to_s16(&samples);
                         self.write_bytes(samples_s16.as_bytes())
                     }
                 },

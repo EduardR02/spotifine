@@ -602,7 +602,11 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
           backdrop-filter: var(--frost-plate);
   box-shadow: 0 2px 10px -2px rgba(0, 0, 0, 0.3);
 }
-:is(.glass-chrome, .glass-pane, .glass-overlay, .glass-card, .glass-plate)::before {
+/* Small and transient surfaces keep the single ::before ring; the three
+   persistent planes (.glass-chrome, .glass-pane) decompose their rim into
+   four thin perimeter strips (.glass-rim, GlassRim.svelte) so nothing sits
+   over the scrolling interior with a full-plane mask-composite RenderPass. */
+:is(.glass-overlay, .glass-card, .glass-plate)::before {
   content: ""; position: absolute; inset: 0; z-index: 60;
   border-radius: inherit; padding: var(--rim-w);
   /* The glint at the top-left corner, the corner the light leaves by, the
@@ -623,6 +627,93 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
   -webkit-mask-composite: xor;
           mask-composite: exclude;
   pointer-events: none;
+}
+.glass-rim {
+  position: absolute; z-index: 60; pointer-events: none;
+}
+.glass-rim.t, .glass-rim.b {
+  left: 0; right: 0; height: var(--r-panel);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+          mask-composite: exclude;
+}
+.glass-rim.t {
+  top: 0;
+  border-radius: var(--r-panel) var(--r-panel) 0 0;
+  padding: var(--rim-w) var(--rim-w) 0;
+  background:
+    radial-gradient(150px 96px at 0 0,
+      rgb(255 255 255 / calc(0.3 * var(--rim-k))), rgb(255 255 255 / 0)),
+    linear-gradient(180deg,
+      rgb(255 255 255 / calc(0.27 * var(--rim-k))),
+      rgb(255 255 255 / calc(0.1 * var(--rim-k))) 26px,
+      rgb(255 255 255 / calc(0.04 * var(--rim-k))) 104px);
+}
+.glass-rim.b {
+  bottom: 0;
+  border-radius: 0 0 var(--r-panel) var(--r-panel);
+  padding: 0 var(--rim-w) var(--rim-w);
+  background:
+    radial-gradient(130px 84px at 100% 100%,
+      rgb(255 255 255 / calc(0.13 * var(--rim-k))), rgb(255 255 255 / 0)),
+    linear-gradient(0deg,
+      rgb(255 255 255 / calc(0.085 * var(--rim-k))), rgb(255 255 255 / 0) 22px),
+    rgb(255 255 255 / calc(0.04 * var(--rim-k)));
+}
+/* The player bar is 84px tall — shorter than the 96px/104px top gradients —
+   so its top/bottom strips carry the exact shifted stops for seamless joins. */
+.player > .glass-rim.t {
+  background:
+    radial-gradient(150px 96px at 0 0,
+      rgb(255 255 255 / calc(0.3 * var(--rim-k))), rgb(255 255 255 / 0)),
+    radial-gradient(130px 84px at 100% var(--player-h),
+      rgb(255 255 255 / calc(0.13 * var(--rim-k))), rgb(255 255 255 / 0)),
+    linear-gradient(180deg,
+      rgb(255 255 255 / calc(0.27 * var(--rim-k))),
+      rgb(255 255 255 / calc(0.1 * var(--rim-k))) 26px,
+      rgb(255 255 255 / calc(0.04 * var(--rim-k))) 104px);
+}
+.player > .glass-rim.b {
+  background:
+    radial-gradient(150px 96px at 0 calc(var(--r-panel) - var(--player-h)),
+      rgb(255 255 255 / calc(0.3 * var(--rim-k))), rgb(255 255 255 / 0)),
+    radial-gradient(130px 84px at 100% 100%,
+      rgb(255 255 255 / calc(0.13 * var(--rim-k))), rgb(255 255 255 / 0)),
+    linear-gradient(0deg,
+      rgb(255 255 255 / calc(0.085 * var(--rim-k))), rgb(255 255 255 / 0) 22px),
+    linear-gradient(180deg,
+      rgb(255 255 255 / calc(0.27 * var(--rim-k))) calc(var(--r-panel) - var(--player-h)),
+      rgb(255 255 255 / calc(0.1 * var(--rim-k))) calc(26px + var(--r-panel) - var(--player-h)),
+      rgb(255 255 255 / calc(0.04 * var(--rim-k))) calc(104px + var(--r-panel) - var(--player-h)));
+}
+.glass-rim.l, .glass-rim.r {
+  top: var(--r-panel); bottom: var(--r-panel); width: var(--rim-w);
+}
+.glass-rim.l {
+  left: 0;
+  background:
+    radial-gradient(150px 96px at 0 calc(var(--r-panel) * -1),
+      rgb(255 255 255 / calc(0.3 * var(--rim-k))), rgb(255 255 255 / 0)),
+    linear-gradient(0deg,
+      rgb(255 255 255 / calc(0.038636 * var(--rim-k))), rgb(255 255 255 / 0) 10px),
+    linear-gradient(180deg,
+      rgb(255 255 255 / calc(0.191538 * var(--rim-k))),
+      rgb(255 255 255 / calc(0.1 * var(--rim-k))) 14px,
+      rgb(255 255 255 / calc(0.04 * var(--rim-k))) 92px,
+      rgb(255 255 255 / calc(0.04 * var(--rim-k))));
+}
+.glass-rim.r {
+  right: 0;
+  background:
+    radial-gradient(130px 84px at 100% calc(100% + var(--r-panel)),
+      rgb(255 255 255 / calc(0.13 * var(--rim-k))), rgb(255 255 255 / 0)),
+    linear-gradient(0deg,
+      rgb(255 255 255 / calc(0.038636 * var(--rim-k))), rgb(255 255 255 / 0) 10px),
+    linear-gradient(180deg,
+      rgb(255 255 255 / calc(0.191538 * var(--rim-k))),
+      rgb(255 255 255 / calc(0.1 * var(--rim-k))) 14px,
+      rgb(255 255 255 / calc(0.04 * var(--rim-k))) 92px,
+      rgb(255 255 255 / calc(0.04 * var(--rim-k))));
 }
 /* Where a CSS pixel is a device pixel, a one-pixel ring this bright ropes
    round a corner: the arc is drawn as alternating whole and split pixels,
@@ -1142,38 +1233,14 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
 .np-resize:hover::after, .np-resize.dragging::after { opacity: 1; }
 .np-resize:focus-visible::after { opacity: 1; background: var(--accent); }
 
-/* The picture layer, cut to the panel's corners. Nothing is
-   painted under the video in it — no fill, no shadow — so the rounded cut
-   has only the video and the haze on its two sides and cannot fringe (see
-   .art). The video is placed by placeCanvas, inline. When it stops short
-   of an edge of the panel (.float), its own edges dissolve: --y0/--y1 and
-   --x0/--x1 are where they are, --dy/--dx how far each dissolve runs, and
-   the ramp is eased — a linear one shows where it starts. The mask is
-   static, rastered when the layout changes and never per frame, and a
-   Canvas that fills the panel carries none at all. */
+/* The picture layer, cut to the panel's corners. Nothing is painted under
+   the video in it — no fill, no shadow — so the rounded cut has only the
+   video and the haze on its two sides and cannot fringe (see .art). When the
+   video stops short of an edge of the panel, four static haze overlay strips
+   (.np-edge) dissolve its edges into the ambient backdrop so the <video>
+   stays unmasked and hardware overlay (MPO) eligible. */
 .np-stage { position: absolute; inset: 0; z-index: 0; border-radius: var(--np-corners); overflow: hidden; }
-.np-stage.float {
-  mask-image:
-    linear-gradient(90deg,
-      transparent var(--x0),
-      rgb(0 0 0 / 0.06) calc(var(--x0) + var(--dx) * 0.15), rgb(0 0 0 / 0.22) calc(var(--x0) + var(--dx) * 0.3),
-      rgb(0 0 0 / 0.5) calc(var(--x0) + var(--dx) * 0.5), rgb(0 0 0 / 0.78) calc(var(--x0) + var(--dx) * 0.7),
-      rgb(0 0 0 / 0.94) calc(var(--x0) + var(--dx) * 0.85), #000 calc(var(--x0) + var(--dx)),
-      #000 calc(var(--x1) - var(--dx)),
-      rgb(0 0 0 / 0.94) calc(var(--x1) - var(--dx) * 0.85), rgb(0 0 0 / 0.78) calc(var(--x1) - var(--dx) * 0.7),
-      rgb(0 0 0 / 0.5) calc(var(--x1) - var(--dx) * 0.5), rgb(0 0 0 / 0.22) calc(var(--x1) - var(--dx) * 0.3),
-      rgb(0 0 0 / 0.06) calc(var(--x1) - var(--dx) * 0.15), transparent var(--x1)),
-    linear-gradient(180deg,
-      transparent var(--y0),
-      rgb(0 0 0 / 0.06) calc(var(--y0) + var(--dy) * 0.15), rgb(0 0 0 / 0.22) calc(var(--y0) + var(--dy) * 0.3),
-      rgb(0 0 0 / 0.5) calc(var(--y0) + var(--dy) * 0.5), rgb(0 0 0 / 0.78) calc(var(--y0) + var(--dy) * 0.7),
-      rgb(0 0 0 / 0.94) calc(var(--y0) + var(--dy) * 0.85), #000 calc(var(--y0) + var(--dy)),
-      #000 calc(var(--y1) - var(--dy)),
-      rgb(0 0 0 / 0.94) calc(var(--y1) - var(--dy) * 0.85), rgb(0 0 0 / 0.78) calc(var(--y1) - var(--dy) * 0.7),
-      rgb(0 0 0 / 0.5) calc(var(--y1) - var(--dy) * 0.5), rgb(0 0 0 / 0.22) calc(var(--y1) - var(--dy) * 0.3),
-      rgb(0 0 0 / 0.06) calc(var(--y1) - var(--dy) * 0.15), transparent var(--y1));
-  mask-composite: intersect;
-}
+.np-edge { position: absolute; z-index: 2; pointer-events: none; display: block; }
 /* At the video's own aspect: `cover` only matters before its size is known. */
 .np-video {
   position: absolute; inset: 0; width: 100%; height: 100%;
@@ -1233,6 +1300,15 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
   border-radius: var(--rf); color: var(--fg-1);
   transition: color var(--d1) var(--ease);
 }
+/* When the frosted header strip is already blurring behind these controls,
+   skip their redundant nested backdrop-filter passes while keeping their
+   tint and specular rim intact. */
+.np-head.glass-strip :is(.np-swap, .win-btn).glass-plate,
+.topbar.covering .win-btn.glass-plate {
+  -webkit-backdrop-filter: none;
+          backdrop-filter: none;
+}
+
 /* Under the glyph: the close fill is opaque. */
 .win-btn::after { z-index: -1; }
 .win-close:hover { color: #fff; }
@@ -1359,10 +1435,23 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
 .np-panel {
   --frost-video: blur(32px) saturate(2.1) brightness(var(--video-gain, 1)) brightness(0.21);
 }
-.np-panel.video .np-details::before {
-  background: var(--tint-video);
-  -webkit-backdrop-filter: var(--frost-video);
-          backdrop-filter: var(--frost-video);
+/* Over a playing Canvas, .np-details-frost draws the same blur/saturate/gain
+   ceiling onto a small ~96x160 requestVideoFrameCallback canvas instead of
+   running a full-DPR live backdrop-filter pass every frame. */
+.np-panel.video .np-details::before { display: none; }
+.np-details-frost {
+  position: absolute; inset: 0; z-index: -1; pointer-events: none; overflow: hidden;
+  --melted: linear-gradient(180deg,
+    transparent, rgb(0 0 0 / 0.2) calc(var(--melt) * 0.3),
+    rgb(0 0 0 / 0.64) calc(var(--melt) * 0.62), #000 var(--melt));
+  -webkit-mask-image: var(--melted);
+          mask-image: var(--melted);
+  clip-path: inset(0);
+}
+.np-details-canvas {
+  position: absolute; top: 0; left: 0; width: 100%; height: var(--np-h, 100vh);
+  display: block; pointer-events: none;
+  will-change: transform;
 }
 /* The strip the head watches (see watchPassed): it ends above the hero's
    title and reaches up past the top of the content. Unpainted and
@@ -1497,29 +1586,41 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
    :has() over a scroller is asked again whenever a scrolled list adds or
    drops a row, and restyled the scroller and the list on every frame of a
    scroll. */
-.scroll::after,
-.topbar-melt,
-.tl.head-stuck::before {
+/* THE UNIFIED TOP BAND + FOOT MELT — a page does not meet the glass it slides
+   under at a hard line. One single sticky backdrop-blur band (.scroll-top-band)
+   sits behind .topbar, any stuck sub-header (.tl-head, .history-block,
+   .dx-controls), and the top melt fade so scrolled views run 1 top blur pass
+   instead of 4 (and zero occluded melts). The foot melt (.scroll.foot-melt::after)
+   mounts only while the scroller overflows and is not at its bottom edge. */
+.scroll-top-band {
+  display: block; position: sticky; top: 0; z-index: 15;
+  height: calc(var(--topbar-h) + var(--stuck-h, 0px) + var(--melt-h));
+  margin-bottom: calc((var(--topbar-h) + var(--stuck-h, 0px) + var(--melt-h)) * -1);
+  pointer-events: none;
+  background: linear-gradient(180deg,
+    var(--tint-strip) 0,
+    var(--tint-strip) calc(100% - var(--melt-h)),
+    var(--tint-melt) calc(100% - var(--melt-h)),
+    var(--tint-melt) 100%);
+  -webkit-backdrop-filter: var(--frost-strip);
+          backdrop-filter: var(--frost-strip);
+  -webkit-mask-image: linear-gradient(180deg,
+    #000 0,
+    #000 calc(100% - var(--melt-h)),
+    rgb(0 0 0 / 0.55) calc(100% - var(--melt-h) * 0.6),
+    rgb(0 0 0 / 0.16) calc(100% - var(--melt-h) * 0.26),
+    transparent 100%);
+          mask-image: linear-gradient(180deg,
+    #000 0,
+    #000 calc(100% - var(--melt-h)),
+    rgb(0 0 0 / 0.55) calc(100% - var(--melt-h) * 0.6),
+    rgb(0 0 0 / 0.16) calc(100% - var(--melt-h) * 0.26),
+    transparent 100%);
+}
+.scroll.foot-melt::after {
   content: ""; display: block; position: sticky; z-index: 15;
-  height: var(--melt-h); pointer-events: none;
-  background: var(--tint-melt);
-  -webkit-backdrop-filter: var(--frost-melt);
-          backdrop-filter: var(--frost-melt);
-}
-.topbar-melt,
-.tl.head-stuck::before {
-  top: var(--topbar-h); margin-bottom: calc(var(--melt-h) * -1);
-  -webkit-mask-image: linear-gradient(180deg, #000, rgb(0 0 0 / 0.55) 40%, rgb(0 0 0 / 0.16) 74%, transparent);
-          mask-image: linear-gradient(180deg, #000, rgb(0 0 0 / 0.55) 40%, rgb(0 0 0 / 0.16) 74%, transparent);
-}
-.tl.head-stuck::before { top: calc(var(--topbar-h) + 32px); }
-/* The foot's band is the frost alone, and stops short of the pane's sides.
-   It lies at the end of a page shorter than the pane, over nothing: a tint
-   there would be a stripe across empty glass, and over the light gathered
-   at the pane's edges (THE EDGE) even the blur would cut a notch. A blur
-   of glass that is already smooth is not seen. */
-.scroll::after {
-  bottom: 0; margin: calc(var(--melt-h) * -1) 14px 0;
+  bottom: 0; height: var(--melt-h); margin: calc(var(--melt-h) * -1) 14px 0;
+  pointer-events: none;
   background: none;
   -webkit-backdrop-filter: var(--frost-foot);
           backdrop-filter: var(--frost-foot);
@@ -1905,7 +2006,10 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
    the home screen, where the colour is a mood rather than an identification. */
 .wash.soft::before { height: 360px; opacity: 0.5; }
 
-.wash > * { position: relative; z-index: 1; }
+/* Positioned so children paint after .wash::before (z-index: 0) without
+   creating a z-index: 1 stacking context that would trap sticky sub-headers
+   (.tl-head, .dx-controls) beneath .scroll-top-band (z-index: 15). */
+.wash > * { position: relative; }
 /* Keep header popovers in a higher local layer than sticky/windowed rows.
    The topbar remains above the whole page in its own z-index: 30 layer. */
 .wash > .detail-head { z-index: 2; }
@@ -2236,13 +2340,9 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
   box-shadow: inset 0 -1px 0 var(--line);
   transition: background-color var(--d2) var(--ease), box-shadow var(--d2) var(--ease);
 }
-/* STUCK: now it is covering rows, so it becomes the same strip glass as the
-   topbar directly above it, and the two read as one band. `.stuck` is set by an
-   IntersectionObserver in TrackList, never by a scroll timeline. */
+/* STUCK: .scroll-top-band extends behind it in one unified blur pass, so the
+   head only strengthens its closing hairline. `.stuck` is set by observeStuck. */
 .tl-head.stuck {
-  background: var(--tint-strip);
-  -webkit-backdrop-filter: var(--frost-strip);
-          backdrop-filter: var(--frost-strip);
   box-shadow: inset 0 -1px 0 var(--line-2);
 }
 /* Zero-size, unpainted, unhittable. It only needs a position in the scrolled
@@ -2288,6 +2388,7 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
 .tl-row {
   height: var(--row-h);          /* fixed: virtualization-friendly */
   border-radius: var(--r2);
+  contain: layout style;
   transition: background-color var(--d1) var(--ease);
 }
 .tl-row:hover { background: var(--pool), var(--pool-rest); }
@@ -2743,7 +2844,7 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
    progress bar warms from foam toward rose as the track plays: the one place
    in the app where elapsed time is legible as colour, for free. */
 .rail-fill { position: absolute; inset: 0; background: var(--accent-grad);
-  transform-origin: left; transform: scaleX(var(--p, 0)); }
+  transform-origin: left; transform: scale3d(var(--p, 0), 1, 1); }
 .rail-knob {
   position: absolute; top: 50%; left: 0; width: 10px; height: 10px;
   transform: translate3d(calc(var(--p, 0) * var(--track-w, 0px)), 0, 0);
@@ -2776,6 +2877,9 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
   transition: opacity var(--d1) var(--ease);
 }
 .seek-tip.visible { opacity: 1; visibility: visible; }
+@starting-style {
+  .seek-tip.visible { opacity: 0; }
+}
 /* Right cluster: given real room (panel padding 20px + 8px gutter = 28px
    clear of the window edge) and an icon sized like the rest of the bar. */
 .p-right { display: flex; align-items: center; justify-content: flex-end; gap: var(--s2); min-width: 0; }
@@ -3761,8 +3865,15 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
     --tint-melt: transparent;
   }
   .np-panel { --frost-video: none; }
+  .np-panel.video .np-details::before {
+    display: block;
+    background: var(--tint-video);
+    -webkit-backdrop-filter: none;
+            backdrop-filter: none;
+  }
+  .np-details-frost { display: none; }
   .wash .tag, .banner .tag { background: rgba(255, 255, 255, 0.16); }
-  .topbar, .tl-head, .np-head, .wash .tag, .banner .tag {
+  .topbar, .scroll-top-band, .tl-head, .np-head, .wash .tag, .banner .tag {
     -webkit-backdrop-filter: none;
             backdrop-filter: none;
   }
