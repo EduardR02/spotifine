@@ -1,7 +1,8 @@
 <script>
   import { untrack } from "svelte";
 
-  // Pointer slider with compositor-only WAAPI seek motion during steady playback.
+  // Pointer slider with pixel-stepped seek motion during steady playback so
+  // high-refresh displays don't composite the window at 240 Hz for a 3 px/s bar.
   let {
     min = 0,
     max = 100,
@@ -18,7 +19,8 @@
     motion = null,
   } = $props();
 
-  const WAAPI_DRIFT_MS = 150;
+  const MIN_STEP_MS = 100;
+  const MAX_STEP_MS = 500;
 
   let track = $state(null);
   let fillEl = $state(null);
@@ -31,10 +33,8 @@
   let focused = $state(false);
   let pointerId = null;
   let dragIdentity = null;
-  let fillAnim = null;
-  let litAnim = null;
-  let knobAnim = null;
-  let animRun = null;
+  let stepTimer = null;
+  let lastPaintedP = -1;
   /**
    * Whether the slider was last focused by a pointer rather than by the
    * keyboard. `:focus-visible` is not enough on its own here: `onPointerDown`
@@ -53,106 +53,76 @@
   );
   const valueText = $derived(formatValue ? formatValue(display) : null);
   const tooltipId = $derived(`${kind}-slider-tooltip`);
-  const waapiEnabled = $derived(
+  const motionEnabled = $derived(
     kind === "seek" && Boolean(motion?.active) && drag === null && max > min && trackWidth > 0,
   );
 
-  function stopKnobMotion() {
-    knobAnim?.cancel();
-    knobAnim = null;
-  }
-
-  function stopMotion() {
-    fillAnim?.cancel();
-    litAnim?.cancel();
-    knobAnim?.cancel();
-    fillAnim = litAnim = knobAnim = animRun = null;
-  }
-
-  function startKnobMotion() {
-    stopKnobMotion();
-    const run = animRun;
-    if (!run || !knobEl || typeof knobEl.animate !== "function") return;
-    const elapsedWall = Math.max(0, performance.now() - run.startedAt);
-    const currentMs = Math.min(run.max, run.startMs + elapsedWall * run.speed);
-    const span = run.max - run.min;
-    const startP = span > 0 ? Math.min(1, Math.max(0, (currentMs - run.min) / span)) : 0;
-    const remainingWall = Math.max(0, (run.max - currentMs) / run.speed);
-    if (remainingWall <= 0) {
-      knobEl.style.setProperty("--p", "1");
-      return;
+  function stopMotion(resetPainted = true) {
+    if (stepTimer !== null) {
+      clearTimeout(stepTimer);
+      stepTimer = null;
     }
-    const startPx = startP * run.width;
-    knobAnim = knobEl.animate(
-      [
-        { transform: `translate3d(${startPx}px, 0, 0)` },
-        { transform: `translate3d(${run.width}px, 0, 0)` },
-      ],
-      { duration: remainingWall, easing: "linear", fill: "forwards" },
-    );
+    if (resetPainted) lastPaintedP = -1;
+  }
+
+  function paintMotion(ratio, fill, lit, knob, showKnob) {
+    const val = String(ratio);
+    fill.style.setProperty("--p", val);
+    lit.style.setProperty("--p", val);
+    if (showKnob && knob) knob.style.setProperty("--p", val);
+    lastPaintedP = ratio;
   }
 
   $effect(() => {
-    const active = waapiEnabled;
+    const active = motionEnabled;
     const fill = fillEl;
     const lit = litEl;
+    const knob = knobEl;
     const width = trackWidth;
     const lo = min;
     const hi = max;
     const speedRaw = Number(motion?.speed);
     const speed = Number.isFinite(speedRaw) && speedRaw > 0 ? speedRaw : 1;
-    const syncEpoch = motion?.syncEpoch ?? 0;
+    void motion?.syncEpoch;
     void motion?.heartbeat;
     const getPosition = motion?.getPosition;
-    if (!active || !fill || !lit || typeof fill.animate !== "function" || typeof lit.animate !== "function") {
-      stopMotion();
+    if (!active || !fill || !lit) {
+      stopMotion(true);
       return;
     }
-    const actualMs = Math.min(hi, Math.max(lo, getPosition ? getPosition() : untrack(() => value)));
-    const now = performance.now();
-    if (
-      animRun &&
-      animRun.syncEpoch === syncEpoch &&
-      animRun.min === lo &&
-      animRun.max === hi &&
-      animRun.width === width &&
-      animRun.speed === speed
-    ) {
-      const projectedMs = Math.min(hi, animRun.startMs + Math.max(0, now - animRun.startedAt) * speed);
-      if (Math.abs(projectedMs - actualMs) <= WAAPI_DRIFT_MS) return;
-    }
-    stopMotion();
+
+    stopMotion(false);
     const span = hi - lo;
-    const startP = span > 0 ? Math.min(1, Math.max(0, (actualMs - lo) / span)) : 0;
-    const remainingWall = Math.max(0, (hi - actualMs) / speed);
-    if (remainingWall <= 0) {
-      fill.style.setProperty("--p", "1");
-      lit.style.setProperty("--p", "1");
-      return;
-    }
-    const startPx = startP * width;
-    const timing = { duration: remainingWall, easing: "linear", fill: "forwards" };
-    fillAnim = fill.animate(
-      [{ transform: `scale3d(${startP}, 1, 1)` }, { transform: "scale3d(1, 1, 1)" }],
-      timing,
-    );
-    litAnim = lit.animate(
-      [
-        { transform: `translate3d(${startPx}px, 0, 0)` },
-        { transform: `translate3d(${width}px, 0, 0)` },
-      ],
-      timing,
-    );
-    animRun = { startedAt: now, startMs: actualMs, min: lo, max: hi, width, speed, syncEpoch };
-    if (untrack(() => hover !== null || focused)) startKnobMotion();
+    const dpr = (typeof window !== "undefined" && window.devicePixelRatio) || 1;
+    const totalPixels = Math.max(1, width * dpr);
+    const msPerPixel = (span / totalPixels) / speed;
+    const stepMs = Math.max(MIN_STEP_MS, Math.min(MAX_STEP_MS, Math.round(msPerPixel)));
+    const minDelta = 0.25 / totalPixels;
+
+    const tick = () => {
+      const actualMs = Math.min(hi, Math.max(lo, getPosition ? getPosition() : untrack(() => value)));
+      const ratio = span > 0 ? Math.min(1, Math.max(0, (actualMs - lo) / span)) : 0;
+      const showKnob = untrack(() => hover !== null || focused);
+      if (lastPaintedP < 0 || Math.abs(ratio - lastPaintedP) >= minDelta || ratio >= 1) {
+        paintMotion(ratio, fill, lit, knob, showKnob);
+      }
+      if (actualMs < hi) {
+        stepTimer = setTimeout(tick, stepMs);
+      } else {
+        stepTimer = null;
+      }
+    };
+
+    tick();
+    return () => stopMotion(false);
   });
 
-  $effect(() => () => stopMotion());
+  $effect(() => () => stopMotion(true));
 
   $effect(() => {
-    const showKnob = waapiEnabled && (hover !== null || focused);
-    if (showKnob) startKnobMotion();
-    else stopKnobMotion();
+    if (motionEnabled && (hover !== null || focused) && knobEl && lastPaintedP >= 0) {
+      knobEl.style.setProperty("--p", String(lastPaintedP));
+    }
   });
 
   function refreshGeometry(element = track) {
@@ -321,8 +291,8 @@
   {#if kind === "vol"}
     <span class="vol-rail"><span class="vol-fill" style:--p={p}></span></span>
   {:else}
-    <span class="rail"><span class="rail-fill" bind:this={fillEl} style:--p={waapiEnabled ? null : p}></span><span class="rail-lit" bind:this={litEl} style:--p={waapiEnabled ? null : p}></span></span>
-    <span class="rail-knob" bind:this={knobEl} style:--p={waapiEnabled ? null : p}></span>
+    <span class="rail"><span class="rail-fill" bind:this={fillEl} style:--p={motionEnabled ? null : p}></span><span class="rail-lit" bind:this={litEl} style:--p={motionEnabled ? null : p}></span></span>
+    <span class="rail-knob" bind:this={knobEl} style:--p={motionEnabled ? null : p}></span>
     {#if hover !== null}
       <span
         id={tooltipId}

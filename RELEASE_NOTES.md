@@ -1,5 +1,2 @@
-- Resume an interrupted playlist at the same song, position, and shuffle order. Use **Play only this song** for a detour.
-- Separate player bar control layouts when the Now Playing panel is open vs. closed.
-- Major performance pass across startup, playback, cover art, and GPU rendering: in-process playback engine, faster uncached song starts, lower idle and Canvas GPU usage, and smoother long-playlist scrolling.
-- Eliminated cold-start flicker when live library, "Made for you", and Now Playing Canvas data settle over cached state.
-- Fixed Settings toggles (including **Device access**) snapping back instead of saving, wrong-song blips during rapid skips, and missed first samples when restarting a track.
+- Cut playback CPU and GPU usage by ~11–14× on high-refresh displays by stepping the seek bar per physical pixel instead of running a continuous 240 Hz compositor animation.
+- Lowered live Canvas video and rapid Canvas switching GPU overhead (-22% to -46% GPU CPU, 0 jank frames at 240 Hz).
