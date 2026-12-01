@@ -350,13 +350,8 @@ pub fn track_ref(track: &Track) -> TrackRef {
 
 /// Probes the app-owned audio cache via `fs::exists` (single `GetFileAttributesW`)
 /// and records hits into the persistent cache index.
-fn track_is_cached(id: &str, track: &Track, cache: Option<&Cache>) -> bool {
-    let Some(cache) = cache else {
-        return false;
-    };
-    let Some(file_id) = track.files.values().copied().find(|file_id| {
-        cache.file_path(*file_id).is_some_and(|path| std::fs::exists(path).unwrap_or(false))
-    }) else {
+fn track_is_cached(id: &str, files: &[FileId], cache: &Cache) -> bool {
+    let Some(file_id) = files.iter().copied().find(|file_id| crate::cache_index::on_disk(cache, *file_id)) else {
         return false;
     };
     crate::cache_index::record(id, file_id);
@@ -364,17 +359,15 @@ fn track_is_cached(id: &str, track: &Track, cache: Option<&Cache>) -> bool {
 }
 
 fn any_file_on_disk(files: impl IntoIterator<Item = FileId>, cache: &Cache) -> bool {
-    files.into_iter().any(|file_id| {
-        cache
-            .file_path(file_id)
-            .is_some_and(|path| std::fs::exists(path).unwrap_or(false))
-    })
+    files.into_iter().any(|file_id| crate::cache_index::on_disk(cache, file_id))
 }
+
+type FileIds = Arc<Vec<FileId>>;
+type FileIndex = RwLock<HashMap<String, TrackFiles>>;
 
 /// Session-memory index of audio file ids and substitute track ids, bounded by
 /// [`FILE_IDS_CAPACITY`].
-static FILE_IDS: LazyLock<RwLock<HashMap<String, TrackFiles>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+static FILE_IDS: LazyLock<FileIndex> = LazyLock::new(FileIndex::default);
 pub(crate) const FILE_IDS_CAPACITY: usize = 10_000;
 const FILE_IDS_EVICTION_BATCH: usize = FILE_IDS_CAPACITY / 8;
 
@@ -394,29 +387,24 @@ pub fn clear_canvas_cache() {
 
 struct TrackFiles {
     fetched_at: Instant,
-    files: Vec<FileId>,
+    files: FileIds,
     /// Substitute recording ids librespot may play for region-replaced tracks.
     alternatives: Vec<String>,
 }
 
-fn remember_track_files(id: &str, track: &Track) {
-    if id.is_empty() {
-        return;
-    }
-    let mut entry = TrackFiles {
-        fetched_at: Instant::now(),
-        files: track.files.values().copied().collect(),
-        alternatives: track.alternatives.0.iter().map(id_of).collect(),
-    };
-    if let Ok(mut index) = FILE_IDS.write() {
-        if let Some(previous) = index.get(id) {
-            for file_id in &previous.files {
-                if !entry.files.contains(file_id) {
-                    entry.files.push(*file_id);
+fn remember_track_files(id: &str, track: &Track) -> (FileIds, usize) {
+    let mut files: Vec<_> = track.files.values().copied().collect();
+    let metadata_files = files.len();
+    if let Some(mut index) = (!id.is_empty()).then(|| FILE_IDS.write().ok()).flatten() {
+        let previous = index.get(id);
+        if let Some(previous) = previous {
+            for file_id in previous.files.iter() {
+                if !files.contains(file_id) {
+                    files.push(*file_id);
                 }
             }
         }
-        let key_is_absent = !index.contains_key(id);
+        let key_is_absent = previous.is_none();
         evict_oldest_for_fresh_key(
             &mut index,
             FILE_IDS_CAPACITY,
@@ -424,8 +412,15 @@ fn remember_track_files(id: &str, track: &Track) {
             key_is_absent,
             |entry| entry.fetched_at,
         );
-        index.insert(id.to_owned(), entry);
+        let files = Arc::new(files);
+        index.insert(id.to_owned(), TrackFiles {
+            fetched_at: Instant::now(),
+            files: Arc::clone(&files),
+            alternatives: track.alternatives.0.iter().map(id_of).collect(),
+        });
+        return (files, metadata_files);
     }
+    (Arc::new(files), metadata_files)
 }
 
 /// Remember playback's selected file while preserving previously learned
@@ -435,36 +430,42 @@ pub fn remember_cached_file(id: &str, file_id: FileId) {
         return;
     }
     if let Ok(mut index) = FILE_IDS.write() {
-        if let Some(entry) = index.get_mut(id) {
-            entry.fetched_at = Instant::now();
-            if !entry.files.contains(&file_id) {
-                entry.files.push(file_id);
-            }
-            return;
-        }
-        evict_oldest_for_fresh_key(
-            &mut index,
-            FILE_IDS_CAPACITY,
-            FILE_IDS_EVICTION_BATCH,
-            true,
-            |entry| entry.fetched_at,
-        );
-        index.insert(
-            id.to_owned(),
-            TrackFiles {
-                fetched_at: Instant::now(),
-                files: vec![file_id],
-                alternatives: Vec::new(),
-            },
-        );
+        remember_playback_file(&mut index, id, file_id, Instant::now());
     }
+}
+
+fn remember_playback_file(
+    index: &mut HashMap<String, TrackFiles>,
+    id: &str,
+    file_id: FileId,
+    now: Instant,
+) {
+    if let Some(entry) = index.get_mut(id) {
+        entry.fetched_at = now;
+        if !entry.files.contains(&file_id) {
+            Arc::make_mut(&mut entry.files).push(file_id);
+        }
+        return;
+    }
+    evict_oldest_for_fresh_key(
+        index,
+        FILE_IDS_CAPACITY,
+        FILE_IDS_EVICTION_BATCH,
+        true,
+        |entry| entry.fetched_at,
+    );
+    index.insert(id.to_owned(), TrackFiles {
+        fetched_at: now,
+        files: Arc::new(vec![file_id]),
+        alternatives: Vec::new(),
+    });
 }
 
 pub fn cached_file_ids(id: &str) -> Vec<FileId> {
     FILE_IDS
         .read()
         .ok()
-        .and_then(|index| index.get(id).map(|entry| entry.files.clone()))
+        .and_then(|index| index.get(id).map(|entry| entry.files.as_ref().clone()))
         .unwrap_or_default()
 }
 
@@ -473,21 +474,10 @@ fn resolve_cached(
     id: &str,
     index: &HashMap<String, TrackFiles>,
     cache: &Cache,
-    follow: bool,
 ) -> Option<bool> {
     let entry = index.get(id)?;
-    if any_file_on_disk(entry.files.iter().copied(), cache) {
-        return Some(true);
-    }
-    if follow
-        && entry
-            .alternatives
-            .iter()
-            .any(|alt| resolve_cached(alt, index, cache, false) == Some(true))
-    {
-        return Some(true);
-    }
-    Some(false)
+    let has_file = |entry: &TrackFiles| any_file_on_disk(entry.files.iter().copied(), cache);
+    Some(has_file(entry) || entry.alternatives.iter().filter_map(|alt| index.get(alt)).any(has_file))
 }
 
 /// Subset of `ids` whose audio is on disk; unknown ids are omitted.
@@ -499,7 +489,7 @@ pub fn cached_track_ids(ids: &[String], cache: Option<&Cache>) -> Vec<String> {
         return Vec::new();
     };
     ids.iter()
-        .filter(|id| resolve_cached(id, &index, cache, true) == Some(true))
+        .filter(|id| resolve_cached(id, &index, cache) == Some(true))
         .cloned()
         .collect()
 }
@@ -516,15 +506,71 @@ pub fn ids_holding_file<'a>(ids: impl IntoIterator<Item = &'a String>, file_id: 
 /// Known mappings with no remaining file; an unknown mapping proves nothing.
 pub fn missing_cached_track_ids(ids: &[String], cache: &Cache) -> Vec<String> {
     let Ok(index) = FILE_IDS.read() else { return Vec::new(); };
-    ids.iter().filter(|id| resolve_cached(id, &index, cache, true) == Some(false)).cloned().collect()
+    ids.iter().filter(|id| resolve_cached(id, &index, cache) == Some(false)).cloned().collect()
 }
 
 /// Revision- and policy-keyed memo of resolved playlist track lists. Download
 /// marks are always re-derived on hit.
 const PLAYLIST_TRACKS_CACHE_CAPACITY: usize = 4;
 
-static PLAYLIST_TRACKS_CACHE: LazyLock<Mutex<BoundedCache<PlaylistTracksKey, Vec<TrackRef>>>> =
+type PlaylistTracksCache = Mutex<BoundedCache<PlaylistTracksKey, Arc<PlaylistMemo>>>;
+static PLAYLIST_TRACKS_CACHE: LazyLock<PlaylistTracksCache> =
     LazyLock::new(|| Mutex::new(BoundedCache::new(PLAYLIST_TRACKS_CACHE_CAPACITY, no_ttl)));
+
+struct PlaylistMemo {
+    rows: Arc<[TrackRef]>,
+    /// Direct audio candidates are captured as each unique track is parsed,
+    /// not looked up later in the globally evictable file index.
+    files: HashMap<String, FileIds>,
+}
+
+impl PlaylistMemo {
+    fn cached_ids(&self, cache: &Cache, file_index: &FileIndex) -> HashSet<&str> {
+        // Snapshot updates before doing any filesystem work. Playback must
+        // not wait for playlist stats to finish before writing to FILE_IDS.
+        let updated: Vec<_> = if let Ok(index) = file_index.read() {
+            self.files.iter().filter_map(|(id, saved)| {
+                let current = &index.get(id)?.files;
+                (!Arc::ptr_eq(saved, current)).then(|| (id.as_str(), saved, Arc::clone(current)))
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        let mut cached: HashSet<_> = self.files.iter()
+            .filter(|(_, files)| any_file_on_disk(files.iter().copied(), cache))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        for (id, saved, current) in updated {
+            if !cached.contains(id) && any_file_on_disk(
+                current.iter().copied().filter(|file| !saved.contains(file)),
+                cache,
+            ) {
+                cached.insert(id);
+            }
+        }
+        cached
+    }
+
+    fn rows_with_marks(&self, cache: Option<&Cache>, file_index: &FileIndex) -> Arc<[TrackRef]> {
+        let cached = cache.map(|cache| self.cached_ids(cache, file_index)).unwrap_or_default();
+        let is_cached = |row: &TrackRef| {
+            row.uri.starts_with("spotify:track:") && cached.contains(row.id.as_str())
+        };
+        let mut rows = Arc::clone(&self.rows);
+        if rows.iter().any(|row| row.cached != is_cached(row)) {
+            for row in Arc::make_mut(&mut rows) {
+                row.cached = is_cached(row);
+            }
+        }
+        rows
+    }
+
+    fn held_marks(&self, cache: &Cache, file_index: &FileIndex) -> Vec<String> {
+        let mut cached: Vec<_> = self.cached_ids(cache, file_index).into_iter().map(str::to_owned).collect();
+        cached.sort_unstable();
+        cached
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PlaylistTracksKey {
@@ -539,26 +585,24 @@ fn playlist_tracks_key(
     user: &str,
     id: &str,
     revision: &str,
-) -> PlaylistTracksKey {
-    PlaylistTracksKey {
+) -> Option<PlaylistTracksKey> {
+    if revision.is_empty() {
+        return None;
+    }
+    Some(PlaylistTracksKey {
         user: user.to_owned(),
         playlist_id: id.to_owned(),
         revision: revision.to_owned(),
         policy: policy.clone(),
-    }
+    })
 }
 
 fn memo_playlist_tracks(
-    policy: &AvailabilityPolicy,
-    user: &str,
-    id: &str,
-    revision: &str,
-) -> Option<Vec<TrackRef>> {
-    if revision.is_empty() {
-        return None;
-    }
-    let mut cache = PLAYLIST_TRACKS_CACHE.lock().ok()?;
-    cache.get(&playlist_tracks_key(policy, user, id, revision))
+    cache: &PlaylistTracksCache,
+    key: Option<&PlaylistTracksKey>,
+) -> Option<Arc<PlaylistMemo>> {
+    let key = key?;
+    cache.lock().ok()?.get(key)
 }
 
 /// Partial resolves and lists containing time-dependent release embargoes are
@@ -574,86 +618,37 @@ fn playlist_resolve_is_memoizable(
 }
 
 fn remember_playlist_tracks(
-    policy: &AvailabilityPolicy,
-    user: &str,
-    id: &str,
-    revision: &str,
+    cache: &PlaylistTracksCache,
+    key: Option<PlaylistTracksKey>,
     items: &[(SpotifyUri, Option<i64>)],
-    tracks: &[TrackRef],
-) {
-    if revision.is_empty() || !playlist_resolve_is_memoizable(items, tracks) {
-        return;
+    rows: &Arc<[TrackRef]>,
+    files: impl IntoIterator<Item = (String, FileIds)>,
+) -> bool {
+    let standing = playlist_resolve_is_memoizable(items, rows);
+    if let Some(key) = key.filter(|_| standing) {
+        let memo = Arc::new(PlaylistMemo { rows: Arc::clone(rows), files: files.into_iter().collect() });
+        if let Ok(mut cache) = cache.lock() {
+            cache.insert(key, memo);
+        }
     }
-    if let Ok(mut cache) = PLAYLIST_TRACKS_CACHE.lock() {
-        cache.insert(playlist_tracks_key(policy, user, id, revision), tracks.to_vec());
-    }
-}
-
-#[cfg(test)]
-fn fresh_playlist_tracks(
-    policy: &AvailabilityPolicy,
-    user: &str,
-    id: &str,
-    revision: &str,
-    cache: Option<&Cache>,
-) -> Option<Vec<TrackRef>> {
-    let mut tracks = memo_playlist_tracks(policy, user, id, revision)?;
-    recompute_cached_marks(&mut tracks, cache).then_some(tracks)
+    standing
 }
 
 /// Offloads bulk disk `stat()` checks onto `spawn_blocking` so large playlists
 /// never stall the Tokio runtime.
 async fn fresh_playlist_tracks_async(
-    policy: &AvailabilityPolicy,
-    user: &str,
-    id: &str,
-    revision: &str,
+    memo: Arc<PlaylistMemo>,
     cache: Option<Arc<Cache>>,
-) -> Option<Vec<TrackRef>> {
-    let mut tracks = memo_playlist_tracks(policy, user, id, revision)?;
+) -> Result<Arc<[TrackRef]>, String> {
     let Some(cache) = cache else {
-        return recompute_cached_marks(&mut tracks, None).then_some(tracks);
+        return Ok(memo.rows_with_marks(None, &FILE_IDS));
     };
-    if tracks.is_empty() {
-        return Some(tracks);
+    if memo.rows.is_empty() {
+        return Ok(Arc::clone(&memo.rows));
     }
-    tokio::task::spawn_blocking(move || {
-        recompute_cached_marks(&mut tracks, Some(&cache)).then_some(tracks)
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-/// Re-derives download marks in place; returns `false` if any track aged out of
-/// `FILE_IDS` so the caller falls back to a full resolve.
-fn recompute_cached_marks(tracks: &mut [TrackRef], cache: Option<&Cache>) -> bool {
-    let Some(cache) = cache else {
-        for track in tracks.iter_mut() {
-            track.cached = false;
-        }
-        return true;
-    };
-    let Ok(index) = FILE_IDS.read() else {
-        return false;
-    };
-    let marks: Option<Vec<bool>> = tracks
-        .iter()
-        .map(|track| {
-            if track.uri.starts_with("spotify:episode:") {
-                Some(false)
-            } else {
-                resolve_cached(&track.id, &index, cache, false)
-            }
-        })
-        .collect();
-    let Some(marks) = marks else {
-        return false;
-    };
-    for (track, cached) in tracks.iter_mut().zip(marks) {
-        track.cached = cached;
-    }
-    true
+    tokio::task::spawn_blocking(move || memo.rows_with_marks(Some(&cache), &FILE_IDS))
+        .await
+        .map_err(|error| format!("playlist cache lookup failed: {error}"))
 }
 
 /// Release year of an album; filters librespot's year-0 default for absent dates.
@@ -897,14 +892,18 @@ async fn fetch_extended<'a, T>(
     Ok(results.into_iter().flatten().collect())
 }
 
-/// Parses one extended-metadata track payload into the protocol's `TrackRef`
-/// shape. Returns `None` for unparseable or non-track payloads.
+struct ResolvedTrack {
+    row: TrackRef,
+    files: FileIds,
+    metadata_files: usize,
+}
+
+/// Parses one extended-metadata track payload and captures its direct audio candidates.
 fn parse_track_payload(
     entity_uri: &str,
     payload: &[u8],
     policy: &AvailabilityPolicy,
-    cache: Option<&Cache>,
-) -> Option<TrackRef> {
+) -> Option<ResolvedTrack> {
     let message = librespot_protocol::metadata::Track::parse_from_bytes(payload).ok()?;
     let uri = SpotifyUri::from_uri(entity_uri).ok()?;
     let track = Track::parse(&message, &uri).ok()?;
@@ -914,9 +913,8 @@ fn parse_track_payload(
     reference.unavailable_reason = unavailable_reason;
     // Here and nowhere else: this is the one point where a track's file ids
     // exist without a request having been made for them.
-    remember_track_files(&reference.id, &track);
-    reference.cached = track_is_cached(&reference.id, &track, cache);
-    Some(reference)
+    let (files, metadata_files) = remember_track_files(&reference.id, &track);
+    Some(ResolvedTrack { row: reference, files, metadata_files })
 }
 
 fn parse_album(entity_uri: &str, payload: &[u8]) -> Option<Album> {
@@ -935,22 +933,30 @@ pub async fn fetch_tracks<'a>(
     uris: impl IntoIterator<Item = &'a SpotifyUri>,
 ) -> Result<Vec<TrackRef>, String> {
     let policy = AvailabilityPolicy::for_session(session);
-    fetch_tracks_with_policy(session, uris, &policy).await
+    Ok(fetch_tracks_with_policy(session, uris, &policy).await?
+        .into_iter().map(|track| track.row).collect())
 }
 
 async fn fetch_tracks_with_policy<'a>(
     session: &Session,
     uris: impl IntoIterator<Item = &'a SpotifyUri>,
     policy: &AvailabilityPolicy,
-) -> Result<Vec<TrackRef>, String> {
-    let cache = session.cache().cloned();
-    fetch_extended(
+) -> Result<Vec<ResolvedTrack>, String> {
+    let mut tracks = fetch_extended(
         session,
         uris,
         ExtensionKind::TRACK_V4,
-        |entity_uri, payload| parse_track_payload(entity_uri, payload, policy, cache.as_deref()),
-    )
-    .await
+        |entity_uri, payload| parse_track_payload(entity_uri, payload, policy),
+    ).await?;
+    let Some(cache) = session.cache().cloned().filter(|_| !tracks.is_empty()) else {
+        return Ok(tracks);
+    };
+    tokio::task::spawn_blocking(move || {
+        for track in &mut tracks {
+            track.row.cached = track_is_cached(&track.row.id, &track.files[..track.metadata_files], &cache);
+        }
+        tracks
+    }).await.map_err(|error| format!("track cache lookup failed: {error}"))
 }
 
 /// Resolves an explicitly opened song without fetching recommendations.
@@ -1525,18 +1531,18 @@ fn playlist_added_at(timestamp_ms: i64) -> Option<i64> {
 /// Maps resolved track metadata back onto playlist items while preserving the
 /// source order and duplicates. Extended metadata itself deduplicates requests,
 /// so the playlist layer has to restore those source positions afterwards.
-fn playlist_tracks_from_resolved(
+fn playlist_tracks_from_resolved<'a>(
     items: &[(SpotifyUri, Option<i64>)],
-    resolved: Vec<TrackRef>,
+    resolved: impl IntoIterator<Item = &'a TrackRef>,
 ) -> Vec<TrackRef> {
-    let by_uri: HashMap<String, TrackRef> = resolved
+    let by_uri: HashMap<&str, &TrackRef> = resolved
         .into_iter()
-        .map(|track| (track.uri.clone(), track))
+        .map(|track| (track.uri.as_str(), track))
         .collect();
     items
         .iter()
         .filter_map(|(uri, added_at)| {
-            let mut track = by_uri.get(&uri_of(uri))?.clone();
+            let mut track = (*by_uri.get(uri_of(uri).as_str())?).clone();
             track.added_at = *added_at;
             Some(track)
         })
@@ -1558,22 +1564,32 @@ async fn fetch_playlist_tracks(
     session: &Session,
     items: &[(SpotifyUri, Option<i64>)],
     policy: &AvailabilityPolicy,
-) -> Result<Vec<TrackRef>, String> {
-    let mut resolved = fetch_tracks_with_policy(
+    memo_key: Option<PlaylistTracksKey>,
+) -> Result<(Arc<[TrackRef]>, bool), String> {
+    let resolved = fetch_tracks_with_policy(
         session,
         items.iter().filter_map(|(uri, _)| matches!(uri, SpotifyUri::Track { .. }).then_some(uri)),
         policy,
     ).await?;
-    if items.iter().any(|(uri, _)| matches!(uri, SpotifyUri::Episode { .. })) {
-        let episodes = fetch_extended(
+    let episodes = if items.iter().any(|(uri, _)| matches!(uri, SpotifyUri::Episode { .. })) {
+        fetch_extended(
             session,
             items.iter().filter_map(|(uri, _)| matches!(uri, SpotifyUri::Episode { .. }).then_some(uri)),
             ExtensionKind::EPISODE_V4,
             |uri, payload| parse_episode_payload(uri, payload, policy),
-        ).await?;
-        resolved.extend(episodes.into_iter().map(|episode| episode.track));
-    }
-    Ok(playlist_tracks_from_resolved(items, resolved))
+        ).await?
+    } else {
+        Vec::new()
+    };
+    let rows = playlist_tracks_from_resolved(
+        items,
+        resolved.iter().map(|track| &track.row).chain(episodes.iter().map(|episode| &episode.track)),
+    ).into();
+    let standing = remember_playlist_tracks(
+        &PLAYLIST_TRACKS_CACHE, memo_key, items, &rows,
+        resolved.into_iter().map(|track| (track.row.id, track.files)),
+    );
+    Ok((rows, standing))
 }
 
 /// Resolves only the first `limit` source items. This is used for compact
@@ -1586,7 +1602,7 @@ async fn fetch_playlist_tracks_limited(
 ) -> Result<Vec<TrackRef>, String> {
     let limited = limited_playlist_items(items, limit);
     let resolved = fetch_tracks(session, limited.iter().map(|(uri, _)| uri)).await?;
-    Ok(playlist_tracks_from_resolved(&limited, resolved))
+    Ok(playlist_tracks_from_resolved(&limited, &resolved))
 }
 
 // ---------------------------------------------------------------------------
@@ -2257,10 +2273,8 @@ fn playlist_rows_key(user: &str, revision: &str, policy: &AvailabilityPolicy) ->
 /// Download marks for rows the caller already holds, preferring `cache_index`.
 async fn held_playlist_marks(
     session: &Session,
-    id: &str,
     playlist: &Playlist,
-    user: &str,
-    revision: &str,
+    memo_key: Option<PlaylistTracksKey>,
     policy: &AvailabilityPolicy,
 ) -> Result<Vec<String>, String> {
     let Some(cache) = session.cache().cloned() else { return Ok(Vec::new()) };
@@ -2268,19 +2282,17 @@ async fn held_playlist_marks(
         .filter(|item| matches!(item.id, SpotifyUri::Track { .. }))
         .map(|item| id_of(&item.id))
         .collect();
-    if let Some(cached) = crate::cache_index::cached_among(ids.iter().map(String::as_str), &cache) {
+    let memo = memo_playlist_tracks(&PLAYLIST_TRACKS_CACHE, memo_key.as_ref());
+    let marks = tokio::task::spawn_blocking(move || {
+        crate::cache_index::cached_among(ids.iter().map(String::as_str), &cache)
+            .or_else(|| memo.map(|memo| memo.held_marks(&cache, &FILE_IDS)))
+    }).await.map_err(|error| format!("playlist cache lookup failed: {error}"))?;
+    if let Some(cached) = marks {
         return Ok(cached);
     }
-    let tracks = match fresh_playlist_tracks_async(policy, user, id, revision, Some(Arc::clone(&cache))).await {
-        Some(tracks) => tracks,
-        None => {
-            let items = playlist_items(playlist);
-            let tracks = fetch_playlist_tracks(session, &items, policy).await?;
-            remember_playlist_tracks(policy, user, id, revision, &items, &tracks);
-            tracks
-        }
-    };
-    let mut cached: Vec<String> = tracks.into_iter().filter(|track| track.cached).map(|track| track.id).collect();
+    let items = playlist_items(playlist);
+    let (tracks, _) = fetch_playlist_tracks(session, &items, policy, memo_key).await?;
+    let mut cached: Vec<String> = tracks.iter().filter(|track| track.cached).map(|track| track.id.clone()).collect();
     cached.sort_unstable();
     cached.dedup();
     Ok(cached)
@@ -2308,8 +2320,9 @@ pub async fn playlist_browse(
     let key = playlist_rows_key(&user, &revision, &policy);
     let source_complete = playlist_rows_complete(
         playlist.length, playlist.contents.items.len(), playlist.contents.items.len());
+    let memo_key = source_complete.then(|| playlist_tracks_key(&policy, &user, id, &revision)).flatten();
     if source_complete && key.is_some() && key.as_deref() == held_key {
-        let cached_ids = held_playlist_marks(session, id, &playlist, &user, &revision, &policy).await;
+        let cached_ids = held_playlist_marks(session, &playlist, memo_key, &policy).await;
         crate::cache_index::save_if_dirty();
         return Ok(PlaylistRead::Unchanged(PlaylistUnchanged {
             cached_ids: cached_ids?,
@@ -2332,17 +2345,13 @@ pub async fn playlist_browse(
             }
         }
     };
-    let cache = session.cache().cloned();
     // A memo hit was memoizable when it was stored; a resolve, when it placed
     // every item with no row waiting on its release date.
-    let (tracks, standing) = match fresh_playlist_tracks_async(&policy, &user, id, &revision, cache).await {
-        Some(tracks) => (tracks, true),
+    let (tracks, standing) = match memo_playlist_tracks(&PLAYLIST_TRACKS_CACHE, memo_key.as_ref()) {
+        Some(memo) => (fresh_playlist_tracks_async(memo, session.cache().cloned()).await?, true),
         None => {
             let items = playlist_items(&playlist);
-            let tracks = fetch_playlist_tracks(session, &items, &policy).await?;
-            remember_playlist_tracks(&policy, &user, id, &revision, &items, &tracks);
-            let standing = playlist_resolve_is_memoizable(&items, &tracks);
-            (tracks, standing)
+            fetch_playlist_tracks(session, &items, &policy, memo_key).await?
         }
     };
     let rows_complete = playlist_rows_complete(
@@ -2365,7 +2374,7 @@ pub async fn playlist_browse(
     remember_playlist_metadata(&user, playlist_meta.clone(), true);
     Ok(PlaylistRead::Changed(PlaylistBrowse {
         playlist: playlist_meta,
-        tracks: tracks.into(),
+        tracks,
         rows_complete,
         excluded_track_ids: Vec::new(),
         tracks_key: key.filter(|_| standing && rows_complete),
@@ -5925,15 +5934,15 @@ mod tests {
             TrackRef { uri: uri_of(&b), ..TrackRef::default() },
         ];
         let items = vec![(a.clone(), Some(1)), (local, None), (b.clone(), Some(3))];
-        let tracks = playlist_tracks_from_resolved(&items, resolved.clone());
+        let tracks = playlist_tracks_from_resolved(&items, &resolved);
         assert_eq!(tracks.iter().map(|r| r.uri.as_str()).collect::<Vec<_>>(), [uri_of(&a), uri_of(&b)]);
         assert!(!playlist_rows_complete(3, items.len(), tracks.len()));
 
         let unresolved = vec![(a.clone(), None), (b.clone(), None)];
-        assert!(!playlist_rows_complete(2, unresolved.len(), playlist_tracks_from_resolved(&unresolved, resolved[..1].to_vec()).len()));
+        assert!(!playlist_rows_complete(2, unresolved.len(), playlist_tracks_from_resolved(&unresolved, &resolved[..1]).len()));
 
         let duplicates = vec![(a.clone(), Some(1)), (b, Some(2)), (a, Some(3))];
-        let dup_tracks = playlist_tracks_from_resolved(&duplicates, resolved);
+        let dup_tracks = playlist_tracks_from_resolved(&duplicates, &resolved);
         assert_eq!((dup_tracks.len(), dup_tracks[0].added_at, dup_tracks[2].added_at), (3, Some(1), Some(3)));
         assert!(playlist_rows_complete(3, duplicates.len(), dup_tracks.len()));
         assert!(!playlist_rows_complete(4, duplicates.len(), dup_tracks.len()));
@@ -6248,7 +6257,7 @@ mod tests {
             name: format!("Song {}", ids.len() - rev_i - 1),
             ..TrackRef::default()
         }).collect();
-        let tracks = playlist_tracks_from_resolved(&limited_playlist_items(&items, SONGWRITER_TRACK_LIMIT), resolved);
+        let tracks = playlist_tracks_from_resolved(&limited_playlist_items(&items, SONGWRITER_TRACK_LIMIT), &resolved);
         assert_eq!(tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
             ["Song 0", "Song 1", "Song 2", "Song 3", "Song 4", "Song 5", "Song 6", "Song 7", "Song 8", "Song 9"]);
     }
@@ -6581,7 +6590,8 @@ mod tests {
         }
         assert!(cached_track_ids(&[ep_row.id.clone()], Some(&cache)).is_empty() && !ep_row.cached);
         ep_row.cached = true;
-        assert!(recompute_cached_marks(std::slice::from_mut(&mut ep_row), Some(&cache)) && !ep_row.cached);
+        let memo = PlaylistMemo { rows: vec![ep_row].into(), files: HashMap::new() };
+        assert!(!memo.rows_with_marks(Some(&cache), &FILE_IDS)[0].cached);
         assert!(cached_track_ids(&["1indexDDDDDDDDDDDDDDDD".into()], None).is_empty());
 
         // Alternatives and played regional files are preserved across metadata refreshes.
@@ -6618,14 +6628,12 @@ mod tests {
 
         // track_is_cached records hits into cache_index.
         let idx_file = file_id(0x5c);
-        let mut idx_track = test_track("4indexAAAAAAAAAAAAAAAA", "Indexed", 1000, test_album("4indexBBBBBBBBBBBBBBBB", "A", Vec::new(), Default::default()), Vec::new());
-        idx_track.files.insert(AudioFileFormat::OGG_VORBIS_96, idx_file);
         let idx_path = cache.file_path(idx_file).unwrap();
         std::fs::create_dir_all(idx_path.parent().unwrap()).unwrap();
         std::fs::write(&idx_path, b"cached before index").unwrap();
-        crate::cache_index::install(dir.0.join("audio-index.json"), vec![idx_file]);
+        crate::cache_index::install(dir.0.join("audio-index.json"), HashSet::from([idx_file]));
         assert_eq!(crate::cache_index::cached_among(["4indexAAAAAAAAAAAAAAAA"], &cache), None);
-        assert!(track_is_cached("4indexAAAAAAAAAAAAAAAA", &idx_track, Some(&cache)));
+        assert!(track_is_cached("4indexAAAAAAAAAAAAAAAA", &[idx_file], &cache));
         assert_eq!(crate::cache_index::cached_among(["4indexAAAAAAAAAAAAAAAA"], &cache), Some(vec!["4indexAAAAAAAAAAAAAAAA".into()]));
         crate::cache_index::uninstall();
 
@@ -6644,59 +6652,107 @@ mod tests {
             assert_ne!(playlist_rows_key("me", "abc", &moved), Some(key.clone()));
         }
 
-        let memo_id = "1memoAAAAAAAAAAAAAAAAA";
-        let memo_file = file_id(0x5a);
-        let mut memo_meta = test_track(memo_id, "Memoized", 1000, test_album("1memoBBBBBBBBBBBBBBBBB", "A", Vec::new(), Default::default()), Vec::new());
-        memo_meta.files.insert(AudioFileFormat::OGG_VORBIS_96, memo_file);
-        remember_track_files(memo_id, &memo_meta);
-        let stored = TrackRef { id: memo_id.into(), uri: format!("spotify:track:{memo_id}"), name: "Memoized".into(), added_at: Some(1_700_000_000_000), ..TrackRef::default() };
+        let memo = Mutex::new(BoundedCache::new(4, no_ttl));
+        let hit = |policy: &AvailabilityPolicy, user: &str, id: &str, revision: &str| {
+            memo_playlist_tracks(&memo, playlist_tracks_key(policy, user, id, revision).as_ref())
+        };
+        let remember = |user, id, revision, items: &[_], rows: &[TrackRef]| {
+            remember_playlist_tracks(
+                &memo, playlist_tracks_key(&policy, user, id, revision), items,
+                &rows.to_vec().into(), std::iter::empty(),
+            );
+        };
+        let stored = TrackRef { uri: "spotify:track:0123456789ABCDEFGHIJKL".into(), ..TrackRef::default() };
         let items = |n: usize| vec![(track_uri_t("0123456789ABCDEFGHIJKL"), None); n];
-        remember_playlist_tracks(&policy, "memo-user", "1memoPlaylist", "rev-a", &items(1), &[stored.clone()]);
+        remember("memo-user", "1memoPlaylist", "rev-a", &items(1), std::slice::from_ref(&stored));
+        assert!(hit(&policy, "memo-user", "1memoPlaylist", "rev-a").is_some());
 
-        let memo_path = cache.file_path(memo_file).unwrap();
-        std::fs::create_dir_all(memo_path.parent().unwrap()).unwrap();
-        std::fs::write(&memo_path, b"audio").unwrap();
-        let hit = fresh_playlist_tracks(&policy, "memo-user", "1memoPlaylist", "rev-a", Some(&cache)).unwrap();
-        assert_eq!((hit.len(), hit[0].added_at, hit[0].cached), (1, Some(1_700_000_000_000), true));
-        std::fs::remove_file(&memo_path).unwrap();
-        assert!(!fresh_playlist_tracks(&policy, "memo-user", "1memoPlaylist", "rev-a", Some(&cache)).unwrap()[0].cached);
-
-        // Refuses moved revision, user, changed policy, empty revision, unknown row, partial resolve, and embargo.
-        assert!(fresh_playlist_tracks(&policy, "memo-user", "1memoPlaylist", "rev-b", Some(&cache)).is_none());
-        assert!(fresh_playlist_tracks(&policy, "other-user", "1memoPlaylist", "rev-a", Some(&cache)).is_none());
+        // Refuses moved revision, user, changed policy, empty revision, partial resolve, and embargo.
+        assert!(hit(&policy, "memo-user", "1memoPlaylist", "rev-b").is_none());
+        assert!(hit(&policy, "other-user", "1memoPlaylist", "rev-a").is_none());
         for changed in [
             AvailabilityPolicy { country: "DE".into(), ..policy.clone() },
             AvailabilityPolicy { catalogue: "free".into(), ..policy.clone() },
             AvailabilityPolicy { filter_explicit: true, ..policy.clone() },
         ] {
-            assert!(fresh_playlist_tracks(&changed, "memo-user", "1memoPlaylist", "rev-a", None).is_none());
+            assert!(hit(&changed, "memo-user", "1memoPlaylist", "rev-a").is_none());
         }
-        remember_playlist_tracks(&policy, "memo-user", "1memoEmpty", "", &items(1), &[stored]);
-        assert!(fresh_playlist_tracks(&policy, "memo-user", "1memoEmpty", "", Some(&cache)).is_none());
-
-        let unknown = TrackRef { id: "1memoCCCCCCCCCCCCCCCCC".into(), ..TrackRef::default() };
-        remember_playlist_tracks(&policy, "memo-user", "1memoUnknown", "rev-c", &items(1), &[unknown]);
-        assert!(fresh_playlist_tracks(&policy, "memo-user", "1memoUnknown", "rev-c", Some(&cache)).is_none());
+        remember("memo-user", "1memoEmpty", "", &items(1), &[stored]);
+        assert!(hit(&policy, "memo-user", "1memoEmpty", "").is_none());
 
         let rows = [
             TrackRef { id: "1partialAAAAAAAAAAAAAAA".into(), ..TrackRef::default() },
             TrackRef { id: "1partialBBBBBBBBBBBBBBB".into(), ..TrackRef::default() },
         ];
-        remember_playlist_tracks(&policy, "partial-user", "1partialPl", "rev-a", &items(2), &rows[..1]);
-        assert!(fresh_playlist_tracks(&policy, "partial-user", "1partialPl", "rev-a", None).is_none());
-        remember_playlist_tracks(&policy, "partial-user", "1partialPl", "rev-a", &items(2), &rows);
-        assert!(fresh_playlist_tracks(&policy, "partial-user", "1partialPl", "rev-a", None).is_some());
+        remember("partial-user", "1partialPl", "rev-a", &items(2), &rows[..1]);
+        assert!(hit(&policy, "partial-user", "1partialPl", "rev-a").is_none());
+        remember("partial-user", "1partialPl", "rev-a", &items(2), &rows);
+        assert!(hit(&policy, "partial-user", "1partialPl", "rev-a").is_some());
         let dup_rows = [rows[0].clone(), rows[0].clone(), rows[1].clone()];
-        remember_playlist_tracks(&policy, "partial-user", "1partialDup", "rev-a", &items(3), &dup_rows);
-        assert!(fresh_playlist_tracks(&policy, "partial-user", "1partialDup", "rev-a", None).is_some());
-        remember_playlist_tracks(&policy, "partial-user", "1partialDupLoss", "rev-a", &items(3), &dup_rows[..2]);
-        assert!(fresh_playlist_tracks(&policy, "partial-user", "1partialDupLoss", "rev-a", None).is_none());
+        remember("partial-user", "1partialDup", "rev-a", &items(3), &dup_rows);
+        assert!(hit(&policy, "partial-user", "1partialDup", "rev-a").is_some());
+        remember("partial-user", "1partialDupLoss", "rev-a", &items(3), &dup_rows[..2]);
+        assert!(hit(&policy, "partial-user", "1partialDupLoss", "rev-a").is_none());
 
         let embargoed = [TrackRef { id: "1embargoAAAAAAAAAAAAAA".into(), unavailable: true, unavailable_reason: Some(RELEASE_EMBARGO_REASON.into()), ..TrackRef::default() }];
-        remember_playlist_tracks(&policy, "embargo-user", "1embargoPl", "rev-a", &items(1), &embargoed);
-        assert!(fresh_playlist_tracks(&policy, "embargo-user", "1embargoPl", "rev-a", None).is_none());
+        remember("embargo-user", "1embargoPl", "rev-a", &items(1), &embargoed);
+        assert!(hit(&policy, "embargo-user", "1embargoPl", "rev-a").is_none());
         let settled = [TrackRef { id: "1embargoAAAAAAAAAAAAAA".into(), unavailable: true, unavailable_reason: Some("not available in your country".into()), ..TrackRef::default() }];
-        remember_playlist_tracks(&policy, "embargo-user", "1embargoSettled", "rev-a", &items(1), &settled);
-        assert!(fresh_playlist_tracks(&policy, "embargo-user", "1embargoSettled", "rev-a", None).is_some());
+        remember("embargo-user", "1embargoSettled", "rev-a", &items(1), &settled);
+        assert!(hit(&policy, "embargo-user", "1embargoSettled", "rev-a").is_some());
+    }
+
+    #[test]
+    fn warm_playlist_marks_survive_file_index_eviction_and_follow_disk_hits() {
+        let dir = TempDir::new();
+        let cache = dir.audio_cache();
+        let id = "0123456789ABCDEFGHIJKL";
+        let track = track_uri_t(id);
+        let episode = SpotifyUri::from_uri(&format!("spotify:episode:{id}")).unwrap();
+        let items = [(track.clone(), Some(1)), (episode.clone(), None), (track.clone(), Some(3))];
+        let (original, playback) = (file_id(0x5a), file_id(0x5b));
+        let mut index = HashMap::new();
+        let now = Instant::now();
+        remember_playback_file(&mut index, id, original, now);
+        let memo = Mutex::new(BoundedCache::new(4, no_ttl));
+        let key = playlist_tracks_key(&us_policy(false), "warm-user", "warm-playlist", "rev-a");
+        let rows = [
+            TrackRef { id: id.into(), uri: uri_of(&track), unavailable: true, ..TrackRef::default() },
+            TrackRef { id: id.into(), uri: uri_of(&episode), ..TrackRef::default() },
+        ];
+        let rows = playlist_tracks_from_resolved(&items, &rows).into();
+        remember_playlist_tracks(&memo, key.clone(), &items, &rows, [
+            (id.to_owned(), Arc::clone(&index[id].files)),
+        ]);
+
+        let newer = now + Duration::from_secs(1);
+        for i in 0..FILE_IDS_CAPACITY {
+            remember_playback_file(&mut index, &format!("unrelated-{i}"), original, newer);
+        }
+        assert!(!index.contains_key(id));
+        let file_index = RwLock::new(index);
+        let cached = || memo_playlist_tracks(&memo, key.as_ref()).unwrap();
+
+        let write_file = |file_id| {
+            let path = cache.file_path(file_id).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"audio").unwrap();
+            path
+        };
+        let original_path = write_file(original);
+        let marked = cached().rows_with_marks(Some(&cache), &file_index);
+        assert_eq!(marked.iter().map(|row| (row.added_at, row.unavailable, row.cached)).collect::<Vec<_>>(),
+            [(Some(1), true, true), (None, false, false), (Some(3), true, true)]);
+        assert_eq!(cached().held_marks(&cache, &file_index), [id]);
+
+        std::fs::remove_file(original_path).unwrap();
+        remember_playback_file(&mut file_index.write().unwrap(), id, playback, newer);
+        assert!(cached().held_marks(&cache, &file_index).is_empty(), "a remembered ID alone is not a disk hit");
+        let playback_path = write_file(playback);
+        assert_eq!(cached().held_marks(&cache, &file_index), [id]);
+        assert!(cached().rows_with_marks(Some(&cache), &file_index)[0].cached);
+        std::fs::remove_file(playback_path).unwrap();
+        assert!(cached().held_marks(&cache, &file_index).is_empty());
+        assert!(!cached().rows_with_marks(Some(&cache), &file_index)[0].cached);
     }
 }

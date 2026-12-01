@@ -16,8 +16,8 @@ use tokio::sync::{broadcast, mpsc as tokio_mpsc, oneshot, watch};
 
 use crate::app::{
     clear_playback_snapshot, engine_state_dir, load_app_settings, load_playback_snapshot,
-    save_playback_snapshot, save_playback_transport, PlaybackSnapshot, TransportFields,
-    TransportSnapshot,
+    save_playback_snapshot, save_playback_transport, unmark_cached_rows, PlaybackSnapshot,
+    TransportFields, TransportSnapshot,
 };
 use crate::log;
 use crate::presentation;
@@ -43,19 +43,10 @@ pub enum StateLine {
     CacheMarksReset,
 }
 
-/// Clears session-live download marks from a shared queue slice (COW).
-pub fn unmark_cached_rows(rows: &mut Arc<[Track]>) {
-    if rows.iter().any(|row| row.cached) {
-        for row in Arc::make_mut(rows) {
-            row.cached = false;
-        }
-    }
-}
-
 /// Snapshot restored at startup (paused) or after an editor preview closes.
 #[derive(Debug, Clone)]
 pub struct RestoreSnapshot {
-    pub queue: Vec<Track>,
+    pub queue: Arc<[Track]>,
     pub transport: TransportFields,
     pub resume_playing: bool,
 }
@@ -63,7 +54,7 @@ pub struct RestoreSnapshot {
 impl RestoreSnapshot {
     pub fn from_playback(state: &PlaybackState, resume_playing: bool) -> Self {
         Self {
-            queue: state.queue.to_vec(),
+            queue: Arc::clone(&state.queue),
             transport: TransportFields::from_playback(state),
             resume_playing,
         }
@@ -80,9 +71,7 @@ impl RestoreSnapshot {
     }
 
     fn normalized(mut self) -> Self {
-        for track in &mut self.queue {
-            track.cached = false;
-        }
+        unmark_cached_rows(&mut self.queue);
         let requested = self.transport.current_index.unwrap_or(0);
         self.transport.current_index = if self.queue.is_empty() {
             None
@@ -103,16 +92,7 @@ impl RestoreSnapshot {
     }
 
     fn durable(&self) -> PlaybackSnapshot {
-        let mut state = PlaybackState::default();
-        state.queue = self.queue.as_slice().into();
-        state.current_index = self.transport.current_index;
-        state.position_ms = self.transport.position_ms;
-        state.volume = self.transport.volume;
-        state.shuffle = self.transport.shuffle;
-        state.repeat = self.transport.repeat.clone();
-        state.track_speed = self.transport.track_speed;
-        state.episode_speed = self.transport.episode_speed;
-        PlaybackSnapshot::from_playback(&state)
+        PlaybackSnapshot::from_parts(Arc::clone(&self.queue), self.transport.clone())
     }
 }
 
@@ -120,7 +100,6 @@ impl RestoreSnapshot {
 struct RestorePlan {
     snapshot: RestoreSnapshot,
     sent: bool,
-    only_if_preview: bool,
     preview_lease_id: Option<u64>,
 }
 
@@ -517,7 +496,6 @@ impl EngineHost {
                     *pending = Some(RestorePlan {
                         snapshot: RestoreSnapshot::from_durable(snapshot.clone()),
                         sent: false,
-                        only_if_preview: false,
                         preview_lease_id: None,
                     });
                     drop(pending);
@@ -560,7 +538,7 @@ impl EngineHost {
             return false;
         }
         let pending = self.restore_pending.lock();
-        let Some(plan) = pending.as_ref().filter(|plan| !plan.only_if_preview) else {
+        let Some(plan) = pending.as_ref().filter(|plan| plan.preview_lease_id.is_none()) else {
             return false;
         };
         let snapshot = &plan.snapshot;
@@ -572,7 +550,7 @@ impl EngineHost {
         target.track_speed = t.track_speed;
         target.episode_speed = t.episode_speed;
         target.current_index = t.current_index;
-        target.queue = Arc::from(snapshot.queue.clone());
+        target.queue = Arc::clone(&snapshot.queue);
         if let Some(track) = t.current_index.and_then(|idx| snapshot.queue.get(idx)) {
             target.current_uri = track.uri.clone();
             target.context = track.context.clone();
@@ -609,7 +587,7 @@ impl EngineHost {
         self.restore_pending
             .lock()
             .as_ref()
-            .is_some_and(|plan| !plan.only_if_preview)
+            .is_some_and(|plan| plan.preview_lease_id.is_none())
     }
 
     /// Claims the one-shot startup restore on the first `ready` state.
@@ -620,7 +598,7 @@ impl EngineHost {
         let mut pending = self.restore_pending.lock();
         let plan = pending
             .as_mut()
-            .filter(|plan| !plan.only_if_preview && !plan.sent)?;
+            .filter(|plan| plan.preview_lease_id.is_none() && !plan.sent)?;
         plan.sent = true;
         Some(plan.snapshot.clone())
     }
@@ -633,7 +611,7 @@ impl EngineHost {
             let _ = rx.await;
         }
         let mut pending = self.restore_pending.lock();
-        if pending.as_ref().is_some_and(|plan| plan.only_if_preview) {
+        if pending.as_ref().is_some_and(|plan| plan.preview_lease_id.is_some()) {
             return None;
         }
         *pending = None;
@@ -642,11 +620,18 @@ impl EngineHost {
             .lock()
             .clone()
             .filter(|s| s.auth_state == "ready" && !s.preview)?;
-        *self.last_state.lock() = Some(state.clone());
-        self.queue_generation.fetch_add(1, Ordering::AcqRel);
+        self.store_persistable_state(&state);
         drop(pending);
         self.mark_persistence_dirty();
         Some(state)
+    }
+
+    fn store_persistable_state(&self, state: &PlaybackState) {
+        let mut last = self.last_state.lock();
+        if last.as_ref().is_none_or(|old| !Arc::ptr_eq(&old.queue, &state.queue)) {
+            self.queue_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        *last = Some(state.clone());
     }
 
     // ------------------------------------------------------------------
@@ -791,7 +776,7 @@ impl EngineHost {
 
     pub async fn play_queue(
         &self,
-        queue: &[Track],
+        queue: Vec<Track>,
         index: usize,
         position_ms: u32,
         context: &str,
@@ -800,7 +785,7 @@ impl EngineHost {
     ) -> Result<(), String> {
         *self.playlist_install.lock() = None;
         self.send_command(EngineCommand::PlayQueue {
-            queue: queue.to_vec(),
+            queue,
             index,
             position_ms,
             context: context.to_owned(),
@@ -941,7 +926,7 @@ impl EngineHost {
         let snapshot = {
             let mut pending = self.restore_pending.lock();
             let Some(plan) = pending.as_mut().filter(|plan| {
-                plan.only_if_preview && plan.preview_lease_id == Some(preview_lease_id)
+                plan.preview_lease_id == Some(preview_lease_id)
             }) else {
                 return Ok(());
             };
@@ -953,7 +938,7 @@ impl EngineHost {
         };
         let result = self
             .send_command(EngineCommand::RestoreQueue {
-                queue: snapshot.queue,
+                queue: snapshot.queue.to_vec(),
                 index: snapshot.transport.current_index.unwrap_or(0),
                 position_ms: snapshot.transport.position_ms,
                 context: String::new(),
@@ -1194,7 +1179,7 @@ impl EngineHost {
 
     fn clear_preview_restore_pending(&self) {
         let mut pending = self.restore_pending.lock();
-        if pending.as_ref().is_some_and(|plan| plan.only_if_preview) {
+        if pending.as_ref().is_some_and(|plan| plan.preview_lease_id.is_some()) {
             *pending = None;
         }
     }
@@ -1202,7 +1187,6 @@ impl EngineHost {
     fn capture_preview_restore(&self, preview_lease_id: u64) {
         let mut pending = self.restore_pending.lock();
         if let Some(plan) = pending.as_mut() {
-            plan.only_if_preview = true;
             plan.preview_lease_id = Some(preview_lease_id);
             plan.sent = false;
             return;
@@ -1219,7 +1203,6 @@ impl EngineHost {
         *pending = Some(RestorePlan {
             snapshot: RestoreSnapshot::from_playback(&state, state.playing),
             sent: false,
-            only_if_preview: true,
             preview_lease_id: Some(preview_lease_id),
         });
     }
@@ -1228,7 +1211,7 @@ impl EngineHost {
         let mut pending = self.restore_pending.lock();
         let Some(plan) = pending
             .as_mut()
-            .filter(|plan| plan.only_if_preview && plan.preview_lease_id == Some(preview_lease_id))
+            .filter(|plan| plan.preview_lease_id == Some(preview_lease_id))
         else {
             return;
         };
@@ -1326,20 +1309,19 @@ impl EngineHost {
         }
         if was_preview
             && !state.preview
-            && pending.as_ref().is_some_and(|plan| plan.only_if_preview)
+            && pending.as_ref().is_some_and(|plan| plan.preview_lease_id.is_some())
         {
             *pending = None;
         }
         let suppress_broadcast = pending
             .as_ref()
-            .is_some_and(|plan| !plan.only_if_preview && plan.sent && state.auth_state == "ready");
+            .is_some_and(|plan| plan.preview_lease_id.is_none() && plan.sent && state.auth_state == "ready");
         let suppress_snapshot = state.preview
             || pending
                 .as_ref()
-                .is_some_and(|plan| !plan.only_if_preview && state.auth_state == "ready");
+                .is_some_and(|plan| plan.preview_lease_id.is_none() && state.auth_state == "ready");
         if !suppress_snapshot {
-            *self.last_state.lock() = Some(state.clone());
-            self.queue_generation.fetch_add(1, Ordering::AcqRel);
+            self.store_persistable_state(&state);
             drop(pending);
             self.mark_persistence_dirty();
         } else {
@@ -1685,7 +1667,7 @@ mod tests {
         let mut t1 = track("b", false);
         t1.cached = true;
         let snapshot = RestoreSnapshot {
-            queue: vec![t0, t1],
+            queue: Arc::from([t0, t1]),
             transport: TransportFields {
                 current_index: Some(0),
                 position_ms: 90_000,
@@ -1753,7 +1735,7 @@ mod tests {
             preview_active: AtomicBool::new(false),
             restore_pending: Mutex::new(Some(RestorePlan {
                 snapshot: RestoreSnapshot {
-                    queue: vec![track("a", false), track("b", false)],
+                    queue: Arc::from([track("a", false), track("b", false)]),
                     transport: TransportFields {
                         current_index: Some(0),
                         position_ms: 42_000,
@@ -1766,7 +1748,6 @@ mod tests {
                     resume_playing: false,
                 },
                 sent: false,
-                only_if_preview: false,
                 preview_lease_id: None,
             })),
             startup_restore_load: Arc::new(StartupRestoreLoad::already_done()),

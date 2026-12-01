@@ -52,6 +52,7 @@ pub struct EngineConfig {
 }
 
 /// Result of executing a playback/session command on the engine actor.
+/// Track commands report the accepted queue/playhead; the decoder may still be paced.
 #[derive(Debug, Clone, Copy)]
 pub struct CommandOutcome {
     pub changed: bool,

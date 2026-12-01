@@ -12,12 +12,11 @@ use librespot_metadata::audio::{AudioFileFormat, AudioFiles, AudioItem};
 use crate::atomic::replace_file_atomically;
 use crate::types::TrackWaveform;
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer, Signal};
-use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
-use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::formats::{SeekMode, SeekTo};
+use symphonia::core::io::MediaSource;
 use symphonia::core::probe::Hint;
+use librespot_playback::decoder::SymphoniaDecoder;
 use tokio::sync::{Semaphore, mpsc};
 
 const SAMPLE_RATE: u64 = 44_100;
@@ -561,16 +560,16 @@ fn select_file(
     files: &AudioFiles,
     cache: &Cache,
 ) -> Result<(AudioFileFormat, FileId, usize), String> {
-    let find = |cached_only: bool| {
-        SUPPORTED_FORMATS.iter().find_map(|(format, rate)| {
-            let file_id = files.get(format).copied()?;
-            let is_cached = cache.file_path(file_id).is_some_and(|path| path.is_file());
-            (!cached_only || is_cached).then_some((*format, file_id, *rate))
-        })
-    };
-    find(true)
-        .or_else(|| find(false))
-        .ok_or_else(|| "track has no supported audio file for waveform extraction".to_owned())
+    let mut fallback = None;
+    for &(format, rate) in SUPPORTED_FORMATS {
+        let Some(&file_id) = files.get(&format) else { continue };
+        let candidate = (format, file_id, rate);
+        fallback.get_or_insert(candidate);
+        if cache.file_path(file_id).is_some_and(|path| path.is_file()) {
+            return Ok(candidate);
+        }
+    }
+    fallback.ok_or_else(|| "track has no supported audio file for waveform extraction".to_owned())
 }
 
 fn decode_audio(
@@ -592,46 +591,8 @@ fn decode_audio(
     if let Some(mime) = AudioFiles::mime_type(format) {
         hint.mime_type(mime);
     }
-    let mss = MediaSourceStream::new(
-        Box::new(source),
-        MediaSourceStreamOptions {
-            buffer_len: librespot_audio::AudioFetchParams::get().minimum_download_size,
-        },
-    );
-    let format_opts = FormatOptions {
-        enable_gapless: true,
-        ..Default::default()
-    };
-    let mut probe_result = symphonia::default::get_probe()
-        .format(&hint, mss, &format_opts, &MetadataOptions::default())
+    let (mut probe_result, mut decoder, track_id) = SymphoniaDecoder::probe(source, hint)
         .map_err(|error| format!("could not decode track audio: {error}"))?;
-    let track = probe_result
-        .format
-        .default_track()
-        .ok_or_else(|| "could not decode track audio: missing default track".to_owned())?;
-    let track_id = track.id;
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|error| format!("could not decode track audio: {error}"))?;
-    let rate = decoder
-        .codec_params()
-        .sample_rate
-        .ok_or_else(|| "could not decode track audio: missing sample rate".to_owned())?;
-    if u64::from(rate) != SAMPLE_RATE {
-        return Err(format!(
-            "could not decode track audio: unsupported sample rate {rate}"
-        ));
-    }
-    let channels = decoder
-        .codec_params()
-        .channels
-        .ok_or_else(|| "could not decode track audio: missing channel configuration".to_owned())?;
-    if channels.count() != CHANNELS {
-        return Err(format!(
-            "could not decode track audio: unsupported channel count {}",
-            channels.count()
-        ));
-    }
     probe_result
         .format
         .seek(

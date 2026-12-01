@@ -6,7 +6,8 @@
   import TrackList from "../components/TrackList.svelte";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
-  import MediaCard from "../components/MediaCard.svelte";
+  import BrowseCard from "./BrowseCard.svelte";
+  import BrowseSectionHeading from "./BrowseSectionHeading.svelte";
   import SkeletonRows from "../components/SkeletonRows.svelte";
   import { playlistSubtitle } from "../lib/artist.js";
 
@@ -167,6 +168,15 @@
   });
 </script>
 
+{#snippet resultGrid(title, cards, note, hidden)}
+  <div class="section" aria-hidden={hidden}>
+    <BrowseSectionHeading {title} {note} />
+    <div class="grid">
+      {@render cards()}
+    </div>
+  </div>
+{/snippet}
+
 <section class="view page">
   <div class="search-intro">
     <h1 class="page-title">
@@ -180,10 +190,9 @@
   {#if !search.submitted}
     {#if opened.length}
       <div class="section search-idle">
-        <div class="section-head">
-          <h2 class="section-title">Recent</h2>
+        <BrowseSectionHeading title="Recent">
           <button class="link-more" onclick={() => writeOpened([])}>Clear</button>
-        </div>
+        </BrowseSectionHeading>
         <div class="recent-grid">
           {#each opened as entry (entry.kind + entry.id)}
             {@const playing = entry.kind === "track" && entry.track.uri === playback.current_uri}
@@ -208,10 +217,9 @@
     {/if}
     {#if recents.length}
       <div class="section" class:search-idle={!opened.length}>
-        <div class="section-head">
-          <h2 class="section-title">Searches</h2>
+        <BrowseSectionHeading title="Searches">
           <button class="link-more" onclick={() => writeRecents([])}>Clear</button>
-        </div>
+        </BrowseSectionHeading>
         <div class="chips">
           {#each recents as q (q)}
             <span class="chip">
@@ -246,7 +254,7 @@
   {:else if !search.results}
     <div class="search-split" aria-busy="true" aria-label="Searching">
       <div class="split-top">
-        <div class="section-head"><h2 class="section-title">Top result</h2></div>
+        <BrowseSectionHeading title="Top result" />
         <div class="top-result glass-card sk-top">
           <span class="skeleton" style="width:92px;height:92px;border-radius:var(--r3)"></span>
           <span style="min-width:0;display:block">
@@ -256,18 +264,16 @@
         </div>
       </div>
       <div class="split-songs">
-        <div class="section-head"><h2 class="section-title">Songs</h2></div>
+        <BrowseSectionHeading title="Songs" />
         <SkeletonRows count={5} trailing />
       </div>
     </div>
 
     {#each ["Playlists", "Albums", "Artists"] as heading (heading)}
-      <div class="section" aria-hidden="true">
-        <div class="section-head"><h2 class="section-title">{heading}</h2></div>
-        <div class="grid">
-          <SkeletonRows kind="cards" count={6} circle={heading === "Artists"} />
-        </div>
-      </div>
+      {#snippet cards()}
+        <SkeletonRows kind="cards" count={6} circle={heading === "Artists"} />
+      {/snippet}
+      {@render resultGrid(heading, cards, undefined, true)}
     {/each}
   {:else if empty}
     <div class="empty">
@@ -285,7 +291,7 @@
       {#if top}
         {@const topTone = coverTone(top.cover_url || top.cover_urls, top.id)}
         <div class="split-top">
-          <div class="section-head"><h2 class="section-title">Top result</h2></div>
+          <BrowseSectionHeading title="Top result" />
           <button
             class="top-result glass-card"
             style:--tone-wash={topTone.wash}
@@ -304,14 +310,10 @@
 
       {#if tracks.length}
         <div class="split-songs">
-          <div class="section-head">
-            <h2 class="section-title">Songs</h2>
-            {#if !search.link && tracks.length > visibleTracks.length}
-              <button class="link-more" onclick={() => navigate("search-songs", search.query)}>
-                See all<Icon name="fwd" size={12} />
-              </button>
-            {/if}
-          </div>
+          <BrowseSectionHeading
+            title="Songs"
+            onSeeAll={!search.link && tracks.length > visibleTracks.length ? () => navigate("search-songs", search.query) : undefined}
+          />
           <TrackList tracks={visibleTracks} playFrom={playTrack} showAlbum={false} showHead={false} disableWindowing queueContext="search" />
         </div>
       {/if}
@@ -321,95 +323,71 @@
     {/if}
 
     {#if playlists.length}
-      <div class="section">
-        <div class="section-head"><h2 class="section-title">Playlists</h2></div>
-        <div class="grid">
-          {#each playlists as pl (pl.id)}
-            <MediaCard
-              id={pl.id}
-              name={pl.name}
-              sub={playlistSubtitle(pl)}
-              src={pl.cover_url}
-              srcs={pl.cover_urls ?? []}
-              onOpen={() => openPlaylist(pl)}
-              onPlay={() => { keep("playlist", pl, pl.owner || playlistSubtitle(pl)); play(pl.id, playPlaylistById, "Could not play this playlist."); }}
-              playDisabled={!!busy.id}
-              playBusy={busy.id === pl.id}
-            />
-          {/each}
-        </div>
-      </div>
+      {#snippet cards()}
+        {#each playlists as pl (pl.id)}
+          <BrowseCard
+            item={pl}
+            sub={playlistSubtitle(pl)}
+            srcs={pl.cover_urls}
+            onOpen={() => openPlaylist(pl)}
+            onPlay={() => { keep("playlist", pl, pl.owner || playlistSubtitle(pl)); play(pl.id, playPlaylistById, "Could not play this playlist."); }}
+            busyId={busy.id}
+          />
+        {/each}
+      {/snippet}
+      {@render resultGrid("Playlists", cards)}
     {/if}
 
     {#if albums.length}
-      <div class="section">
-        <div class="section-head"><h2 class="section-title">Albums</h2></div>
-        <div class="grid">
-          {#each albums as al (al.id)}
-            <MediaCard
-              id={al.id}
-              name={al.name}
-              sub={[al.year || null, al.artist_names.join(", ")].filter(Boolean).join(" · ")}
-              src={al.cover_url}
-              onOpen={() => openAlbum(al)}
-              onPlay={() => { keep("album", al, al.artist_names.join(", ")); play(al.id, playAlbumById, "Could not play this release."); }}
-              playDisabled={!!busy.id}
-              playBusy={busy.id === al.id}
-            />
-          {/each}
-        </div>
-      </div>
+      {#snippet cards()}
+        {#each albums as al (al.id)}
+          <BrowseCard
+            item={al}
+            sub={[al.year || null, al.artist_names.join(", ")].filter(Boolean).join(" · ")}
+            onOpen={() => openAlbum(al)}
+            onPlay={() => { keep("album", al, al.artist_names.join(", ")); play(al.id, playAlbumById, "Could not play this release."); }}
+            busyId={busy.id}
+          />
+        {/each}
+      {/snippet}
+      {@render resultGrid("Albums", cards)}
     {/if}
 
     {#if playError}<p class="inline-error" role="alert">{playError}</p>{/if}
 
     {#if shows.length}
-      <div class="section">
-        <div class="section-head"><h2 class="section-title">Podcasts</h2></div>
-        <div class="grid">
-          {#each shows as show (show.id)}
-            <MediaCard
-              id={show.id}
-              name={show.name}
-              sub={show.publisher || "Podcast"}
-              src={show.cover_url}
-              onOpen={() => openShow(show)}
-            />
-          {/each}
-        </div>
-      </div>
+      {#snippet cards()}
+        {#each shows as show (show.id)}
+          <BrowseCard item={show} sub={show.publisher || "Podcast"} onOpen={() => openShow(show)} />
+        {/each}
+      {/snippet}
+      {@render resultGrid("Podcasts", cards)}
     {/if}
 
     {#if episodes.length}
-      <div class="section">
-        <div class="section-head"><h2 class="section-title">Episodes <span class="section-note">audio only</span></h2></div>
-        <div class="grid">
-          {#each episodes as ep (ep.track.id)}
-            {@const epPlaying = ep.track.uri === playback.current_uri && playback.playing}
-            <MediaCard
-              id={ep.track.id}
-              name={ep.track.name}
-              sub={ep.show_name}
-              src={ep.track.cover_url}
-              onOpen={() => openEpisode(ep)}
-              onPlay={ep.track.unavailable ? null : () => playEpisode(ep)}
-              playIcon={epPlaying ? "pause" : "play"}
-              playLabel={`${epPlaying ? "Pause" : "Play"} ${ep.track.name}`}
-            />
-          {/each}
-        </div>
-      </div>
+      {#snippet cards()}
+        {#each episodes as ep (ep.track.id)}
+          {@const epPlaying = ep.track.uri === playback.current_uri && playback.playing}
+          <BrowseCard
+            item={ep.track}
+            sub={ep.show_name}
+            onOpen={() => openEpisode(ep)}
+            onPlay={ep.track.unavailable ? null : () => playEpisode(ep)}
+            playIcon={epPlaying ? "pause" : "play"}
+            playLabel={`${epPlaying ? "Pause" : "Play"} ${ep.track.name}`}
+          />
+        {/each}
+      {/snippet}
+      {@render resultGrid("Episodes", cards, "audio only")}
     {/if}
 
     {#if artists.length}
-      <div class="section">
-        <div class="section-head"><h2 class="section-title">Artists</h2></div>
-        <div class="grid">
-          {#each artists as ar (ar.id)}
-            <MediaCard id={ar.id} name={ar.name} sub="Artist" src={ar.cover_url} circle onOpen={() => openArtist(ar)} />
-          {/each}
-        </div>
-      </div>
+      {#snippet cards()}
+        {#each artists as ar (ar.id)}
+          <BrowseCard item={ar} sub="Artist" circle onOpen={() => openArtist(ar)} />
+        {/each}
+      {/snippet}
+      {@render resultGrid("Artists", cards)}
     {/if}
   {/if}
 </section>

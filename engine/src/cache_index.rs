@@ -6,8 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use librespot_core::FileId;
 use librespot_core::cache::Cache;
@@ -15,13 +15,15 @@ use serde::{Deserialize, Serialize};
 
 struct Index {
     path: PathBuf,
-    tracks: HashMap<String, Vec<FileId>>,
+    tracks: HashMap<String, Arc<Vec<FileId>>>,
     /// Files on disk that no track is known for.
     unmapped: HashSet<FileId>,
     dirty: bool,
+    revision: u64,
 }
 
 static INDEX: Mutex<Option<Index>> = Mutex::new(None);
+static REVISION: AtomicU64 = AtomicU64::new(0);
 /// Serializes disk writes (`WRITE_LOCK -> INDEX`).
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 static SAVE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -47,7 +49,7 @@ fn file_from_hex(hex: &str) -> Option<FileId> {
     Some(FileId::from_raw(&bytes))
 }
 
-fn on_disk(cache: &Cache, file_id: FileId) -> bool {
+pub(crate) fn on_disk(cache: &Cache, file_id: FileId) -> bool {
     cache
         .file_path(file_id)
         .is_some_and(|path| std::fs::exists(path).unwrap_or(false))
@@ -61,13 +63,16 @@ fn is_dirty() -> bool {
         .is_some_and(|index| index.dirty)
 }
 
-/// Opens the index at `path` against `cached_files`, pruning missing files and tracking unmapped ones.
-pub fn install(path: PathBuf, cached_files: Vec<FileId>) {
+fn next_revision() -> u64 {
+    REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Opens the index against the known files on disk.
+pub fn install(path: PathBuf, mut unmapped: HashSet<FileId>) {
     let stored: Stored = std::fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    let mut unmapped: HashSet<FileId> = cached_files.into_iter().collect();
     let present = unmapped.clone();
     let mut dirty = false;
     let mut tracks = HashMap::with_capacity(stored.tracks.len());
@@ -83,7 +88,7 @@ pub fn install(path: PathBuf, cached_files: Vec<FileId>) {
             unmapped.remove(file_id);
         }
         if !files.is_empty() {
-            tracks.insert(track, files);
+            tracks.insert(track, Arc::new(files));
         }
     }
     *INDEX.lock().expect("cache index mutex poisoned") = Some(Index {
@@ -91,6 +96,7 @@ pub fn install(path: PathBuf, cached_files: Vec<FileId>) {
         tracks,
         unmapped,
         dirty,
+        revision: next_revision(),
     });
     save_if_dirty_sync();
 }
@@ -98,22 +104,51 @@ pub fn install(path: PathBuf, cached_files: Vec<FileId>) {
 pub fn record(track_id: &str, file_id: FileId) {
     let mut guard = INDEX.lock().expect("cache index mutex poisoned");
     let Some(index) = guard.as_mut() else { return };
-    index.unmapped.remove(&file_id);
-    let files = index.tracks.entry(track_id.to_owned()).or_default();
-    if !files.contains(&file_id) {
-        files.push(file_id);
-        index.dirty = true;
+    index.record(track_id, file_id);
+}
+
+impl Index {
+    fn record(&mut self, track_id: &str, file_id: FileId) {
+        // A re-record can mean the same file was rewritten while a lookup
+        // was probing it, even when the mapping itself is unchanged.
+        self.revision = next_revision();
+        self.unmapped.remove(&file_id);
+        if let Some(files) = self.tracks.get_mut(track_id) {
+            if files.contains(&file_id) {
+                return;
+            }
+            Arc::make_mut(files).push(file_id);
+        } else {
+            self.tracks.insert(track_id.to_owned(), Arc::new(vec![file_id]));
+        }
+        self.dirty = true;
+    }
+
+    fn prune(&mut self, unmapped: &[FileId], hints: &[(FileId, &str)]) {
+        for file in unmapped {
+            self.unmapped.remove(file);
+        }
+        for &(file, track) in hints {
+            if let Some(files) = self.tracks.get_mut(track) {
+                Arc::make_mut(files).retain(|held| *held != file);
+                if files.is_empty() {
+                    self.tracks.remove(track);
+                }
+            }
+        }
+        self.dirty |= !hints.is_empty();
+        self.revision = next_revision();
     }
 }
 
 pub fn forget_file(file_id: FileId) {
     let mut guard = INDEX.lock().expect("cache index mutex poisoned");
     let Some(index) = guard.as_mut() else { return };
+    index.revision = next_revision();
     index.unmapped.remove(&file_id);
     index.tracks.retain(|_, files| {
-        let before = files.len();
-        files.retain(|held| *held != file_id);
-        if files.len() != before {
+        if files.contains(&file_id) {
+            Arc::make_mut(files).retain(|held| *held != file_id);
             index.dirty = true;
         }
         !files.is_empty()
@@ -123,6 +158,7 @@ pub fn forget_file(file_id: FileId) {
 pub fn clear() {
     let mut guard = INDEX.lock().expect("cache index mutex poisoned");
     let Some(index) = guard.as_mut() else { return };
+    index.revision = next_revision();
     index.dirty |= !index.tracks.is_empty();
     index.tracks.clear();
     index.unmapped.clear();
@@ -133,33 +169,56 @@ pub fn cached_among<'a>(
     ids: impl IntoIterator<Item = &'a str>,
     cache: &Cache,
 ) -> Option<Vec<String>> {
-    let mut guard = INDEX.lock().expect("cache index mutex poisoned");
-    let index = guard.as_mut()?;
-    if !index.unmapped.is_empty() {
-        index.unmapped.retain(|file_id| on_disk(cache, *file_id));
-        if !index.unmapped.is_empty() {
-            return None;
+    cached_among_by(&INDEX, ids, |file_id| on_disk(cache, file_id))
+}
+
+fn cached_among_by<'a>(
+    state: &Mutex<Option<Index>>,
+    ids: impl IntoIterator<Item = &'a str>,
+    file_exists: impl Fn(FileId) -> bool,
+) -> Option<Vec<String>> {
+    // Filesystem latency must not block playback events that write the index.
+    let (revision, unmapped, known) = {
+        let guard = state.lock().expect("cache index mutex poisoned");
+        let index = guard.as_ref()?;
+        let mut seen = HashSet::new();
+        let known: Vec<_> = ids.into_iter().filter_map(|id| {
+            let files = index.tracks.get(id)?;
+            seen.insert(id).then(|| (id, Arc::clone(files)))
+        }).collect();
+        (index.revision, index.unmapped.clone(), known)
+    };
+
+    let missing_unmapped: Vec<_> = unmapped.iter().copied()
+        .filter(|file| !file_exists(*file)).collect();
+    let mut missing_hints = Vec::new();
+    let cached = (missing_unmapped.len() == unmapped.len()).then(|| {
+        let mut cached = Vec::new();
+        for (id, files) in known {
+            let mut found = false;
+            for &file in files.iter() {
+                if file_exists(file) {
+                    found = true;
+                } else {
+                    missing_hints.push((file, id));
+                }
+            }
+            if found {
+                cached.push(id.to_owned());
+            }
+        }
+        cached
+    });
+
+    if !missing_unmapped.is_empty() || !missing_hints.is_empty() {
+        // If a concurrent mutation raced these probes, don't discard its
+        // hints. A subsequent lookup can still prune any stale mappings.
+        let mut guard = state.lock().expect("cache index mutex poisoned");
+        if let Some(index) = guard.as_mut().filter(|index| index.revision == revision) {
+            index.prune(&missing_unmapped, &missing_hints);
         }
     }
-    let mut seen = HashSet::new();
-    let mut cached = Vec::new();
-    for id in ids {
-        if !seen.insert(id) {
-            continue;
-        }
-        let Some(files) = index.tracks.get_mut(id) else {
-            continue;
-        };
-        let before = files.len();
-        files.retain(|file_id| on_disk(cache, *file_id));
-        index.dirty |= files.len() != before;
-        if files.is_empty() {
-            index.tracks.remove(id);
-        } else {
-            cached.push(id.to_owned());
-        }
-    }
-    Some(cached)
+    cached
 }
 
 fn write_pending_now() -> bool {
@@ -286,7 +345,7 @@ mod tests {
         let path = directory.path().join("audio-index.json");
         let [a, b, orphan] = [1u8, 2, 3].map(|byte| FileId::from_raw(&[byte; 20]));
         for file_id in [a, b, orphan] { write(&cache, file_id); }
-        install(path.clone(), vec![a, b, orphan]);
+        install(path.clone(), HashSet::from([a, b, orphan]));
         assert_eq!(cached_among(["track-a"], &cache), None, "three files, none mapped: cannot say");
         record("track-a", a);
         record("track-b", b);
@@ -296,7 +355,7 @@ mod tests {
         save_if_dirty();
 
         std::fs::remove_file(cache.file_path(b).unwrap()).unwrap();
-        install(path.clone(), vec![a]);
+        install(path.clone(), HashSet::from([a]));
         assert_eq!(cached_among(["track-a", "track-b"], &cache), Some(vec!["track-a".to_owned()]));
         std::fs::remove_file(cache.file_path(a).unwrap()).unwrap();
         assert_eq!(cached_among(["track-a"], &cache), Some(Vec::new()));
@@ -319,7 +378,7 @@ mod tests {
         for &file_id in &files {
             write(&cache, file_id);
         }
-        install(path.clone(), files.clone());
+        install(path.clone(), files.iter().copied().collect());
 
         let handles: Vec<_> = files
             .iter()
@@ -343,10 +402,39 @@ mod tests {
             .collect();
         assert!(tmp_leftovers.is_empty(), "no temp files left behind: {tmp_leftovers:?}");
 
-        install(path, files);
+        install(path, files.into_iter().collect());
         let ids: Vec<String> = (0..16).map(|idx| format!("track-{idx}")).collect();
         let cached = cached_among(ids.iter().map(String::as_str), &cache).unwrap();
         assert_eq!(cached.len(), 16);
         uninstall();
+    }
+
+    #[test]
+    fn a_lookup_does_not_prune_a_concurrently_rerecorded_file() {
+        let [file, fallback] = [1u8, 2].map(|byte| FileId::from_raw(&[byte; 20]));
+        let mut index = Index {
+            path: PathBuf::new(),
+            tracks: HashMap::new(),
+            unmapped: HashSet::new(),
+            dirty: false,
+            revision: next_revision(),
+        };
+        index.record("track", file);
+        index.record("track", fallback);
+        let state = Mutex::new(Some(index));
+        let cached = cached_among_by(&state, ["track"], |candidate| {
+            if candidate == file {
+                // Simulate playback rewriting this file during its disk
+                // probe: report the earlier miss after recording the hit.
+                state.try_lock().expect("probe must not lock playback out")
+                    .as_mut().unwrap().record("track", file);
+                false
+            } else {
+                true
+            }
+        });
+        assert_eq!(cached, Some(vec!["track".to_owned()]));
+        assert_eq!(cached_among_by(&state, ["track"], |candidate| candidate == file),
+            Some(vec!["track".to_owned()]));
     }
 }

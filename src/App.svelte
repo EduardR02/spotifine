@@ -5,6 +5,8 @@
     route,
     loadDetail,
     detail,
+    detailSlot,
+    isCollectionRoute,
     libraryState,
     playback,
     credits,
@@ -35,7 +37,7 @@
   import { panel, setPanelWidth, nowPlayingShown } from "./lib/panel.svelte.js";
   import { startPanelDrag } from "./lib/panel-drag.js";
   import { spaceControlsPlayback } from "./lib/playback-shortcuts.js";
-  import { devicesEnabled } from "./lib/personal.svelte.js";
+  import { devicesEnabled, watchPersonal } from "./lib/personal.svelte.js";
   import { setMeterActivity } from "./lib/vu-meter.js";
   import { os, frame, watchFrame } from "./lib/window-frame.svelte.js";
   import { startUpdateChecks } from "./lib/updates.svelte.js";
@@ -56,9 +58,6 @@
   import PodcastView from "./views/PodcastView.svelte";
   import ProfileView from "./views/ProfileView.svelte";
 
-  const COLLECTION_ROUTES = new Set(["made-for-you", "fans-also-like", "appears-on", "artist-playlists", "discovered-on"]);
-  const DETAIL_ROUTES = new Set(["playlist", "radio", "album", "artist", "discography", "fans-also-like", "appears-on", "artist-playlists", "discovered-on"]);
-
   onMount(() => {
     let disposed = false;
     let stopUpdates;
@@ -74,6 +73,7 @@
   document.documentElement.dataset.os = os;
   $effect(() => watchFrame());
   $effect(() => watchPool());
+  $effect(() => watchPersonal());
 
   let trackEditor = null;
   const loadTrackEditor = () => (trackEditor ??= import("./views/TrackEditorView.svelte"));
@@ -200,12 +200,8 @@
 
   const routeContentPending = $derived.by(() => {
     const { name, id } = route;
-    if (DETAIL_ROUTES.has(name)) {
-      const payload = name === "playlist" ? detail.playlist
-        : name === "radio" ? detail.radio
-        : name === "album" ? detail.album : detail.artist;
-      return !detail.error && payload?.id !== id;
-    }
+    const slot = detailSlot(name);
+    if (slot) return !detail.error && detail[slot]?.id !== id;
     return name === "library" && !libraryState.loaded;
   });
 
@@ -418,7 +414,7 @@
         <LoginView />
       {:else if route.name === "library"}
         <LibraryView />
-      {:else if COLLECTION_ROUTES.has(route.name)}
+      {:else if isCollectionRoute(route.name)}
         <CollectionGridView />
       {:else if route.name === "search"}
         <SearchView />

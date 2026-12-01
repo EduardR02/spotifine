@@ -33,10 +33,13 @@ function navigationAllowed(entry, action) {
 export const canGoBack = () => history.cursor > 0;
 export const canGoForward = () => history.cursor < history.entries.length - 1;
 
-/** Artist routes sharing one `detail.artist` payload. */
-const ARTIST_ROUTES = new Set([
-  "artist", "discography", "fans-also-like", "appears-on", "artist-playlists", "discovered-on",
-]);
+const ARTIST_COLLECTIONS = new Set(["fans-also-like", "appears-on", "artist-playlists", "discovered-on"]);
+export const isCollectionRoute = (name) => name === "made-for-you" || ARTIST_COLLECTIONS.has(name);
+
+export function detailSlot(name) {
+  if (name === "artist" || name === "discography" || ARTIST_COLLECTIONS.has(name)) return "artist";
+  return name === "playlist" || name === "radio" || name === "album" ? name : null;
+}
 
 const DETAIL_MEMORY_AGE_MS = 6 * 60 * 60 * 1000;
 const albumMemory = createLruCache({ max: 30, maxAgeMs: DETAIL_MEMORY_AGE_MS });
@@ -50,12 +53,12 @@ const playlistRecommendationsCache = createLruCache({ max: 64 });
 let artistAwaitingRefresh = null;
 
 function clearStaleDetail(entry) {
-  if (entry.name === "playlist") detail.playlist = null;
-  if (entry.name === "radio") detail.radio = null;
-  if (entry.name === "album") detail.album = albumMemory.get(entry.id) ?? null;
-  if (ARTIST_ROUTES.has(entry.name)) {
-    const sameArtist = ARTIST_ROUTES.has(route.name) && route.id === entry.id;
+  const slot = detailSlot(entry.name);
+  if (slot === "artist") {
+    const sameArtist = detailSlot(route.name) === slot && route.id === entry.id;
     if (!sameArtist) detail.artist = artistAwaitingRefresh = artistMemory.get(entry.id) ?? null;
+  } else if (slot) {
+    detail[slot] = slot === "album" ? albumMemory.get(entry.id) ?? null : null;
   }
   detail.error = "";
 }
@@ -514,7 +517,7 @@ export function isCached(track) {
 
 function applyCacheDelta({ reset = false, uncached = null, cached = null }) {
   let changed = false;
-  if (reset) {
+  if (reset && (!cacheResetActive || cachedTrackIds.size || uncachedTrackIds.size)) {
     cacheResetActive = true;
     cachedTrackIds.clear();
     uncachedTrackIds.clear();
@@ -522,7 +525,7 @@ function applyCacheDelta({ reset = false, uncached = null, cached = null }) {
   }
   if (uncached?.length) {
     for (const id of uncached) {
-      if (!id) continue;
+      if (!id || uncachedTrackIds.has(id)) continue;
       cachedTrackIds.delete(id);
       uncachedTrackIds.add(id);
       changed = true;
@@ -530,7 +533,7 @@ function applyCacheDelta({ reset = false, uncached = null, cached = null }) {
   }
   if (cached?.length) {
     for (const id of cached) {
-      if (!id) continue;
+      if (!id || cachedTrackIds.has(id)) continue;
       uncachedTrackIds.delete(id);
       cachedTrackIds.add(id);
       changed = true;
@@ -742,8 +745,9 @@ export function loadDetail(name = route.name, id = route.id) {
   const seq = ++browseSeq;
   const epoch = searchSessionEpoch;
   if (!id) return;
-  if (name === "album" && detail.album && detail.album === albumMemory.peek(id)) return;
-  if (ARTIST_ROUTES.has(name) && detail.artist?.id === id && detail.artist !== artistAwaitingRefresh) return;
+  const slot = detailSlot(name);
+  if (slot === "album" && detail.album && detail.album === albumMemory.peek(id)) return;
+  if (slot === "artist" && detail.artist?.id === id && detail.artist !== artistAwaitingRefresh) return;
   detail.error = "";
   const settle = (key) => (payload) => {
     if (epoch !== searchSessionEpoch) return;
@@ -761,10 +765,10 @@ export function loadDetail(name = route.name, id = route.id) {
   const fail = (reason) => {
     if (seq === browseSeq && epoch === searchSessionEpoch) detail.error = String(reason || "Nothing came back from the engine.");
   };
-  if (name === "playlist") api.browsePlaylist(id).then(settle("playlist")).catch(fail);
-  else if (name === "radio") api.browseRadio(id).then(settle("radio")).catch(fail);
-  else if (name === "album") api.browseAlbum(id).then(settle("album")).catch(fail);
-  else if (ARTIST_ROUTES.has(name)) api.browseArtist(id).then(settle("artist")).catch(fail);
+  if (slot === "playlist") api.browsePlaylist(id).then(settle(slot)).catch(fail);
+  else if (slot === "radio") api.browseRadio(id).then(settle(slot)).catch(fail);
+  else if (slot === "album") api.browseAlbum(id).then(settle(slot)).catch(fail);
+  else if (slot === "artist") api.browseArtist(id).then(settle(slot)).catch(fail);
 }
 
 export const retryDetail = () => loadDetail(route.name, route.id);
@@ -967,8 +971,8 @@ function observeSearchSession(payload) {
 
   observedSearchSession = { known: true, authState, username, loggedOut };
   if (authState === "ready" && previous.authState !== "ready" && route.id) {
-    const key = ARTIST_ROUTES.has(route.name) ? "artist" : route.name;
-    if (key in detail && !detail[key]) {
+    const key = detailSlot(route.name);
+    if (key && !detail[key]) {
       const epoch = searchSessionEpoch;
       queueMicrotask(() => {
         if (epoch === searchSessionEpoch && playback.auth_state === "ready") loadDetail();

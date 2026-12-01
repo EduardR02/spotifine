@@ -8,7 +8,7 @@
   import { formatTime } from "../lib/time.js";
   import {
     addedCutoff, cleanupChoices, filterCleanupChoices, cleanupDuration, cleanupMatches, cleanupSelection,
-    parseLocalDate, ruleLabel,
+    cleanupRemovalUris, parseLocalDate, ruleLabel,
   } from "../lib/playlist-cleanup.js";
 
   const GROUPINGS = [
@@ -88,12 +88,12 @@
   const suggestions = $derived(suggestionMatches.slice(0, SUGGESTION_LIMIT));
   const matching = $derived(cleanupMatches(tracks, rules, grouping));
   const preview = $derived(cleanupSelection(matching, keptUris));
-  const pageCount = $derived(Math.max(1, Math.ceil(preview.rows.length / PREVIEW_PAGE_SIZE)));
+  const pageCount = $derived(Math.max(1, Math.ceil(matching.rows.length / PREVIEW_PAGE_SIZE)));
   const page = $derived(Math.min(previewPage, pageCount - 1));
-  const pageRows = $derived(preview.rows.slice(page * PREVIEW_PAGE_SIZE, (page + 1) * PREVIEW_PAGE_SIZE));
+  const pageRows = $derived(matching.rows.slice(page * PREVIEW_PAGE_SIZE, (page + 1) * PREVIEW_PAGE_SIZE));
   const frozen = $derived(reviewing || busy || removed !== null || stale);
   const locked = $derived(busy || removed !== null || stale);
-  const ready = $derived(rules.length > 0 && preview.uris.length > 0 && !stale && !!source?.snapshot_id);
+  const ready = $derived(rules.length > 0 && preview.removalCount > 0 && !stale && !!source?.snapshot_id);
 
   const notes = $derived.by(() => {
     const out = [];
@@ -106,7 +106,7 @@
   });
 
   $effect(() => {
-    if (preview.keptUris.length !== keptUris.size) keptUris = new Set(preview.keptUris);
+    if (preview.keptCount !== keptUris.size) keptUris = new Set([...keptUris].filter((uri) => matching.candidates.has(uri)));
   });
   $effect.pre(() => { if (!source) useLatest(); });
 
@@ -240,7 +240,7 @@
     busy = true;
     error = "";
     try {
-      await api.removePlaylistTracks(source.id, preview.uris, source.snapshot_id);
+      await api.removePlaylistTracks(source.id, cleanupRemovalUris(matching, keptUris), source.snapshot_id);
       removed = count;
       reviewing = false;
     } catch (cause) {
@@ -407,9 +407,9 @@
           <div class="cleanup-band">
             <h3 class="caps" id="cleanup-preview-title">{reviewing ? "Entries to remove" : "Removal preview"}</h3>
             <span class="cleanup-meta">
-              {#if preview.keptUris.length}
+              {#if preview.keptCount}
                 <button type="button" class="link-more cleanup-restore" disabled={locked} onclick={() => { if (!locked) keptUris = new Set(); }}>
-                  {preview.keptUris.length} kept · Restore all
+                  {preview.keptCount} kept · Restore all
                 </button>
               {/if}
               <span class="cleanup-count tnum" role="status">{preview.removalCount} of {tracks.length} entries</span>
@@ -424,7 +424,7 @@
           {/if}
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
           <div class="cleanup-results" use:scrollbar role="region" tabindex="0" aria-label="Playlist entries that will be removed">
-            {#if preview.rows.length}
+            {#if matching.rows.length}
               <table>
                 <colgroup>
                   <col class="cleanup-col-keep" /><col class="cleanup-col-idx" /><col class="cleanup-col-art" />
@@ -442,9 +442,10 @@
                 </thead>
                 <tbody>
                   {#each pageRows as row (row.index)}
-                    <tr class:cleanup-extra={row.extra && !row.kept} class:cleanup-kept={row.kept}>
+                    {@const kept = keptUris.has(row.track.uri)}
+                    <tr class:cleanup-extra={row.extra && !kept} class:cleanup-kept={kept}>
                       <td class="cleanup-keep">
-                        <input class="set-check" type="checkbox" checked={!row.kept} disabled={locked}
+                        <input class="set-check" type="checkbox" checked={!kept} disabled={locked}
                           aria-label={`Remove ${row.track.name || "this entry"} from this playlist`}
                           onchange={() => toggleKept(row.track.uri)} />
                       </td>
@@ -455,7 +456,7 @@
                       <td class="cleanup-song">
                         <strong>{row.track.name || "Untitled song"}</strong>
                         <span>{(row.track.artist_names ?? []).join(", ") || "Unknown artist"}</span>
-                        {#if row.kept}<small class="kept">Kept · not removed</small>
+                        {#if kept}<small class="kept">Kept · not removed</small>
                         {:else if row.extra}<small>Another copy · also removed</small>{/if}
                       </td>
                       <td class="cleanup-album">{row.track.album_name || "Unknown album"}</td>
@@ -479,7 +480,7 @@
           {#if pageCount > 1}
             <nav class="cleanup-pagination" aria-label="Removal preview pages">
               <button class="pill sm" disabled={page === 0} onclick={() => (previewPage = page - 1)}>Previous</button>
-              <span class="cleanup-count tnum" role="status">{page * PREVIEW_PAGE_SIZE + 1}–{Math.min((page + 1) * PREVIEW_PAGE_SIZE, preview.rows.length)} of {preview.rows.length}</span>
+              <span class="cleanup-count tnum" role="status">{page * PREVIEW_PAGE_SIZE + 1}–{Math.min((page + 1) * PREVIEW_PAGE_SIZE, matching.rows.length)} of {matching.rows.length}</span>
               <button class="pill sm" disabled={page === pageCount - 1} onclick={() => (previewPage = page + 1)}>Next</button>
             </nav>
           {/if}

@@ -1,5 +1,10 @@
 /** Shared ambient haze state, backdrop publisher, drag shift, and plane frost clip. */
 
+const transparencyQuery = typeof window === "undefined"
+  ? null : window.matchMedia?.("(prefers-reduced-transparency: reduce)");
+export const transparency = $state({ reduced: transparencyQuery?.matches === true });
+transparencyQuery?.addEventListener?.("change", (event) => (transparency.reduced = event.matches));
+
 export const haze = $state({
   video: null,
   anchor: null,

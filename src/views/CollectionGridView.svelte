@@ -12,7 +12,7 @@
   import { coverTone } from "../lib/covertone.svelte.js";
   import { artistPlaylistCollections, playlistSubtitle } from "../lib/artist.js";
   import DetailShell from "../components/DetailShell.svelte";
-  import MediaCard from "../components/MediaCard.svelte";
+  import BrowseCard from "./BrowseCard.svelte";
   import SkeletonRows from "../components/SkeletonRows.svelte";
   import PagedFooter from "../components/PagedFooter.svelte";
   import Icon from "../components/Icon.svelte";
@@ -122,37 +122,23 @@
       <div class="grid" class:aux-grid={!isMfy} class:mfy-section={isMfy}>
         {#each items as item (item.id)}
           {#if isFans}
-            <MediaCard
-              class="artist-card"
-              id={item.id}
-              name={item.name}
-              sub="Artist"
-              src={item.cover_url}
-              circle
-              onOpen={() => navigateArtist(item.id, item.name)}
-            />
+            <BrowseCard {item} class="artist-card" sub="Artist" circle onOpen={() => navigateArtist(item.id, item.name)} />
           {:else if isAppears}
-            <MediaCard
-              id={item.id}
-              name={item.name}
+            <BrowseCard
+              {item}
               sub={[item.year || null, "Appears on"].filter(Boolean).join(" · ")}
-              src={item.cover_url}
               onOpen={() => navigate("album", item.id)}
               onPlay={() => playItem(item.id, true)}
-              playDisabled={!!busy.id}
-              playBusy={busy.id === item.id}
+              busyId={busy.id}
             />
           {:else}
-            <MediaCard
-              id={item.id}
-              name={item.name}
+            <BrowseCard
+              {item}
               sub={playlistSubtitle(item)}
-              src={item.cover_url}
-              srcs={item.cover_urls ?? []}
+              srcs={item.cover_urls}
               onOpen={() => navigate("playlist", item.id)}
               onPlay={() => playItem(item.id, false)}
-              playDisabled={!!busy.id}
-              playBusy={busy.id === item.id}
+              busyId={busy.id}
             />
           {/if}
         {/each}

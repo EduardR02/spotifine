@@ -11,6 +11,7 @@ use librespot_metadata::Metadata;
 use librespot_playback::mixer::{Mixer, softmixer::SoftMixer};
 use librespot_playback::player::{Player, PlayerEvent};
 use tokio::sync::mpsc;
+use tokio::time::Instant as TokioInstant;
 
 use crate::audio::{self, AudioSignal};
 use crate::auth::{
@@ -120,7 +121,7 @@ fn remove_leased_cache_files(cache: &Cache, files: &[librespot_core::FileId], le
 
 /// Restart threshold for Previous; mirrors the UI's optimistic restart window.
 const PREVIOUS_RESTART_THRESHOLD_MS: u32 = 3_000;
-/// Minimum spacing between command-driven track changes so rapid clicks don't burst audio-key requests.
+/// Minimum spacing between command-driven decoder loads so rapid clicks don't burst audio-key requests.
 const TRACK_CHANGE_MIN_INTERVAL: Duration = Duration::from_millis(250);
 /// Burst window for recent load starts; clustered failures preserve cached audio files.
 const TRACK_CHANGE_BURST_WINDOW: Duration = Duration::from_secs(2);
@@ -266,7 +267,9 @@ pub struct Engine {
     position_anchor: Option<(u32, Instant)>,
     audible_speed: Option<f32>,
     audio_start_position_ms: u32,
-    last_track_change: Option<Instant>,
+    last_track_change: Option<TokioInstant>,
+    /// Only decoder dispatch waits. The current row, playhead and play intent are already authoritative.
+    pending_load_at: Option<TokioInstant>,
     recent_track_changes: VecDeque<Instant>,
     recent_unavailable: VecDeque<Instant>,
     /// Set on the first decoded audio packet ([`AudioSignal::Output`]); separates real playback from silent loads.
@@ -499,6 +502,7 @@ impl Engine {
             audible_speed: None,
             audio_start_position_ms: 0,
             last_track_change: None,
+            pending_load_at: None,
             recent_track_changes: VecDeque::new(),
             recent_unavailable: VecDeque::new(),
             current_load_produced_audio: false,
@@ -548,7 +552,9 @@ impl Engine {
     /// waiting/in-flight report; re-enabling starts a new segment, never backfill.
     pub fn set_spotify_listening_enabled(&mut self, enabled: bool) -> bool {
         let changed = self.spotify_listening.set_enabled(enabled && !self.presentation);
-        if changed { self.bind_spotify_audio(); }
+        if changed && self.pending_load_at.is_none() {
+            self.bind_spotify_audio();
+        }
         changed
     }
 
@@ -823,6 +829,7 @@ impl Engine {
         self.spotify_listening.collect();
         let reconnecting = self.auth_running || self.awaiting_transport_retry;
         let active = self.state.playing && self.session.is_some() && self.player.is_some()
+            && self.pending_load_at.is_none()
             && (!reconnecting || self.current_load_produced_audio && !self.loading_failed);
         if active {
             self.next_active_tick.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
@@ -852,7 +859,8 @@ impl Engine {
         } else {
             None
         };
-        [self.next_active_tick, volume, reconnect, audio, retry, preload, self.drain_stop_at]
+        let load = self.pending_load_deadline().map(TokioInstant::into_std);
+        [self.next_active_tick, volume, reconnect, audio, retry, preload, self.drain_stop_at, load]
             .into_iter().flatten().min()
     }
 
@@ -1423,7 +1431,7 @@ impl Engine {
         self.current_needs_load = self.state.current_index.is_some();
         self.play_request_id = None;
         if resume {
-            if let Err(error) = self.load_current_at_loop_pass(true) {
+            if let Err(error) = self.request_current_load_at_loop_pass(true) {
                 self.state.playing = false;
                 self.state.error = Some(error);
             }
@@ -1667,18 +1675,6 @@ impl Engine {
         timeline.compiled_duration_ms().saturating_sub(played_ms) <= ABNORMAL_END_REMAINDER_MS
     }
 
-    async fn pace_track_change(&mut self) {
-        let wait = track_change_wait(
-            self.last_track_change,
-            Instant::now(),
-            TRACK_CHANGE_MIN_INTERVAL,
-        );
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
-        }
-        self.last_track_change = Some(Instant::now());
-    }
-
     fn is_stale_preview_restore(&self, only_if_preview: bool, preview_lease_id: u64) -> bool {
         only_if_preview
             && (!self.preview_mode
@@ -1729,18 +1725,6 @@ impl Engine {
         }
         if !self.runs_without_output_device(&command) && !self.runs_during_reconnect(&command) {
             self.ensure_ready()?;
-        }
-        if matches!(
-            &command,
-            EngineCommand::PlayQueue { .. }
-                | EngineCommand::PlayExistingQueueRow { local: true, .. }
-                | EngineCommand::PreviewTrackEdit { .. }
-                | EngineCommand::PlayQueueIndex { .. }
-                | EngineCommand::Next
-                | EngineCommand::Previous
-        ) && self.state.ready
-        {
-            self.pace_track_change().await;
         }
         match command {
             EngineCommand::Status
@@ -2133,6 +2117,9 @@ impl Engine {
     }
 
     pub fn on_audio_signal(&mut self, signal: AudioSignal) -> bool {
+        if self.pending_load_at.is_some() {
+            return false; // No audio signal can belong to a decoder we haven't dispatched yet.
+        }
         match signal {
             AudioSignal::OutputReady { revision } => {
                 if revision == self.audio_revision && self.player.is_some() {
@@ -2566,8 +2553,7 @@ impl Engine {
         }
         self.clear_error();
         self.history.clear();
-        self.last_track_change = Some(Instant::now());
-        self.load_current(start_playing)?;
+        self.request_current_load(start_playing)?;
         Ok(true)
     }
 
@@ -2678,8 +2664,7 @@ impl Engine {
         self.update_transport_position(0);
         self.clear_error();
         self.repair_shuffle_pool(Some);
-        self.last_track_change = Some(Instant::now());
-        self.load_current(true)?;
+        self.request_current_load(true)?;
         Ok(true)
     }
 
@@ -2777,9 +2762,9 @@ impl Engine {
         if reload {
             if at_track_end || !(self.loading_failed || self.current_needs_load) {
                 self.update_transport_position(0);
-                self.load_current(true)?;
+                self.request_current_load(true)?;
             } else {
-                self.load_current_at_loop_pass(true)?;
+                self.request_current_load_at_loop_pass(true)?;
             }
         } else {
             let player = Arc::clone(self.player()?);
@@ -2814,6 +2799,12 @@ impl Engine {
                 self.state.position_ms,
                 if was_playing { "playing" } else { "paused" },
             );
+            return Ok(true);
+        }
+        if self.pending_load_at.is_some() {
+            // The incumbent is already paused. The pending dispatch reads this latest intent.
+            self.state.playing = false;
+            self.clear_error();
             return Ok(true);
         }
         let was_playing = self.state.playing;
@@ -2854,10 +2845,15 @@ impl Engine {
             return Err("the queue has no current track".to_owned());
         }
         let position = position_ms.min(self.state.duration_ms);
+        if self.pending_load_at.is_some() {
+            self.update_position(position);
+            self.clear_error();
+            return Ok(true);
+        }
         if self.loop_decoder_eof || self.loading_failed {
             let start_playing = self.state.playing;
             self.update_position(position);
-            self.load_current_at_loop_pass(start_playing)?;
+            self.request_current_load_at_loop_pass(start_playing)?;
             self.clear_error();
             return Ok(true);
         }
@@ -2888,7 +2884,7 @@ impl Engine {
             self.state.duration_ms = self.state.queue[index].duration_ms;
             self.update_transport_position(0);
             self.clear_error();
-            self.load_current(true)?;
+            self.request_current_load(true)?;
             Ok(true)
         } else {
             self.spotify_listening.finish(false);
@@ -2936,7 +2932,7 @@ impl Engine {
                 self.enter_audio_unavailable(error, PlayerFailure::Ordinary);
                 return Ok(true);
             }
-            self.last_track_change = Some(Instant::now());
+            self.last_track_change = Some(TokioInstant::now());
         }
         let current = self
             .state
@@ -2960,6 +2956,8 @@ impl Engine {
                 if at_end {
                     self.loop_pass = 1;
                     self.load_current_with_boundary(start_playing, true)?;
+                } else if resume {
+                    self.request_current_load(start_playing)?;
                 } else {
                     self.load_current(start_playing)?;
                 }
@@ -2975,11 +2973,12 @@ impl Engine {
                         }
                         Err(error) => self.enter_audio_unavailable(error, PlayerFailure::Ordinary),
                     }
+                    self.current_needs_load = true;
                 } else {
                     self.player()?.stop();
                     self.invalidate_audio_signals();
+                    self.reset_load_state(true);
                 }
-                self.current_needs_load = true;
                 self.state.playing = false;
                 self.update_position(self.state.duration_ms);
                 let finished = self.loaded_track_id.take();
@@ -3028,7 +3027,9 @@ impl Engine {
         if self.current_needs_load || self.state.current_index.is_none() {
             let position = self.state.position_ms;
             self.preserve_loop_pass_for_position(position);
-            self.configure_current_audio(position, Some(self.loop_pass));
+            if self.pending_load_at.is_none() {
+                self.configure_current_audio(position, Some(self.loop_pass));
+            }
         } else {
             crate::audio::set_customization_speed(speed);
         }
@@ -3174,7 +3175,7 @@ impl Engine {
             }
         });
         if reload {
-            self.load_current(was_playing)?;
+            self.request_current_load(was_playing)?;
         } else {
             self.preload_next();
         }
@@ -3203,6 +3204,49 @@ impl Engine {
         Ok(true)
     }
 
+    fn request_current_load(&mut self, start_playing: bool) -> Result<(), String> {
+        self.reset_loop_pass_for_position(self.state.position_ms);
+        self.request_current_load_at_loop_pass(start_playing)
+    }
+
+    fn request_current_load_at_loop_pass(&mut self, start_playing: bool) -> Result<(), String> {
+        let due = self.last_track_change.map(|at| at + TRACK_CHANGE_MIN_INTERVAL)
+            .filter(|&due| self.state.ready && TokioInstant::now() < due);
+        let Some(due) = due else {
+            return self.dispatch_command_load(start_playing);
+        };
+
+        playable_track_uri(self.current_track()?)?;
+        let player = self.player()?;
+        if self.pending_load_at.is_none() {
+            if self.play_request_id.is_some() || self.drain_stop_at.is_some() {
+                // Pause rather than stop so the next load can still reuse the decoder or preload.
+                audio::pause_output();
+                player.pause();
+            }
+            self.spotify_listening.prepare_load();
+            self.invalidate_audio_signals();
+            self.audible_speed = None;
+        }
+        self.reset_load_state(true);
+        self.state.playing = start_playing;
+        self.pending_load_at = Some(due);
+        Ok(())
+    }
+
+    fn pending_load_deadline(&self) -> Option<TokioInstant> {
+        self.pending_load_at.filter(|_| self.state.ready)
+    }
+
+    fn dispatch_command_load(&mut self, start_playing: bool) -> Result<(), String> {
+        self.pending_load_at = None;
+        self.load_current_at_loop_pass(start_playing)?;
+        if self.play_request_id.is_some() {
+            self.last_track_change = Some(TokioInstant::now());
+        }
+        Ok(())
+    }
+
     fn load_current(&mut self, start_playing: bool) -> Result<(), String> {
         self.reset_loop_pass_for_position(self.state.position_ms);
         self.load_current_at_loop_pass(start_playing)
@@ -3212,20 +3256,19 @@ impl Engine {
         self.load_current_with_boundary(start_playing, false)
     }
 
+    fn current_track(&self) -> Result<&TrackRef, String> {
+        let index = self.state.current_index
+            .ok_or_else(|| "the queue has no current track".to_owned())?;
+        self.state.queue.get(index)
+            .ok_or_else(|| "the queue has no current track (index out of range)".to_owned())
+    }
+
     fn load_current_with_boundary(
         &mut self,
         start_playing: bool,
         natural_boundary: bool,
     ) -> Result<(), String> {
-        let index = self
-            .state
-            .current_index
-            .ok_or_else(|| "the queue has no current track".to_owned())?;
-        let track = self
-            .state
-            .queue
-            .get(index)
-            .ok_or_else(|| "the queue has no current track (index out of range)".to_owned())?;
+        let track = self.current_track()?;
         let uri = playable_track_uri(track)?;
         let incoming = track.uri.starts_with("spotify:track:").then(|| track.id.clone());
         let position_ms = self.state.position_ms;
@@ -3418,6 +3461,7 @@ impl Engine {
     }
 
     fn reset_load_state(&mut self, needs_load: bool) {
+        self.pending_load_at = None;
         self.play_request_id = None;
         self.loading_failed = false;
         self.current_needs_load = needs_load;
@@ -3429,8 +3473,23 @@ impl Engine {
         self.drain_stop_at = None;
     }
 
-    /// Drives failure-burst clearing, preload watermark arming, and due row retries.
+    /// Dispatches a paced load, or drives preload watermark arming and due row retries.
     pub fn tick_playback_health(&mut self) -> bool {
+        if self.pending_load_at.is_some() {
+            if !self.pending_load_deadline().is_some_and(|at| TokioInstant::now() >= at) {
+                return false;
+            }
+            // Never capture playing/position/index with the deadline: later commands own them.
+            return match self.dispatch_command_load(self.state.playing) {
+                Ok(()) => !self.cached_marks.is_empty(),
+                Err(error) => {
+                    self.state.playing = false;
+                    self.state.error = Some(error);
+                    true
+                }
+            };
+        }
+
         if self.current_load_produced_audio && !self.recent_unavailable.is_empty() {
             self.clear_unavailable_burst();
         }
@@ -4039,14 +4098,6 @@ fn remap_current_index_after_move(current: usize, from: usize, to: usize) -> usi
     }
 }
 
-fn track_change_wait(last: Option<Instant>, now: Instant, interval: Duration) -> Duration {
-    let Some(t) = last else {
-        return Duration::ZERO;
-    };
-    let elapsed = now.checked_duration_since(t).unwrap_or_default();
-    interval.saturating_sub(elapsed)
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -4068,7 +4119,7 @@ mod tests {
         VOLUME_PERSIST_QUIET, audio_unavailable_is_news, automatic_track_eligible,
         first_automatic_from, first_automatic_wrapping, first_available_from,
         first_available_wrapping, remap_current_index_after_move, sequential_automatic_index,
-        track_change_wait, with_preview_edit,
+        with_preview_edit,
     };
     use crate::audio::{self, OutputError};
     use crate::auth::{PREMIUM_REQUIRED_MESSAGE, PlaybackError, create_playback, percent_to_volume};
@@ -5090,6 +5141,97 @@ mod tests {
         engine.emit_state().unwrap();
         assert_cache_delta(&buffer, &fixture.id);
         assert!(!engine.on_audio_cache_event(fixture.event(false)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paced_next_accepts_controls_and_dispatches_the_latest_paused_cursor() {
+        let (mut engine, _probe, events) = engine_with_player();
+        engine.state = five_track_state();
+        engine.state.queue[2].effective_edit = Some(TrackEdit {
+            cuts: vec![range(10_000, 20_000)],
+            loop_range: None,
+        });
+        let target = engine.state.queue[2].uri.clone();
+        let (auth, _) = mpsc::unbounded_channel();
+        let start = tokio::time::Instant::now();
+        assert_eq!(engine.process_command(Command::PlayQueueIndex { index: 0 }, &auth).await, Ok(true));
+        let old_request = engine.play_request_id.unwrap();
+        let old_revision = engine.audio_revision;
+        let old_rows = engine.rows_revision();
+
+        assert_eq!(engine.process_command(Command::Next, &auth).await, Ok(true));
+        assert_eq!(engine.state.current_index, Some(1));
+        assert_eq!(engine.process_command(Command::Next, &auth).await, Ok(true));
+        assert_eq!(engine.state.current_index, Some(2));
+        assert!(!engine.on_player_event(PlayerEvent::EndOfTrack {
+            play_request_id: old_request, track_id: track_uri(),
+        }));
+        assert!(!engine.on_audio_signal(AudioSignal::DecodeFailed { revision: old_revision }));
+        assert_eq!(engine.process_command(Command::MoveQueue { from: 2, to: 0 }, &auth).await, Ok(true));
+        assert_eq!(engine.process_command(Command::PlayExistingQueueRow {
+            expected_revision: old_rows, index: 2, local: true, automatic_start: false,
+        }, &auth).await, Ok(false));
+        assert_eq!(engine.process_command(Command::SetVolume { percent: 73 }, &auth).await, Ok(false));
+        assert!(matches!(events.lock().unwrap().try_recv(), Ok(EngineEvent::Volume(73))));
+        for command in [Command::Pause, Command::Seek { position_ms: 42_000 }, Command::Play, Command::Pause] {
+            assert_eq!(engine.process_command(command, &auth).await, Ok(true));
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO, "no command waits for decoder admission");
+        assert_eq!(engine.state.current_uri(), Some(target.as_str()));
+        assert_eq!(engine.state.current_index, Some(0));
+        assert_eq!(engine.transport_position_and_duration().0, 42_000);
+        assert!(!engine.state.playing && engine.play_request_id.is_none());
+        assert_eq!(engine.next_work_deadline(), Some((start + TRACK_CHANGE_MIN_INTERVAL).into_std()));
+
+        let step = Duration::from_millis(1);
+        tokio::time::advance(TRACK_CHANGE_MIN_INTERVAL - step).await;
+        assert!(!engine.tick_playback_health());
+        assert!(engine.play_request_id.is_none());
+        tokio::time::advance(step).await;
+        engine.tick_playback_health();
+        let request = engine.play_request_id.unwrap();
+        let uri = SpotifyUri::from_uri(&target).unwrap();
+        assert_ne!(request, old_request);
+        assert!(engine.is_current_event(request, &uri));
+        assert_eq!(engine.audio_start_position_ms, 52_000);
+        assert!(!engine.state.playing && !engine.current_needs_load);
+        assert!(!engine.on_player_event(PlayerEvent::Playing { play_request_id: request, track_id: uri, position_ms: 0 }));
+        assert_eq!(engine.transport_position_and_duration().0, 42_000);
+        engine.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restore_logout_and_shutdown_cancel_paced_decoder_dispatch() {
+        for logout in [false, true] {
+            let (mut engine, _probe, _events) = engine_with_player();
+            engine.state = two_track_state();
+            let (auth, _) = mpsc::unbounded_channel();
+            engine.process_command(Command::PlayQueueIndex { index: 0 }, &auth).await.unwrap();
+            engine.process_command(Command::Next, &auth).await.unwrap();
+            assert!(engine.next_work_deadline().is_some() && engine.play_request_id.is_none());
+
+            engine.process_command(Command::RestoreQueue {
+                queue: two_track_state().queue, index: 0, position_ms: 12_000,
+                context: String::new(), preview_lease_id: 0, only_if_preview: false,
+                resume_playing: false, automatic_start: false,
+            }, &auth).await.unwrap();
+            assert_eq!(engine.next_work_deadline(), None);
+            assert_eq!((engine.state.current_index, engine.state.position_ms, engine.state.playing),
+                (Some(0), 12_000, false));
+
+            engine.process_command(Command::Play, &auth).await.unwrap();
+            assert!(engine.next_work_deadline().is_some() && engine.play_request_id.is_none());
+            if logout {
+                engine.process_command(Command::Logout, &auth).await.unwrap();
+                assert!(engine.state.queue.is_empty());
+            } else {
+                engine.shutdown();
+            }
+            tokio::time::advance(TRACK_CHANGE_MIN_INTERVAL).await;
+            assert!(!engine.tick_playback_health());
+            assert_eq!(engine.next_work_deadline(), None);
+            assert!(!engine.state.playing && engine.play_request_id.is_none());
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -6312,7 +6454,7 @@ mod tests {
         assert!(stranded.retry_current_at.is_none());
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn audio_key_free_and_unproven_legacy_refusal_guards() {
         // Free account fails fast without retrying.
         let (mut engine, _probe, _events) = engine_with_player();
@@ -6335,9 +6477,13 @@ mod tests {
         assert!(!engine.state.playing && engine.retry_current_at.is_none() && engine.key_retries == 0);
         assert_eq!(engine.playback_error(), Some(LEGACY_AUDIO_KEY_REFUSED_MESSAGE));
         assert_eq!(engine.play_queue_index(1), Ok(true));
+        tokio::time::advance(TRACK_CHANGE_MIN_INTERVAL).await;
+        engine.tick_playback_health();
         note_audio(&mut engine);
         assert!(engine.session_decoded_audio && engine.session_refused_key_tracks.is_empty());
         assert_eq!(engine.play_queue_index(3), Ok(true));
+        tokio::time::advance(TRACK_CHANGE_MIN_INTERVAL).await;
+        engine.tick_playback_health();
         assert!(withhold_key(&mut engine, 11, AudioKeyFailure::Refused));
         assert!(engine.state.playing && engine.retry_current_at.is_some());
         assert_eq!(engine.playback_error(), Some("Spotify refused this track's audio key. Retrying."));
@@ -7075,7 +7221,7 @@ mod tests {
     }
 
     #[test]
-    fn previous_navigation_empty_queue_pacing_and_move_remap() {
+    fn previous_navigation_empty_queue_and_move_remap() {
         let mut engine = playing_engine();
         engine.state.position_ms = 0;
         assert_eq!(engine.previous_index(), None);
@@ -7108,15 +7254,6 @@ mod tests {
             generation: engine.generation,
             event: PlayerEvent::Playing { play_request_id: 7, track_id: track_uri(), position_ms: 0 },
         }));
-
-        // Track-change pacing and queue move index remapping.
-        let start = Instant::now();
-        let interval = TRACK_CHANGE_MIN_INTERVAL;
-        assert_eq!(track_change_wait(None, start, interval), Duration::ZERO);
-        assert_eq!(track_change_wait(Some(start), start, interval), interval);
-        assert_eq!(track_change_wait(Some(start), start + interval - Duration::from_millis(1), interval), Duration::from_millis(1));
-        assert_eq!(track_change_wait(Some(start), start + interval, interval), Duration::ZERO);
-        assert_eq!(track_change_wait(Some(start), start + interval + Duration::from_millis(50), interval), Duration::ZERO);
 
         for (cur, from, to, expected) in [(2, 2, 0, 0), (2, 0, 3, 1), (2, 4, 1, 3), (2, 0, 1, 2), (2, 3, 4, 2)] {
             assert_eq!(remap_current_index_after_move(cur, from, to), expected);

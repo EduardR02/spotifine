@@ -1,8 +1,11 @@
+use std::sync::LazyLock;
+
 use librespot_playback::{NUM_CHANNELS, SAMPLE_RATE};
 use crate::types::{TimeRange, TrackEdit};
 
 const CHANNELS: usize = NUM_CHANNELS as usize;
 const OLA_WINDOW_MS: i64 = 20;
+const OLA_WINDOW: usize = frames_for_ms(OLA_WINDOW_MS).next_multiple_of(2);
 const SEARCH_INTERVAL_MS: i64 = 30;
 /// Half-width (frames) of exclusion band around the previous block (prevents buzz).
 const EXCLUDE_HALF_FRAMES: i64 = 80;
@@ -213,7 +216,7 @@ fn ms_to_frame(ms: u32) -> u64 {
     (u64::from(ms) * u64::from(SAMPLE_RATE) + 500) / 1_000
 }
 
-fn frames_for_ms(ms: i64) -> usize {
+const fn frames_for_ms(ms: i64) -> usize {
     ((ms * SAMPLE_RATE as i64 + 500) / 1_000) as usize
 }
 
@@ -254,8 +257,8 @@ pub struct Wsola {
     hop: usize,
     num_candidates: usize,
     center_offset: i64,
-    hann: Vec<f32>,
-    transition: Vec<f32>,
+    hann: &'static [f32],
+    transition: &'static [f32],
     input: Vec<f32>,
     input_offset: usize,
     input_start: usize,
@@ -293,23 +296,25 @@ struct SearchAudit {
 impl Wsola {
     pub fn new(speed: f32) -> Self {
         assert!(speed.is_finite() && speed > 0.0);
-        let window = frames_for_ms(OLA_WINDOW_MS);
-        let window = window + (window & 1);
+        let window = OLA_WINDOW;
         let hop = window / 2;
         let num_candidates = frames_for_ms(SEARCH_INTERVAL_MS);
         let center_offset = (num_candidates / 2 + (window / 2 - 1)) as i64;
 
-        // Periodic Hann (COLA at 50% overlap) and target->optimal transition ramp.
-        let mut hann = vec![0.0f32; window];
-        for (n, weight) in hann.iter_mut().enumerate() {
-            *weight = 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / window as f32).cos();
-        }
-        let mut transition = vec![0.0f32; window * 2];
-        for k in 0..window {
-            let rise = 0.5 - 0.5 * (std::f32::consts::PI * k as f32 / window as f32).cos();
-            transition[k] = rise;
-            transition[window + k] = 1.0 - rise;
-        }
+        // Both weights depend only on the fixed source rate and window.
+        static WEIGHTS: LazyLock<([f32; OLA_WINDOW], [f32; OLA_WINDOW * 2])> = LazyLock::new(|| {
+            let window = OLA_WINDOW;
+            let mut hann = [0.0; OLA_WINDOW];
+            let mut transition = [0.0; OLA_WINDOW * 2];
+            for n in 0..window {
+                hann[n] = 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / window as f32).cos();
+                let rise = 0.5 - 0.5 * (std::f32::consts::PI * n as f32 / window as f32).cos();
+                transition[n] = rise;
+                transition[window + n] = 1.0 - rise;
+            }
+            (hann, transition)
+        });
+        let (hann, transition) = &*WEIGHTS;
 
         Self {
             speed,

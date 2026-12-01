@@ -110,7 +110,7 @@ pub(crate) trait Host: Sync {
     fn exclusions(&self, context: &str) -> impl Future<Output = Result<Vec<String>, String>> + Send;
     fn pause_engine(&self) -> impl Future<Output = Result<(), String>> + Send;
     fn local(&self, action: Action) -> impl Future<Output = Result<(), String>> + Send;
-    fn playlist_row(&self, selection: &PlaylistRows<Vec<Track>>, index: usize, context: &str, output: &str, automatic_start: bool)
+    fn playlist_row(&self, selection: PlaylistRows<Vec<Track>>, index: usize, context: &str, output: &str, automatic_start: bool)
         -> impl Future<Output = Result<Option<QueueReceipt>, String>> + Send;
     fn local_state(&self) -> PlaybackState;
     /// Shows the engine's own state, rows included.
@@ -485,7 +485,7 @@ impl PlaybackRouter {
         automatic_start: bool,
     ) -> Result<Option<PlayedPlaylistRow>, String> {
         self.core
-            .play_playlist_row(&self.app_host(app), &selection, index, &context, automatic_start)
+            .play_playlist_row(&self.app_host(app), selection, index, &context, automatic_start)
             .await
     }
 
@@ -793,7 +793,7 @@ impl Core {
     async fn play_playlist_row<H: Host>(
         &self,
         host: &H,
-        selection: &PlaylistRows<Vec<Track>>,
+        selection: PlaylistRows<Vec<Track>>,
         index: usize,
         context: &str,
         automatic_start: bool,
@@ -804,7 +804,7 @@ impl Core {
             if let Some(remote) = guard.as_ref() {
                 // The phone may now own a different queue even when the paused
                 // engine still holds precisely the rows the last click sent.
-                if let PlaylistRows::Reuse(receipt) = selection {
+                if let PlaylistRows::Reuse(receipt) = &selection {
                     if remote.kind() == Kind::Foreign || receipt.revision != remote.engine_revision
                         || !remote.state.queue.get(index).is_some_and(remote_playable) {
                         return Ok(None);
@@ -815,11 +815,12 @@ impl Core {
         };
         let result = async {
             if target.is_some() {
-                if let PlaylistRows::Rows(rows) = selection {
+                if let PlaylistRows::Rows(rows) = &selection {
                     validate_remote_track(rows.get(index).ok_or("queue index is out of range")?)?;
                 }
             }
             let output = target.as_ref().map_or("", |(_, id)| id.as_str());
+            let reused = matches!(&selection, PlaylistRows::Reuse(_));
             let Some(receipt) = host
                 .playlist_row(selection, index, context, output, automatic_start)
                 .await?
@@ -829,7 +830,7 @@ impl Core {
             let queue_revision = if target.is_some() {
                 let view = host.engine(None).await?;
                 if !view.state.as_ref().is_some_and(|state| state.queue_revision == receipt.revision) {
-                    if matches!(selection, PlaylistRows::Reuse(_)) { return Ok(None); }
+                    if reused { return Ok(None); }
                     return Err("The engine queue changed before the Spotify device could start".into());
                 }
                 self.start_installed_queue(host, view, false).await?;
@@ -1985,7 +1986,7 @@ impl Host for AppHost<'_> {
             Action::Shuffle(enabled) => self.host.set_shuffle(enabled).await,
             Action::Repeat(mode) => self.host.set_repeat(&mode).await,
             Action::Speed(speed) => self.host.set_playback_speed(speed).await,
-            Action::Queue(queue, index, context, automatic, paused) => self.host.play_queue(&queue, index, 0, &context, automatic, paused).await,
+            Action::Queue(queue, index, context, automatic, paused) => self.host.play_queue(queue, index, 0, &context, automatic, paused).await,
             Action::Index(index) => self.host.play_queue_index(index).await,
             Action::Add(track, context) => self.host.add_queue(&track, &context).await,
             Action::AddBatch(tracks, context) => self.host.add_queue_batch(&tracks, &context).await,
@@ -1998,13 +1999,13 @@ impl Host for AppHost<'_> {
 
     async fn playlist_row(
         &self,
-        selection: &PlaylistRows<Vec<Track>>,
+        selection: PlaylistRows<Vec<Track>>,
         index: usize,
         context: &str,
         output: &str,
         automatic_start: bool,
     ) -> Result<Option<QueueReceipt>, String> {
-        self.host.play_playlist_row(selection.clone(), index, context, output, automatic_start).await
+        self.host.play_playlist_row(selection, index, context, output, automatic_start).await
     }
 
     fn local_state(&self) -> PlaybackState {
@@ -2213,7 +2214,7 @@ mod tests {
         async fn local(&self, _action: Action) -> Result<(), String> { Ok(()) }
         async fn playlist_row(
             &self,
-            selection: &PlaylistRows<Vec<Track>>,
+            selection: PlaylistRows<Vec<Track>>,
             index: usize,
             _: &str,
             output: &str,
@@ -2221,7 +2222,7 @@ mod tests {
         ) -> Result<Option<QueueReceipt>, String> {
             let mut engine = self.engine.lock();
             match selection {
-                PlaylistRows::Rows(rows) => { engine.rows = rows.clone(); engine.revision += 1; }
+                PlaylistRows::Rows(rows) => { engine.rows = rows; engine.revision += 1; }
                 PlaylistRows::Reuse(receipt) if receipt.revision != engine.revision || receipt.install != output => return Ok(None),
                 PlaylistRows::Reuse(_) => {}
             }
@@ -2899,15 +2900,15 @@ mod tests {
     async fn playlist_row_restarts_the_remote_window_and_refuses_a_foreign_queue() {
         let (core, host) = owned(3).await;
         let rows = PlaylistRows::Rows(vec![track("dup"), track("other"), track("dup")]);
-        let first = core.play_playlist_row(&host, &rows, 0, "playlist:p", false).await.unwrap().unwrap();
+        let first = core.play_playlist_row(&host, rows, 0, "playlist:p", false).await.unwrap().unwrap();
         let reuse = PlaylistRows::Reuse(first.receipt);
-        let second = core.play_playlist_row(&host, &reuse, 2, "playlist:p", false).await.unwrap().unwrap();
+        let second = core.play_playlist_row(&host, reuse.clone(), 2, "playlist:p", false).await.unwrap().unwrap();
         assert_eq!(first.queue_revision, second.queue_revision);
         assert_eq!(host.engine.lock().current, Some(2));
         assert!(!host.engine.lock().playing);
         assert_eq!(core.snapshot().unwrap().current_index, Some(2));
         remote(&core, |remote| remote.mode = Mode::Foreign);
-        assert!(core.play_playlist_row(&host, &reuse, 1, "playlist:p", false).await.unwrap().is_none());
+        assert!(core.play_playlist_row(&host, reuse, 1, "playlist:p", false).await.unwrap().is_none());
         assert_eq!(host.engine.lock().current, Some(2));
     }
 

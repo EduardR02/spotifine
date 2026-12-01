@@ -18,7 +18,7 @@
     invalidateSavedIn,
     session,
   } from "../lib/state.svelte.js";
-  import { personalConnected, watchPersonal, setLiked } from "../lib/personal.svelte.js";
+  import { personalConnected, setLiked } from "../lib/personal.svelte.js";
   import Icon from "./Icon.svelte";
   import Cover from "./Cover.svelte";
   import ArtistLinks from "./ArtistLinks.svelte";
@@ -184,7 +184,6 @@
     session.username;
     untrack(() => { nowSaved.refs = []; lookupSavedIn(uri); });
   });
-  $effect(() => watchPersonal());
   $effect(() => {
     if (!controls.library) return;
     const event = listen("memberships_changed", () => lookupSavedIn(currentUri));

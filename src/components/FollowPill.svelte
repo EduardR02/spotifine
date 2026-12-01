@@ -2,14 +2,13 @@
   import { untrack } from "svelte";
   import { followed, loadFollowedArtists, ui } from "../lib/state.svelte.js";
   import {
-    personalConnected, watchPersonal, setFollowingArtist, followsUser, setFollowingUser,
+    personalConnected, setFollowingArtist, followsUser, setFollowingUser,
   } from "../lib/personal.svelte.js";
   import Icon from "./Icon.svelte";
 
   // Artist or user follow toggle (read-only badge for followed artists when personal auth is disconnected).
   let { artist = null, username = "" } = $props();
 
-  $effect(() => watchPersonal());
   const connected = $derived(personalConnected());
 
   /* The pill is what needs the list; without the personal app nothing here

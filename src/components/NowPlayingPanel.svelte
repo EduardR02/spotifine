@@ -16,7 +16,7 @@
   import WindowControls from "./WindowControls.svelte";
   import { drawsWindowControls, frame } from "../lib/window-frame.svelte.js";
   import { coverTone } from "../lib/covertone.svelte.js";
-  import { haze, watchHazeBackdrop } from "../lib/ambient.svelte.js";
+  import { haze, watchHazeBackdrop, transparency } from "../lib/ambient.svelte.js";
   import { panel as panelState } from "../lib/panel.svelte.js";
   import { formatTime } from "../lib/time.js";
   import { scrollbar } from "../lib/scrollbar.js";
@@ -622,7 +622,7 @@
       {#if open}
       {#key current.id}
         <div class="np-details" bind:this={detailsEl}>
-          {#if videoShown}
+          {#if videoShown && !transparency.reduced}
             <div class="np-details-frost" aria-hidden="true">
               <canvas class="np-details-canvas" bind:this={detailsCanvas}></canvas>
             </div>

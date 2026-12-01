@@ -148,63 +148,71 @@ function ruleMatcher(rule, lenient = false) {
   return NEGATED.has(rule.operator) ? (track) => !matches(track) : matches;
 }
 
-const NO_CANDIDATES = new Set();
+const NO_CANDIDATES = new Map();
 const NOTHING_KEPT = new Set();
 
-/** Evaluate cleanup rules across tracks; split from `cleanupSelection` so row ticks don't rerun rules. */
+/** Index the affected rows once per rule change. Removal and keep marks are by URI. */
 export function cleanupMatches(tracks, rules, grouping) {
-  if (!rules.length) return { tracks, direct: [], candidates: NO_CANDIDATES, missingCount: 0, undatedCount: 0 };
+  if (!rules.length) return { rows: [], candidates: NO_CANDIDATES, extras: NO_CANDIDATES, extraCount: 0, missingCount: 0, undatedCount: 0 };
   const matches = grouping === "all"
     ? (matchers, track) => matchers.every((one) => one(track))
     : (matchers, track) => matchers.some((one) => one(track));
   const matchers = rules.map((rule) => ruleMatcher(rule));
-  const direct = tracks.map((track) => matches(matchers, track));
   const lenient = rules.some((rule) => ADDED_FIELDS.has(rule.field))
     ? rules.map((rule) => ruleMatcher(rule, true))
     : null;
-  const candidates = new Set();
+  const direct = new Uint8Array(tracks.length);
+  const candidates = new Map();
   let missingCount = 0;
   let undatedCount = 0;
   tracks.forEach((track, index) => {
-    if (!direct[index]) {
+    if (!matches(matchers, track)) {
       if (lenient && matches(lenient, track)) undatedCount += 1;
-      return;
+    } else if (!track.uri) {
+      missingCount += 1;
+    } else {
+      direct[index] = 1;
+      candidates.set(track.uri, (candidates.get(track.uri) ?? 0) + 1);
     }
-    if (!track.uri) missingCount += 1;
-    else candidates.add(track.uri);
   });
-  return { tracks, direct, candidates, missingCount, undatedCount };
+  const rows = [];
+  const extras = new Map();
+  let extraCount = 0;
+  if (candidates.size) tracks.forEach((track, index) => {
+    const extra = !direct[index];
+    if (extra) {
+      if (!candidates.has(track.uri)) return;
+      extras.set(track.uri, (extras.get(track.uri) ?? 0) + 1);
+      extraCount += 1;
+    }
+    rows.push({ track, index, extra });
+  });
+  return { rows, candidates, extras, extraCount, missingCount, undatedCount };
 }
 
-/** Project removal rows & counts for a cleanup run given the set of unticked (`kept`) URIs. */
+/** Compute counts from keep marks without rebuilding rows or the removal payload. */
 export function cleanupSelection(run, kept = NOTHING_KEPT) {
-  const { tracks, direct, candidates } = run;
-  const rows = [];
-  let removalCount = 0;
-  let extraCount = 0;
-  tracks.forEach((track, index) => {
-    if (!candidates.has(track.uri)) return;
-    const isKept = kept.has(track.uri);
-    const extra = !direct[index];
-    if (!isKept) {
-      removalCount += 1;
-      if (extra) extraCount += 1;
-    }
-    rows.push({ track, index, extra, kept: isKept });
-  });
-  const uris = [];
-  const keptUris = [];
-  for (const uri of candidates) (kept.has(uri) ? keptUris : uris).push(uri);
+  let removalCount = run.rows.length;
+  let extraCount = run.extraCount;
+  let keptCount = 0;
+  for (const uri of kept) {
+    const direct = run.candidates.get(uri);
+    if (!direct) continue;
+    const extra = run.extras.get(uri) ?? 0;
+    removalCount -= direct + extra;
+    extraCount -= extra;
+    keptCount += 1;
+  }
   return {
-    rows, uris, keptUris,
-    removalCount,
-    duplicateCount: removalCount - uris.length,
-    extraCount,
+    keptCount, removalCount, extraCount,
+    duplicateCount: removalCount - (run.candidates.size - keptCount),
     missingCount: run.missingCount,
     undatedCount: run.undatedCount,
   };
 }
 
-export function cleanupPreview(tracks, rules, grouping, kept = NOTHING_KEPT) {
-  return cleanupSelection(cleanupMatches(tracks, rules, grouping), kept);
+export function cleanupRemovalUris(run, kept = NOTHING_KEPT) {
+  const uris = [];
+  for (const uri of run.candidates.keys()) if (!kept.has(uri)) uris.push(uri);
+  return uris;
 }

@@ -22,7 +22,8 @@
   import CopyLinkItem from "../components/CopyLinkItem.svelte";
   import Biography from "../components/Biography.svelte";
   import GalleryLightbox from "../components/GalleryLightbox.svelte";
-  import MediaCard from "../components/MediaCard.svelte";
+  import BrowseCard from "./BrowseCard.svelte";
+  import BrowseSectionHeading from "./BrowseSectionHeading.svelte";
   import SkeletonRows from "../components/SkeletonRows.svelte";
   import { shuffleQueue } from "../components/DetailShell.svelte";
   import { GROUPS, RELEASE_KEYS } from "../lib/discography.svelte.js";
@@ -118,11 +119,14 @@
   function mergeShelfReleases(primary, extras) {
     const seen = new Set();
     const merged = [];
-    for (const release of [...(primary ?? []), ...(extras ?? [])]) {
-      const id = release?.id;
-      if (id && seen.has(id)) continue;
-      if (id) seen.add(id);
-      merged.push(release);
+    for (const list of [primary, extras]) {
+      if (!list) continue;
+      for (const release of list) {
+        const id = release?.id;
+        if (id && seen.has(id)) continue;
+        if (id) seen.add(id);
+        merged.push(release);
+      }
     }
     return merged;
   }
@@ -305,9 +309,7 @@
 
   const SHELF_PAGE_SIZE = 6;
 
-  function appendShelfReleases(id, groupKey, baseList, page) {
-    if (artist?.id !== id) return;
-    const viewKey = `${id}:${groupKey}`;
+  function appendShelfReleases(viewKey, baseList, page) {
     const existing = shelfExtras[viewKey] ?? [];
     const known = new Set([...(baseList ?? []), ...existing].map((r) => r?.id).filter(Boolean));
     const additions = (page?.releases ?? []).filter((r) => {
@@ -318,28 +320,45 @@
     if (additions.length) shelfExtras[viewKey] = [...existing, ...additions];
   }
 
+  async function requestShelfPage(id, groupKey, types, retry) {
+    const viewKey = `${id}:${groupKey}`;
+    const requestKey = `${viewKey}:${retry}`;
+    if (requestedShelfPages.has(requestKey)) return;
+    requestedShelfPages.add(requestKey);
+
+    const appears = groupKey === "appears_on";
+    if (appears) {
+      appearsOnLoading = true;
+      appearsOnError = "";
+    } else {
+      shelfError = "";
+      shelfErrorKey = "";
+    }
+
+    try {
+      const page = await loadCataloguePage(id, types, 0, SHELF_PAGE_SIZE);
+      if (artist?.id === id) appendShelfReleases(viewKey, artist?.releases?.[groupKey], page);
+    } catch (reason) {
+      requestedShelfPages.delete(requestKey);
+      if (artist?.id !== id) return;
+      if (appears) {
+        appearsOnError = String(reason || "Could not load Appears On.");
+      } else if (group === groupKey) {
+        shelfErrorKey = viewKey;
+        shelfError = String(reason || "Could not load more of this catalogue.");
+      }
+    } finally {
+      if (appears && artist?.id === id) appearsOnLoading = false;
+    }
+  }
+
   $effect(() => {
     const id = artist?.id;
     if (!id || group === "all" || group === "popular") return;
     const selected = GROUPS.find((candidate) => candidate.id === group);
     const target = Math.min(SHELF_PAGE_SIZE, counts[group] ?? 0);
     if (!selected || target <= 0 || (groupLists[group] ?? []).length >= target) return;
-
-    const requestKey = `${id}:${group}:${shelfRetry}`;
-    if (requestedShelfPages.has(requestKey)) return;
-    requestedShelfPages.add(requestKey);
-
-    const viewKey = `${id}:${group}`;
-    shelfError = "";
-    shelfErrorKey = "";
-    loadCataloguePage(id, selected.types, 0, SHELF_PAGE_SIZE)
-      .then((page) => appendShelfReleases(id, selected.id, artist?.releases?.[selected.id], page))
-      .catch((reason) => {
-        requestedShelfPages.delete(requestKey);
-        if (artist?.id !== id || group !== selected.id) return;
-        shelfErrorKey = viewKey;
-        shelfError = String(reason || "Could not load more of this catalogue.");
-      });
+    requestShelfPage(id, selected.id, selected.types, shelfRetry);
   });
 
   // Appears On hydrates its first bounded page only when the shelf nears the viewport.
@@ -360,20 +379,7 @@
     const id = artist?.id;
     if (!id || !appearsOnReady || !appearsOnCount || appearsOnLoading || appearsOnError) return;
     if (appearsOnReleases.length >= Math.min(SHELF_PAGE_SIZE, appearsOnCount)) return;
-    const requestKey = `${id}:appears_on:${appearsOnRetry}`;
-    if (requestedShelfPages.has(requestKey)) return;
-    requestedShelfPages.add(requestKey);
-    appearsOnLoading = true;
-    appearsOnError = "";
-    loadCataloguePage(id, ["appears_on"], 0, SHELF_PAGE_SIZE)
-      .then((page) => appendShelfReleases(id, "appears_on", artist?.releases?.appears_on, page))
-      .catch((reason) => {
-        requestedShelfPages.delete(requestKey);
-        if (artist?.id === id) appearsOnError = String(reason || "Could not load Appears On.");
-      })
-      .finally(() => {
-        if (artist?.id === id) appearsOnLoading = false;
-      });
+    requestShelfPage(id, "appears_on", ["appears_on"], appearsOnRetry);
   });
 
   const currentShelfError = $derived.by(() => {
@@ -608,36 +614,35 @@
   }
 </script>
 
-{#snippet playlistCard(pl)}
-  <MediaCard
-    id={pl.id}
-    name={pl.name}
-    sub={playlistSubtitle(pl)}
-    src={pl.cover_url}
-    srcs={pl.cover_urls ?? []}
-    onOpen={() => navigate("playlist", pl.id)}
-    onPlay={() => playPlaylist(pl.id)}
-    playDisabled={!!busy.id}
-    playBusy={busy.id === pl.id}
+{#snippet releaseCard(release, kind)}
+  <BrowseCard
+    item={release}
+    sub={[release.year || null, kind].filter(Boolean).join(" · ")}
+    onOpen={() => navigate("album", release.id)}
+    onPlay={() => playRelease(release.id)}
+    busyId={busy.id}
   />
 {/snippet}
 
 {#snippet playlistShelf(title, titleId, list, seeAllRoute)}
   {#if list.length}
     <section class="section" aria-labelledby={titleId}>
-      <div class="section-head">
-        <h2 class="section-title" id={titleId}>
-          {title}<span class="section-count tnum">{list.length}</span>
-        </h2>
-        {#if list.length > perRow}
-          <button class="link-more" onclick={() => navigate(seeAllRoute, artist.id)}>
-            See all<Icon name="fwd" size={12} />
-          </button>
-        {/if}
-      </div>
+      <BrowseSectionHeading
+        {title}
+        id={titleId}
+        count={list.length}
+        onSeeAll={list.length > perRow ? () => navigate(seeAllRoute, artist.id) : undefined}
+      />
       <div class="shelf playlist-shelf" style:--per-row={perRow}>
         {#each list.slice(0, perRow) as playlist (playlist.id)}
-          {@render playlistCard(playlist)}
+          <BrowseCard
+            item={playlist}
+            sub={playlistSubtitle(playlist)}
+            srcs={playlist.cover_urls}
+            onOpen={() => navigate("playlist", playlist.id)}
+            onPlay={() => playPlaylist(playlist.id)}
+            busyId={busy.id}
+          />
         {/each}
       </div>
     </section>
@@ -812,9 +817,7 @@
 
     {#if top.length}
       <div class="section" bind:this={popularSectionEl}>
-        <div class="section-head">
-          <h2 class="section-title">Popular</h2>
-        </div>
+        <BrowseSectionHeading title="Popular" />
         <!-- Popular is a bounded section of a longer page, so it renders all
              rows and owns no shared-pane scroll/resize pipeline. -->
         <TrackList tracks={visibleTop} playFrom={playTop} showAlbum={false} showPlays disableWindowing queueContext={`artist:${artist?.id ?? ""}`} />
@@ -841,9 +844,7 @@
         playlist context.
       -->
       <section class="section written-by" aria-labelledby="written-by-title" bind:this={songwriterSectionEl}>
-        <div class="section-head">
-          <h2 class="section-title" id="written-by-title">Written by</h2>
-        </div>
+        <BrowseSectionHeading title="Written by" id="written-by-title" />
         <TrackList
           tracks={visibleSongwriter}
           playFrom={playSongwriter}
@@ -882,14 +883,7 @@
 
     {#if hasReleases}
       <section class="section dx" aria-labelledby="dx-title" bind:this={dxSectionEl}>
-        <div class="section-head">
-          <h2 class="section-title" id="dx-title">
-            Discography<span class="section-count tnum">{releaseTotal}</span>
-          </h2>
-          <button class="link-more" onclick={openDiscography}>
-            See all<Icon name="fwd" size={12} />
-          </button>
-        </div>
+        <BrowseSectionHeading title="Discography" id="dx-title" count={releaseTotal} onSeeAll={openDiscography} />
 
         <div class="seg" role="tablist" aria-label="Release types">
           {#each segments as option (option.id)}
@@ -912,17 +906,7 @@
         {#if visibleShelf.length}
           <div class="shelf" style:--per-row={perRow}>
             {#each visibleShelf as entry (entry.release.id)}
-              {@const release = entry.release}
-              <MediaCard
-                id={release.id}
-                name={release.name}
-                sub={[release.year || null, entry.kind].filter(Boolean).join(" · ")}
-                src={release.cover_url}
-                onOpen={() => navigate("album", release.id)}
-                onPlay={() => playRelease(release.id)}
-                playDisabled={!!busy.id}
-                playBusy={busy.id === release.id}
-              />
+              {@render releaseCard(entry.release, entry.kind)}
             {/each}
           </div>
           {#if shelfExpandable}
@@ -961,9 +945,7 @@
     {/if}
     {#if pick}
       <section class="section artist-pick" aria-labelledby="pick-title">
-        <div class="section-head">
-          <h2 class="section-title" id="pick-title">Artist Pick</h2>
-        </div>
+        <BrowseSectionHeading title="Artist Pick" id="pick-title" />
         {@render pickCard(pick)}
       </section>
     {/if}
@@ -1147,24 +1129,14 @@
 
     {#if visibleRelatedArtists.length}
       <section class="section" aria-labelledby="related-title">
-        <div class="section-head">
-          <h2 class="section-title" id="related-title">Fans also like</h2>
-          {#if relatedArtists.length > visibleRelatedArtists.length}
-            <button class="link-more" onclick={() => navigate("fans-also-like", artist.id)}>
-              See all<Icon name="fwd" size={12} />
-            </button>
-          {/if}
-        </div>
+        <BrowseSectionHeading
+          title="Fans also like"
+          id="related-title"
+          onSeeAll={relatedArtists.length > visibleRelatedArtists.length ? () => navigate("fans-also-like", artist.id) : undefined}
+        />
         <div class="shelf" style:--per-row={perRow}>
           {#each visibleRelatedArtists as related (related.id)}
-            <MediaCard
-              id={related.id}
-              name={related.name}
-              sub="Artist"
-              src={related.cover_url}
-              circle
-              onOpen={() => navigateArtist(related.id, related.name)}
-            />
+            <BrowseCard item={related} sub="Artist" circle onOpen={() => navigateArtist(related.id, related.name)} />
           {/each}
         </div>
       </section>
@@ -1172,29 +1144,16 @@
 
     {#if appearsOnCount}
       <section class="section appears" aria-labelledby="appears-title">
-        <div class="section-head">
-          <h2 class="section-title" id="appears-title">
-            Appears On<span class="section-count tnum">{appearsOnCount}</span>
-          </h2>
-          {#if appearsOnCount > perRow}
-            <button class="link-more" onclick={() => navigate("appears-on", artist.id)}>
-              See all<Icon name="fwd" size={12} />
-            </button>
-          {/if}
-        </div>
+        <BrowseSectionHeading
+          title="Appears On"
+          id="appears-title"
+          count={appearsOnCount}
+          onSeeAll={appearsOnCount > perRow ? () => navigate("appears-on", artist.id) : undefined}
+        />
         <div class="shelf appears-shelf" style:--per-row={perRow} bind:this={appearsOnSentinel}>
           {#if visibleAppearsOn.length}
             {#each visibleAppearsOn as release (release.id)}
-              <MediaCard
-                id={release.id}
-                name={release.name}
-                sub={[release.year || null, "Appears on"].filter(Boolean).join(" · ")}
-                src={release.cover_url}
-                onOpen={() => navigate("album", release.id)}
-                onPlay={() => playRelease(release.id)}
-                playDisabled={!!busy.id}
-                playBusy={busy.id === release.id}
-              />
+              {@render releaseCard(release, "Appears on")}
             {/each}
           {:else if appearsOnLoading}
             <SkeletonRows kind="cards" count={perRow} />
@@ -1202,8 +1161,10 @@
             <p class="shelf-empty">Spotify lists {appearsOnCount} Appears On releases, but none are available yet.</p>
           {/if}
         </div>
-        {#if appearsOnError}<p class="inline-error" role="alert">{appearsOnError}</p>{/if}
-        {#if appearsOnError}<button class="link-more" onclick={retryAppearsOn}>Try again</button>{/if}
+        {#if appearsOnError}
+          <p class="inline-error" role="alert">{appearsOnError}</p>
+          <button class="link-more" onclick={retryAppearsOn}>Try again</button>
+        {/if}
       </section>
     {/if}
 

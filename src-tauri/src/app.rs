@@ -117,22 +117,19 @@ impl TransportFields {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct PlaybackSnapshot {
     pub version: u32,
-    pub queue: Vec<Track>,
+    pub queue: Arc<[Track]>,
     #[serde(flatten)]
     pub transport: TransportFields,
 }
 
 impl PlaybackSnapshot {
     pub fn from_playback(state: &PlaybackState) -> Self {
-        let mut queue = state.queue.to_vec();
-        for track in &mut queue {
-            track.cached = false;
-        }
-        Self {
-            version: PLAYBACK_STATE_VERSION,
-            queue,
-            transport: TransportFields::from_playback(state),
-        }
+        Self::from_parts(Arc::clone(&state.queue), TransportFields::from_playback(state))
+    }
+
+    pub(crate) fn from_parts(mut queue: Arc<[Track]>, transport: TransportFields) -> Self {
+        unmark_cached_rows(&mut queue);
+        Self { version: PLAYBACK_STATE_VERSION, queue, transport }
     }
 
     fn is_valid(&self) -> bool {
@@ -156,6 +153,15 @@ impl PlaybackSnapshot {
 
     pub fn queue_identity(&self) -> u64 {
         queue_identity_of(&self.queue)
+    }
+}
+
+/// Clears session-live download marks without copying unmarked rows.
+pub(crate) fn unmark_cached_rows(rows: &mut Arc<[Track]>) {
+    if rows.iter().any(|row| row.cached) {
+        for row in Arc::make_mut(rows) {
+            row.cached = false;
+        }
     }
 }
 
@@ -819,7 +825,7 @@ fn load_playback_snapshot_from(dir: &Path) -> Option<PlaybackSnapshot> {
                 && transport.transport.position_ms == 0)
             .then_some(PlaybackSnapshot {
                 version: PLAYBACK_STATE_VERSION,
-                queue: Vec::new(),
+                queue: Arc::from([]),
                 transport: transport.transport,
             })
         }
@@ -1726,7 +1732,7 @@ mod tests {
         remember_last_account(&root, "owner").unwrap();
         let queue = |id: &str| PlaybackSnapshot {
             version: PLAYBACK_STATE_VERSION,
-            queue: vec![Track { duration_ms: 240_000, ..track(id) }],
+            queue: Arc::from([Track { duration_ms: 240_000, ..track(id) }]),
             transport: TransportFields { position_ms: 0, ..test_transport() },
         };
         save_playback_snapshot_to(&root, &queue("last-listened")).unwrap();
@@ -1988,12 +1994,12 @@ mod tests {
         ));
         let mut snapshot = PlaybackSnapshot {
             version: PLAYBACK_STATE_VERSION,
-            queue: vec![Track {
+            queue: Arc::from([Track {
                 id: "0123456789ABCDEFGHIJKL".to_owned(),
                 uri: "spotify:track:0123456789ABCDEFGHIJKL".to_owned(),
                 duration_ms: 240_000,
                 ..Track::default()
-            }],
+            }]),
             transport: TransportFields {
                 current_index: Some(0),
                 position_ms: 42_000,
@@ -2022,7 +2028,7 @@ mod tests {
         ));
         let mut snapshot = PlaybackSnapshot {
             version: PLAYBACK_STATE_VERSION,
-            queue: vec![
+            queue: Arc::from([
                 Track { duration_ms: 240_000, ..track("music") },
                 Track {
                     id: "episode".to_owned(),
@@ -2030,7 +2036,7 @@ mod tests {
                     duration_ms: 1_800_000,
                     ..Track::default()
                 },
-            ],
+            ]),
             transport: TransportFields {
                 current_index: Some(1),
                 position_ms: 42_000,
@@ -2059,7 +2065,7 @@ mod tests {
             assert!(!snapshot.is_valid(), "invalid episode speed {speed} must be rejected");
         }
         snapshot.transport.episode_speed = 1.0;
-        snapshot.queue[1].uri = "spotify:show:show".to_owned();
+        Arc::make_mut(&mut snapshot.queue)[1].uri = "spotify:show:show".to_owned();
         assert!(!snapshot.is_valid(), "a show is not a playable queue item");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2079,10 +2085,10 @@ mod tests {
         ));
         let snapshot = PlaybackSnapshot {
             version: PLAYBACK_STATE_VERSION,
-            queue: vec![
+            queue: Arc::from([
                 Track { duration_ms: 240_000, ..track("a") },
                 Track { duration_ms: 180_000, ..track("b") },
-            ],
+            ]),
             transport: test_transport(),
         };
         save_playback_snapshot_to(&dir, &snapshot).unwrap();
@@ -2181,10 +2187,10 @@ mod tests {
         ));
         let first = PlaybackSnapshot {
             version: PLAYBACK_STATE_VERSION,
-            queue: vec![
+            queue: Arc::from([
                 Track { duration_ms: 240_000, ..track("a") },
                 Track { duration_ms: 180_000, ..track("b") },
-            ],
+            ]),
             transport: test_transport(),
         };
         save_playback_snapshot_to(&dir, &first).unwrap();
@@ -2196,10 +2202,10 @@ mod tests {
         save_transport_snapshot_to(&dir, &sidecar, true).unwrap();
 
         let second = PlaybackSnapshot {
-            queue: vec![
+            queue: Arc::from([
                 Track { duration_ms: 200_000, ..track("c") },
                 Track { duration_ms: 210_000, ..track("d") },
-            ],
+            ]),
             ..first.clone()
         };
         save_playback_snapshot_to(&dir, &second).unwrap();
@@ -2237,10 +2243,10 @@ mod tests {
         ));
         let snapshot = PlaybackSnapshot {
             version: PLAYBACK_STATE_VERSION,
-            queue: vec![
+            queue: Arc::from([
                 Track { duration_ms: 240_000, ..track("a") },
                 Track { duration_ms: 180_000, ..track("b") },
-            ],
+            ]),
             transport: test_transport(),
         };
         save_playback_snapshot_to(&dir, &snapshot).unwrap();
@@ -2253,10 +2259,10 @@ mod tests {
         assert_eq!(moved.queue_identity(), snapshot.queue_identity());
 
         let mut reordered = snapshot.clone();
-        reordered.queue.swap(0, 1);
+        Arc::make_mut(&mut reordered.queue).swap(0, 1);
         assert_ne!(reordered.queue_identity(), snapshot.queue_identity());
         let mut shorter = snapshot.clone();
-        shorter.queue.pop();
+        shorter.queue = Arc::from(&snapshot.queue[..1]);
         shorter.transport.current_index = Some(0);
         assert_ne!(shorter.queue_identity(), snapshot.queue_identity());
 

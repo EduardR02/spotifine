@@ -25,7 +25,7 @@
   import { os } from "../lib/window-frame.svelte.js";
   import UpdateControl from "../components/UpdateControl.svelte";
   import {
-    personal, personalConnected, personalDevicesAuthorized, watchPersonal, configurePersonal,
+    personal, personalConnected, personalDevicesAuthorized, configurePersonal,
     authorizePersonal, disconnectPersonal,
   } from "../lib/personal.svelte.js";
 
@@ -49,7 +49,6 @@
   const compact = $derived((ui.paneWidth || 1200) < 560);
   let personalBusy = $state(false);
   let personalError = $state("");
-  $effect(() => watchPersonal());
   $effect(() => {
     const stored = personal.status?.client_id;
     if (stored !== undefined) untrack(() => { clientId = stored; });

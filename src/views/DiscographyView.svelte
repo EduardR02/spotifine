@@ -159,6 +159,7 @@
             showArt={false}
             showHead={false}
             showPlays
+            nearbyWindow
             layoutKey={ordered}
             queueContext={`artist:${route.id ?? ""}`}
           />

@@ -55,6 +55,47 @@ export function watchScrollFrame(scroller, onFrame, extraTargets = [], onResize 
   };
 }
 
+const nearbyScrollers = new WeakMap();
+
+// Discographies can hold hundreds of lists in one pane. Use one scroll frame
+// and measure only bodies inside the viewport plus a margin for fast scrolls.
+function watchNearbyRowWindow(scroller, node, measure) {
+  let shared = nearbyScrollers.get(scroller);
+  if (!shared) {
+    const windows = new Map();
+    const nearby = new Set();
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const measure = windows.get(entry.target);
+        if (!measure) continue;
+        if (entry.isIntersecting) {
+          nearby.add(measure);
+          measure();
+        } else if (nearby.delete(measure)) {
+          measure(); // Drop offscreen rows; focused/menu rows are retained separately.
+        }
+      }
+    }, { root: scroller, rootMargin: "320px 0px" });
+    const frame = watchScrollFrame(scroller, () => {
+      for (const measure of nearby) measure();
+    });
+    shared = { windows, nearby, observer, frame };
+    nearbyScrollers.set(scroller, shared);
+  }
+  shared.windows.set(node, measure);
+  shared.observer.observe(node);
+  return () => {
+    shared.observer.unobserve(node);
+    shared.windows.delete(node);
+    shared.nearby.delete(measure);
+    if (!shared.windows.size) {
+      shared.observer.disconnect();
+      shared.frame.destroy();
+      nearbyScrollers.delete(scroller);
+    }
+  };
+}
+
 /**
  * Shared virtual row-window engine with plain shadow bounds (so measure() never
  * subscribes callers), rAF scroll throttling, ResizeObserver, and optional
@@ -73,6 +114,7 @@ export function createRowWindow({
   deferMeasure = false,
   noScrollerShowsAll = false,
   onMeasure = null,
+  nearbyOnly = () => false,
 }) {
   let first = $state(0);
   let last = $state(0);
@@ -182,10 +224,13 @@ export function createRowWindow({
     const extra = observe();
     const scroller = resolveScroller(el);
     if (!scroller) return;
-    const handle = watchScrollFrame(scroller, () => measure(scroller), extra);
+    const update = () => measure(scroller);
+    const stop = nearbyOnly() && !extra.length
+      ? watchNearbyRowWindow(scroller, el, update)
+      : watchScrollFrame(scroller, update, extra).destroy;
     untrack(() => measure(scroller));
     return () => {
-      handle.destroy();
+      stop();
       if (resetFrame) cancelAnimationFrame(resetFrame);
       resetFrame = 0;
     };

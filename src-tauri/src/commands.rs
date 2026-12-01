@@ -1,7 +1,7 @@
 //! Tauri command layer: frontend-facing commands plus the background tasks
 //! that keep `AppState`, the disk caches, and the frontend events in sync.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,9 +17,9 @@ use crate::app::{
     update_app_settings_async, upsert_membership, upsert_playlist, upsert_tracks_index,
     AppSettings, AppState, MembershipEntry, PlaylistListCache, PlaylistRefreshOwner,
     PlaylistTracksEntry, PlaylistTracksIndexEntry, RefreshCause, CACHE_STATS_TTL_SECS,
-    LIBRARY_PAGE_SIZE, LIKED_MEMBERSHIP_ID,
+    unmark_cached_rows, LIBRARY_PAGE_SIZE, LIKED_MEMBERSHIP_ID,
 };
-use crate::engine_host::{unmark_cached_rows, EngineHost, RestoreSnapshot, StateLine};
+use crate::engine_host::{EngineHost, RestoreSnapshot, StateLine};
 use crate::log;
 use crate::media_keys;
 use crate::personal_api::{
@@ -2119,9 +2119,12 @@ fn spawn_membership_reconcile(app: AppHandle) {
 }
 
 fn membership_refresh_work(qualifying: Vec<(String, String)>, memberships: &[MembershipEntry]) -> Vec<String> {
+    let mut revisions = HashMap::with_capacity(memberships.len());
+    for entry in memberships {
+        revisions.entry(entry.id.as_str()).or_insert(entry.revision.as_str());
+    }
     qualifying.into_iter().filter(|(id, revision)| {
-        memberships.iter().find(|entry| &entry.id == id)
-            .is_none_or(|entry| revision.is_empty() || entry.revision != *revision)
+        revision.is_empty() || revisions.get(id.as_str()).copied() != Some(revision.as_str())
     }).map(|(id, _)| id).collect()
 }
 
@@ -3084,10 +3087,11 @@ mod tests {
             MembershipEntry { id: "unchanged".into(), revision: "r1".into(), uris: Arc::new(HashSet::new()) },
             MembershipEntry { id: "unknown".into(), revision: "r2".into(), uris: Arc::new(HashSet::new()) },
             MembershipEntry { id: "changed".into(), revision: "r3".into(), uris: Arc::new(HashSet::new()) },
+            MembershipEntry { id: "empty".into(), revision: String::new(), uris: Arc::new(HashSet::new()) },
         ];
-        let rows = [("unchanged", "r1"), ("unknown", ""), ("changed", "r4"), ("new", "")]
+        let rows = [("unchanged", "r1"), ("unknown", ""), ("changed", "r4"), ("empty", ""), ("new", "")]
             .into_iter().map(|(id, revision)| (id.into(), revision.into())).collect();
-        assert_eq!(membership_refresh_work(rows, &memberships), ["unknown", "changed", "new"]);
+        assert_eq!(membership_refresh_work(rows, &memberships), ["unknown", "changed", "empty", "new"]);
     }
 
     #[test]

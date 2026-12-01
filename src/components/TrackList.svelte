@@ -23,7 +23,7 @@
   import Menu, { placeAnchoredPopover, placeSubmenuPopover } from "./Menu.svelte";
   import CopyLinkItem from "./CopyLinkItem.svelte";
   import ArtistLinks from "./ArtistLinks.svelte";
-  import { personalConnected, watchPersonal, setLiked } from "../lib/personal.svelte.js";
+  import { personalConnected, setLiked } from "../lib/personal.svelte.js";
   import { formatTime } from "../lib/time.js";
   import { spotifyLink } from "../lib/spotify-link.js";
   import { observeStuck } from "../lib/sticky.js";
@@ -49,6 +49,7 @@
     showPlays = false,
     allowAddToPlaylist = true,
     disableWindowing = false,
+    nearbyWindow = false,
     layoutKey = null,
     sortKey = null,
     sortDirection = "asc",
@@ -81,7 +82,7 @@
   const writablePlaylists = $derived(library.filter(isWritablePlaylist));
   const canAddToPlaylist = $derived(allowAddToPlaylist && !presentation.name && writablePlaylists.length > 0);
   const dragEnabled = $derived(canAddToPlaylist || !!onReorder);
-  const zoneEl = $derived(disableWindowing ? flatBody : bodyEl);
+  const zoneEl = $derived(bodyEl);
   const engaged = $derived(trackDrag.active && !!zoneEl && trackDrag.listEl === zoneEl);
 
   function rowDragTransform(i) {
@@ -402,9 +403,7 @@
 
   // Windowed rendering via shared createRowWindow.
   const ROW_H = 48; // must track --row-h
-  let rootEl = $state(null);
   let bodyEl = $state(null);
-  let flatBody = $state(null);
 
   const rowKeys = $derived(trackKeys ?? occurrenceKeys(tracks));
   const rowIdentity = $derived(occurrences(rowKeys));
@@ -428,6 +427,7 @@
     sourceKey: () => `${queueSource}\u0000${playlistId ?? ""}`,
     deps: () => [tracks, playlistId, layoutKey],
     noScrollerShowsAll: true,
+    nearbyOnly: () => nearbyWindow,
   });
 
   const renderedIndices = $derived.by(() => {
@@ -479,8 +479,6 @@
   function releaseRowFocus(event) {
     if (event.relatedTarget && !bodyEl?.contains(event.relatedTarget)) focusedKey = null;
   }
-
-  $effect(() => watchPersonal());
 
   let headSentinel = $state(null);
   let headStuck = $state(false);
@@ -621,7 +619,6 @@
   class:head-stuck={headStuck}
   class:dense
   class:reordering={engaged}
-  bind:this={rootEl}
   style="overflow-anchor: none"
   style:--cols={cols}
 >
@@ -645,32 +642,25 @@
     </div>
   {/if}
 
-  {#if disableWindowing}
-    <div
-      bind:this={flatBody}
-      role="presentation"
-      style="overflow-anchor: none; position: relative"
-      onpointerdown={onBodyPointerDown}
-    >
+  <div
+    bind:this={bodyEl}
+    role="presentation"
+    style="overflow-anchor: none; position: relative"
+    style:contain={disableWindowing ? undefined : "size layout style"}
+    style:height={disableWindowing ? undefined : `${tracks.length * ROW_H}px`}
+    onpointerdown={onBodyPointerDown}
+    onfocusin={disableWindowing ? undefined : retainRowFocus}
+    onfocusout={disableWindowing ? undefined : releaseRowFocus}
+  >
+    {#if disableWindowing}
       {@render trackRows(visible, 0)}
-      {#if insertion !== null}<div class="tl-insert" style:top="{insertion}px"></div>{/if}
-    </div>
-  {:else}
-    <div
-      bind:this={bodyEl}
-      role="presentation"
-      style="overflow-anchor: none; position: relative; contain: size layout style"
-      style:height="{tracks.length * ROW_H}px"
-      onpointerdown={onBodyPointerDown}
-      onfocusin={retainRowFocus}
-      onfocusout={releaseRowFocus}
-    >
+    {:else}
       <div style="position: absolute; inset: 0 0 auto">
         {@render trackRows(visible, 0, renderedIndices)}
       </div>
-      {#if insertion !== null}<div class="tl-insert" style:top="{insertion}px"></div>{/if}
-    </div>
-  {/if}
+    {/if}
+    {#if insertion !== null}<div class="tl-insert" style:top="{insertion}px"></div>{/if}
+  </div>
 </div>
 
 {#if menu.open}

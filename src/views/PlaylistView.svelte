@@ -46,14 +46,13 @@
   import TrackList from "../components/TrackList.svelte";
   import TrackFind from "../components/TrackFind.svelte";
   import { findTerms, findTracks } from "../lib/find.js";
-  import Cover from "../components/Cover.svelte";
+  import SongCollectionHeader from "./SongCollectionHeader.svelte";
   import Icon from "../components/Icon.svelte";
   import ConfirmDialog from "../components/ConfirmDialog.svelte";
   import PlaylistCleanup from "../components/PlaylistCleanup.svelte";
   import DetailShell from "../components/DetailShell.svelte";
   import SkeletonRows from "../components/SkeletonRows.svelte";
   import { coverTone } from "../lib/covertone.svelte.js";
-  import { formatTotal } from "../lib/time.js";
   import { detailArtSize } from "../lib/layout.js";
   import { occurrenceKeys, occurrenceIdentity } from "../lib/occurrence-keys.js";
   import HeaderMenu from "../components/HeaderMenu.svelte";
@@ -596,6 +595,27 @@
   }
 </script>
 
+{#snippet renameForm()}
+  <form class="rename-form" aria-label="Rename playlist" onsubmit={(e) => { e.preventDefault(); commitRename(); }}>
+    <span class="field lg">
+      <input
+        bind:this={renameInput}
+        bind:value={rename.draft}
+        aria-label="Playlist name"
+        aria-invalid={!!rename.error}
+        disabled={rename.saving}
+        onkeydown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancelRename(); } }}
+        spellcheck="false"
+      />
+    </span>
+    <div class="rename-controls">
+      <button class="pill accent" type="submit" disabled={rename.saving}>{rename.saving ? "Saving…" : "Save"}</button>
+      <button class="pill" type="button" disabled={rename.saving} onclick={cancelRename}>Cancel</button>
+    </div>
+    {#if rename.error}<p class="inline-error" role="alert">{rename.error}</p>{/if}
+  </form>
+{/snippet}
+
 <DetailShell
   {tone}
   ready={!!pl}
@@ -611,61 +631,40 @@
     <SkeletonRows count={9} style="margin-top:var(--s6)" />
   {/snippet}
 
-  <header class="detail-head">
-    <Cover src={pl.cover_url} srcs={pl.cover_urls?.length ? pl.cover_urls : artPool} id={pl.id} name={pl.name} size={artSize} lg raised />
-    <div>
-      <span class="tag">Playlist</span>
-      {#if rename.open && rename.id === pl.id && route.id === rename.id && editable}
-        <form class="rename-form" aria-label="Rename playlist" onsubmit={(e) => { e.preventDefault(); commitRename(); }}>
-          <span class="field lg">
-            <input
-              bind:this={renameInput}
-              bind:value={rename.draft}
-              aria-label="Playlist name"
-              aria-invalid={!!rename.error}
-              disabled={rename.saving}
-              onkeydown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancelRename(); } }}
-              spellcheck="false"
-            />
-          </span>
-          <div class="rename-controls">
-            <button class="pill accent" type="submit" disabled={rename.saving}>{rename.saving ? "Saving…" : "Save"}</button>
-            <button class="pill" type="button" disabled={rename.saving} onclick={cancelRename}>Cancel</button>
-          </div>
-          {#if rename.error}<p class="inline-error" role="alert">{rename.error}</p>{/if}
-        </form>
-      {:else}
-        <h1 class="detail-title">{pl.name}</h1>
-      {/if}
-      <p class="detail-meta">
-        <button class="who" title="Open {pl.owner}'s profile" onclick={() => navigate("profile", pl.owner_id || pl.owner)}>{pl.owner}</button>
-        <span class="sep">/</span><span class="num">{tracks.length} songs</span>
-        {#if tracks.length}<span class="sep">/</span><span class="num">{formatTotal(tracks)}</span>{/if}
-      </p>
-      <div class="actions" bind:this={headerActions}>
-        <button class="play-lg" title={playingThis ? (playback.playing ? "Pause" : "Resume") : "Play"} onclick={playOrToggle} disabled={!tracks.length}>
-          <Icon name={playingThis && playback.playing ? "pause" : "play"} size={22} />
-        </button>
-        <button class="btn-round lg" title="Shuffle" aria-label="Shuffle" onclick={shufflePlay} disabled={!tracks.length}>
-          <Icon name="shuffle" size={20} />
-        </button>
-        <HeaderMenu label="Playlist actions">
-          {#snippet children(close)}
-            <PlaylistActions playlist={pl} trackCount={tracks.length} {close} onRename={startRename} onCleanup={() => (cleanupId = pl.id)} onDelete={requestDelete} />
-          {/snippet}
-        </HeaderMenu>
-        {#if tracks.length || findQuery}
-          {#key pl.id}
-            <TrackFind bind:query={findQuery} status={found ? `${found.rows.length} of ${tracks.length}` : ""} />
-          {/key}
-        {/if}
-      </div>
+  <SongCollectionHeader
+    tag="Playlist"
+    title={pl.name}
+    titleContent={rename.open && rename.id === pl.id && route.id === rename.id && editable ? renameForm : null}
+    coverId={pl.id}
+    coverSrc={pl.cover_url}
+    coverSources={pl.cover_urls?.length ? pl.cover_urls : artPool}
+    {artSize}
+    {tracks}
+    {playingThis}
+    onPlay={playOrToggle}
+    onShuffle={shufflePlay}
+    bind:actionsElement={headerActions}
+  >
+    {#snippet byline()}
+      <button class="who" title="Open {pl.owner}'s profile" onclick={() => navigate("profile", pl.owner_id || pl.owner)}>{pl.owner}</button>
+    {/snippet}
+    <HeaderMenu label="Playlist actions">
+      {#snippet children(close)}
+        <PlaylistActions playlist={pl} trackCount={tracks.length} {close} onRename={startRename} onCleanup={() => (cleanupId = pl.id)} onDelete={requestDelete} />
+      {/snippet}
+    </HeaderMenu>
+    {#if tracks.length || findQuery}
+      {#key pl.id}
+        <TrackFind bind:query={findQuery} status={found ? `${found.rows.length} of ${tracks.length}` : ""} />
+      {/key}
+    {/if}
+    {#snippet belowActions()}
       {#if automaticStartBlocked}<p class="start-blocked" role="alert">{automaticStartBlocked}</p>{/if}
       {#if editable && tracks.length && pl.rows_complete !== true}
         <p class="start-blocked">Reordering is unavailable until every playlist item can be shown, including local files and songs that could not be loaded.</p>
       {/if}
-    </div>
-  </header>
+    {/snippet}
+  </SongCollectionHeader>
 
   {#if found && !found.rows.length}
     <div class="empty">

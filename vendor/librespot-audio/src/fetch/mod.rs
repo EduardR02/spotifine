@@ -5,6 +5,7 @@ pub use self::keys::{AudioKeyFailure, KeySource, audio_key, forget_audio_key};
 
 use std::{
     cmp::min,
+    collections::HashSet,
     fs,
     io::{self, Read, Seek, SeekFrom},
     sync::{
@@ -129,11 +130,9 @@ fn with_limit<R>(cache: &Cache, apply: impl FnOnce(&mut AudioLimit) -> R) -> Opt
     limit.as_mut().filter(|limit| limit.root == root).map(apply)
 }
 
-/// Deletes over-limit files, least recently used first, announcing (and
-/// answering) each one that is actually gone. A file that cannot be deleted
-/// stays on disk, so no one is told it went.
-fn prune_over_limit(cache: &Cache, epoch: u64) -> Vec<FileId> {
-    let mut pruned = Vec::new();
+/// Deletes over-limit files, least recently used first, announcing each one
+/// that is actually gone. A failed deletion does not remove a survivor.
+fn prune_over_limit(cache: &Cache, epoch: u64, mut on_removed: impl FnMut(FileId)) {
     while let Some(file_id) = with_limit(cache, AudioLimit::pop_over_limit).flatten() {
         let Some(path) = cache.file_path(file_id) else { continue };
         match fs::remove_file(&path) {
@@ -142,22 +141,25 @@ fn prune_over_limit(cache: &Cache, epoch: u64) -> Vec<FileId> {
                 if let Some(sender) = AUDIO_CACHE_EVENT_SENDER.get() {
                     let _ = sender.send(AudioCacheEvent::Removed { track_uri: None, file_id, epoch });
                 }
-                pruned.push(file_id);
+                on_removed(file_id);
             }
             Err(error) => warn!("Could not prune cached audio {path:?}: {error}"),
         }
     }
-    pruned
 }
 
 /// Opens the audio cache for this process: lists what it holds and, with a
 /// `limit`, bounds it there from now on, pruning at once if it is already over
 /// (a lowered limit). Answers the files that remain. Install the event sender
 /// first so the startup prunes are announced too.
-pub fn install_audio_cache(cache: &Cache, limit: Option<u64>) -> Vec<FileId> {
-    let Some(root) = cache_root(cache) else { return Vec::new() };
+pub fn install_audio_cache(cache: &Cache, limit: Option<u64>) -> HashSet<FileId> {
+    let Some(root) = cache_root(cache) else { return HashSet::new() };
     clean_staging_dir(&root);
-    let mut found = Vec::new();
+    let mut files = HashSet::new();
+    let mut bound = limit.map(|limit| AudioLimit {
+        root: root.clone(), limit, in_use: 0,
+        order: Default::default(), files: Default::default(), next: 0,
+    });
     if let Ok(shards) = fs::read_dir(&root) {
         for shard in shards.flatten() {
             if !shard.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
@@ -165,30 +167,22 @@ pub fn install_audio_cache(cache: &Cache, limit: Option<u64>) -> Vec<FileId> {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let Some(file_id) = cache_file_id(&root, &path) else { continue };
-                let metadata = if limit.is_some() { entry.metadata().ok() } else { None };
-                found.push((file_id, metadata));
+                if let Some(bound) = &mut bound {
+                    if let Ok(metadata) = entry.metadata() {
+                        let accessed = metadata.accessed().or_else(|_| metadata.modified())
+                            .unwrap_or_else(|_| std::time::SystemTime::now());
+                        bound.insert(file_id, metadata.len(), accessed);
+                    }
+                }
+                files.insert(file_id);
             }
         }
     }
-    let Some(limit) = limit else {
-        return found.into_iter().map(|(file_id, _)| file_id).collect();
-    };
-    let mut bound = AudioLimit {
-        root, limit, in_use: 0,
-        order: Default::default(), files: Default::default(), next: 0,
-    };
-    for (file_id, metadata) in &found {
-        let Some(metadata) = metadata else { continue };
-        let accessed = metadata.accessed().or_else(|_| metadata.modified())
-            .unwrap_or_else(|_| std::time::SystemTime::now());
-        bound.insert(*file_id, metadata.len(), accessed);
+    if let Some(bound) = bound {
+        *AUDIO_LIMIT.lock().expect("audio limit mutex poisoned") = Some(bound);
+        prune_over_limit(cache, cache_epoch(), |file_id| { files.remove(&file_id); });
     }
-    *AUDIO_LIMIT.lock().expect("audio limit mutex poisoned") = Some(bound);
-    let pruned = prune_over_limit(cache, cache_epoch());
-    found.into_iter()
-        .map(|(file_id, _)| file_id)
-        .filter(|file_id| !pruned.contains(file_id))
-        .collect()
+    files
 }
 
 /// Deletes one cached audio file and drops it from the size bound.
@@ -730,7 +724,7 @@ fn commit_completed_download(
             with_limit(cache, |limit| {
                 limit.insert(file_id, size, std::time::SystemTime::now())
             });
-            prune_over_limit(cache, epoch);
+            prune_over_limit(cache, epoch, |_| {});
         }
     }
 }
@@ -1395,9 +1389,10 @@ mod cache_event_tests {
         assert_eq!(remaining.len(), 1);
         let pruned = drain_removals(&mut receiver);
         assert_eq!(pruned.len(), 1, "the startup prune is announced");
-        assert!(!exists(pruned[0]) && exists(remaining[0]));
-        assert_ne!(pruned[0], remaining[0]);
-        let kept = remaining[0];
+        assert!([first, second].contains(&pruned[0]));
+        let kept = if pruned[0] == first { second } else { first };
+        assert_eq!(remaining, HashSet::from([kept]));
+        assert!(!exists(pruned[0]) && exists(kept));
         // 24 + 19 bytes: within 48 once the bound is raised.
         install_audio_cache(limited_cache, Some(48));
         cache_completed_download(third, song_uri.clone(), audio_cache(&limited, &song_uri), completed_file(), cache_epoch()).await;

@@ -1,5 +1,5 @@
 <script>
-  import { personalApi, personalDevicesActive, watchPersonal } from "../lib/personal.svelte.js";
+  import { personalApi, personalDevicesActive } from "../lib/personal.svelte.js";
   import { api, playback } from "../lib/state.svelte.js";
   import Icon from "./Icon.svelte";
   import Menu from "./Menu.svelte";
@@ -16,7 +16,6 @@
   let transferring = $state("");
   let generation = 0;
 
-  $effect(() => watchPersonal());
   const active = $derived(personalDevicesActive());
   const remote = $derived(playback.output_device_id);
   const remoteName = $derived(playback.output_device_name);

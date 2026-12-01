@@ -2,7 +2,7 @@
   import { untrack } from "svelte";
   import { playback, session, ui, coverUrl as imageUrl } from "../lib/state.svelte.js";
   import { coverTone, warmCoverTone } from "../lib/covertone.svelte.js";
-  import { haze, publishLight, publishHazeBackdrop, frost, watchFrost, watchShift } from "../lib/ambient.svelte.js";
+  import { haze, publishLight, publishHazeBackdrop, frost, watchFrost, watchShift, transparency } from "../lib/ambient.svelte.js";
   import { rgbOf, parseFrost, parseEdge, RESTRAINED } from "../lib/haze.js";
   import { layoutEdges, drawStrip, holdTwin } from "../lib/edges.js";
   import { frame } from "../lib/window-frame.svelte.js";
@@ -29,7 +29,7 @@
   const tone = $derived(enabled && frame.visible ? coverTone(coverUrl, current?.album_id || current?.uri || "") : null);
   const tint = $derived(rgbOf(tone?.glow ?? "#000000"));
 
-  let enabled = $state(true);
+  const enabled = $derived(!transparency.reduced);
   $effect(() => {
     if (!enabled || !frame.visible || !playback.preload_uri) return;
     const uri = playback.preload_uri;
@@ -44,16 +44,9 @@
   let worker = $state.raw(null);
 
   $effect(() => {
-    const media = window.matchMedia("(prefers-reduced-transparency: reduce)");
-    const update = () => (enabled = !media.matches);
     const resize = () => resized++;
-    update();
-    media.addEventListener?.("change", update);
     window.addEventListener("resize", resize);
-    return () => {
-      media.removeEventListener?.("change", update);
-      window.removeEventListener("resize", resize);
-    };
+    return () => window.removeEventListener("resize", resize);
   });
 
   $effect(() => {

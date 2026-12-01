@@ -38,6 +38,23 @@ impl SymphoniaDecoder {
     where
         R: MediaSource + 'static,
     {
+        let (probe_result, decoder, _) = Self::probe(input, hint)?;
+        Ok(Self {
+            probe_result,
+            decoder,
+            // We set the sample buffer when decoding the first full packet.
+            sample_buffer: None,
+            seek_frame: None,
+            pending: None,
+        })
+    }
+
+    /// Open a gapless source without choosing how decoded packets are read.
+    /// The waveform worker consumes planar PCM; playback has its own output clock.
+    pub fn probe(
+        input: impl MediaSource + 'static,
+        hint: Hint,
+    ) -> DecoderResult<(ProbeResult, Box<dyn Decoder>, u32)> {
         let mss_opts = MediaSourceStreamOptions {
             buffer_len: librespot_audio::AudioFetchParams::get().minimum_download_size,
         };
@@ -57,6 +74,7 @@ impl SymphoniaDecoder {
         let track = format.default_track().ok_or_else(|| {
             DecoderError::SymphoniaDecoder("Could not retrieve default track".into())
         })?;
+        let track_id = track.id;
 
         let decoder_opts: DecoderOptions = Default::default();
 
@@ -85,15 +103,7 @@ impl SymphoniaDecoder {
             )));
         }
 
-        Ok(Self {
-            probe_result,
-            decoder,
-            // We set the sample buffer when decoding the first full packet,
-            // whose duration is also the ideal sample buffer size.
-            sample_buffer: None,
-            seek_frame: None,
-            pending: None,
-        })
+        Ok((probe_result, decoder, track_id))
     }
 
     pub fn normalisation_data(&mut self) -> Option<NormalisationData> {

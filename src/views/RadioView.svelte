@@ -1,7 +1,6 @@
 <script>
   import {
     detail,
-    playback,
     isPlayingSource,
     togglePlay,
     api,
@@ -14,14 +13,13 @@
     ui,
   } from "../lib/state.svelte.js";
   import TrackList from "../components/TrackList.svelte";
-  import Cover from "../components/Cover.svelte";
+  import SongCollectionHeader from "./SongCollectionHeader.svelte";
   import Icon from "../components/Icon.svelte";
   import HeaderMenu from "../components/HeaderMenu.svelte";
   import DetailShell, { shuffleQueue } from "../components/DetailShell.svelte";
   import SkeletonRows from "../components/SkeletonRows.svelte";
   import { coverTone } from "../lib/covertone.svelte.js";
   import { detailArtSize } from "../lib/layout.js";
-  import { formatTotal } from "../lib/time.js";
 
   const radio = $derived(detail.radio);
   const seed = $derived(radio?.seed ?? null);
@@ -116,57 +114,48 @@
     <SkeletonRows count={7} style="margin-top:var(--s6)" />
   {/snippet}
 
-  <header class="detail-head">
-    <Cover
-      src={officialCover || (radioArtSources.length >= 4 ? "" : fallbackCover)}
-      srcs={radioArtSources}
-      id={coverId}
-      name={coverName}
-      size={artSize}
-      lg
-      raised
-    />
-    <div>
-      <span class="tag">{tag}</span>
-      <h1 class="detail-title">{title}</h1>
-      <p class="detail-meta">
-        <span class="who">Spotify</span>
-        <span class="sep">/</span><span class="num">{tracks.length} songs</span>
-        {#if tracks.length}<span class="sep">/</span><span class="num">{formatTotal(tracks)}</span>{/if}
-      </p>
-      <div class="actions">
-        <button class="play-lg" title={playingThis ? (playback.playing ? "Pause" : "Resume") : "Play"} onclick={playOrToggle} disabled={!tracks.length}>
-          <Icon name={playingThis && playback.playing ? "pause" : "play"} size={22} />
-        </button>
-        <button class="btn-round lg" title="Shuffle" aria-label="Shuffle" onclick={shufflePlay} disabled={!tracks.length}>
-          <Icon name="shuffle" size={20} />
-        </button>
-        <button
-          class="btn-round lg"
-          title={saveState.busy ? "Saving…" : saveState.playlistId ? "Retry saving as a playlist" : "Save as playlist"}
-          aria-label={saveState.playlistId ? "Retry saving as a playlist" : "Save as playlist"}
-          aria-busy={saveState.busy}
-          onclick={saveAsPlaylist}
-          disabled={!tracks.length || saveState.busy}
-        >
-          <Icon name="playlist-add" size={20} />
-        </button>
-        {#if seedArtistId || seedAlbumId}
-          <HeaderMenu label="Radio actions">
-            {#snippet children(close)}
-              {#if seedAlbumId}
-                <button class="menu-item" role="menuitem" onclick={() => { close(); navigate("album", seedAlbumId); }}><Icon name="album" size={16} />Go to album</button>
-              {/if}
-              {#if seedArtistId}
-                <button class="menu-item" role="menuitem" onclick={() => { close(); navigateArtist(seedArtistId, seedArtistName); }}><Icon name="artist" size={16} />Go to artist</button>
-              {/if}
-            {/snippet}
-          </HeaderMenu>
-        {/if}
-      </div>
+  <SongCollectionHeader
+    {tag}
+    {title}
+    {coverId}
+    {coverName}
+    coverSrc={officialCover || (radioArtSources.length >= 4 ? "" : fallbackCover)}
+    coverSources={radioArtSources}
+    {artSize}
+    {tracks}
+    {playingThis}
+    onPlay={playOrToggle}
+    onShuffle={shufflePlay}
+  >
+    {#snippet byline()}
+      <span class="who">Spotify</span>
+    {/snippet}
+    <button
+      class="btn-round lg"
+      title={saveState.busy ? "Saving…" : saveState.playlistId ? "Retry saving as a playlist" : "Save as playlist"}
+      aria-label={saveState.playlistId ? "Retry saving as a playlist" : "Save as playlist"}
+      aria-busy={saveState.busy}
+      onclick={saveAsPlaylist}
+      disabled={!tracks.length || saveState.busy}
+    >
+      <Icon name="playlist-add" size={20} />
+    </button>
+    {#if seedArtistId || seedAlbumId}
+      <HeaderMenu label="Radio actions">
+        {#snippet children(close)}
+          {#if seedAlbumId}
+            <button class="menu-item" role="menuitem" onclick={() => { close(); navigate("album", seedAlbumId); }}><Icon name="album" size={16} />Go to album</button>
+          {/if}
+          {#if seedArtistId}
+            <button class="menu-item" role="menuitem" onclick={() => { close(); navigateArtist(seedArtistId, seedArtistName); }}><Icon name="artist" size={16} />Go to artist</button>
+          {/if}
+        {/snippet}
+      </HeaderMenu>
+    {/if}
+    {#snippet belowActions()}
       {#if saveState.error}<p class="inline-error" role="alert">{saveState.error}</p>{/if}
-    </div>
-  </header>
+    {/snippet}
+  </SongCollectionHeader>
 
   {#if tracks.length}
     <div style="margin-top:var(--s6)">
