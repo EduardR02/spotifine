@@ -1,61 +1,61 @@
 <script>
-  import { navigateArtist } from "../lib/state.svelte.js";
+  import { navigate, navigateArtist } from "../lib/state.svelte.js";
 
   /**
-   * A track's artists, each navigable on its own.
-   *
-   * Takes `ids` parallel to `names` when the payload has them, and falls back
-   * to `id` — the primary artist — when it does not. In the fallback only the
-   * first name links; the rest render as plain text rather than as links that
-   * would all lead to the wrong artist.
+   * Navigable artist credits (or podcast show link when `track` is an episode).
+   * Rendered as inline spans so parent `text-overflow: ellipsis` truncates cleanly.
    */
-  let { names = [], ids = [], id = "", class: cls = "" } = $props();
+  let { track = null, names = [], ids = [], id = "", class: cls = "" } = $props();
 
-  /** Index-for-index with `names`; empty string where there is no id to link. */
+  const isEpisode = $derived(!!track?.uri?.startsWith("spotify:episode:"));
+  const episodeLabel = $derived(track?.album_name || track?.artist_names?.[0] || "");
+  const effectiveNames = $derived(track ? (track.artist_names ?? []) : names);
+  const effectiveIds = $derived(track ? (track.artist_ids ?? []) : ids);
+  const effectiveId = $derived(track ? (track.artist_id ?? "") : id);
+
   const linkIds = $derived(
-    names.map((_, i) => (ids.length ? (ids[i] ?? "") : i === 0 ? id : ""))
+    effectiveNames.map((_, i) => (effectiveIds.length ? (effectiveIds[i] ?? "") : i === 0 ? effectiveId : "")),
   );
 
-  function activate(event, i) {
+  function activate(event, action) {
     if (event.type === "keydown" && event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
     event.stopPropagation();
-    navigateArtist(linkIds[i], names[i]);
+    action();
   }
 </script>
 
-<!--
-  These are SPANS, not buttons, and that is the whole reason this markup looks
-  the way it does.
-
-  Every container these sit in truncates with `text-overflow: ellipsis` — the
-  artist sub-line in a track row, the credit line in a player bar, the `.who`
-  cell in a detail header. An ellipsis is only ever drawn where the overflow
-  point falls in inline TEXT: a `<button>` is an atomic inline-level box
-  whatever its `display`, so the browser sliced it straight through a glyph and
-  drew nothing to say the line had been cut. With four credited artists in a
-  narrow column that is what you saw, on every row.
-
-  A span with `role="link"` and a key handler is a real control to the
-  accessibility tree and ordinary text to the line breaker, which is exactly
-  the combination this needs.
--->
 <span class={cls}>
-  {#each names as name, i}
-    {#if i > 0}<span class="sep">, </span>{/if}
-    {#if linkIds[i]}
+  {#if isEpisode}
+    {#if track.album_id}
       <span
         class="artist-link"
         role="link"
         tabindex="0"
-        title="Go to {name}"
-        onclick={(event) => activate(event, i)}
-        onkeydown={(event) => activate(event, i)}
-      >{name}</span>
+        title="Go to {episodeLabel}"
+        onclick={(e) => activate(e, () => navigate("show", track.album_id))}
+        onkeydown={(e) => activate(e, () => navigate("show", track.album_id))}
+      >{episodeLabel}</span>
     {:else}
-      <span>{name}</span>
+      <span>{episodeLabel}</span>
     {/if}
-  {/each}
+  {:else}
+    {#each effectiveNames as name, i}
+      {#if i > 0}<span class="sep">, </span>{/if}
+      {#if linkIds[i]}
+        <span
+          class="artist-link"
+          role="link"
+          tabindex="0"
+          title="Go to {name}"
+          onclick={(e) => activate(e, () => navigateArtist(linkIds[i], name))}
+          onkeydown={(e) => activate(e, () => navigateArtist(linkIds[i], name))}
+        >{name}</span>
+      {:else}
+        <span>{name}</span>
+      {/if}
+    {/each}
+  {/if}
 </span>
 
 <style>

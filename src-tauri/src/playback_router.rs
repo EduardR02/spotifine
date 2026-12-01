@@ -6,7 +6,7 @@
 //! use its own Next button. Replacing a window can rebuffer: Spotify provides
 //! no atomic queue replacement or ordering guarantee across Player endpoints.
 //! The router keeps an occurrence cursor, never a second durable queue.
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use reqwest::Method;
-use spotifine_common::protocol::{ConnectDevice, PlaylistRows, QueueReceipt};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
@@ -22,10 +21,13 @@ use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::app::AppState;
-use crate::engine_client::{EngineClient, StateLine};
+use crate::engine_host::{EngineHost, StateLine};
 use crate::media_keys;
 use crate::personal_api::{self, player_path, Device, PersonalApi, PlayerState};
-use crate::types::{PlaybackEvent, PlaybackState, Track};
+use crate::types::{
+    ConnectDevice, LoopRange, PlaybackEvent, PlaybackState, PlaylistRows, QueueReceipt, TimeRange,
+    Track,
+};
 
 /// Spotify starts at most 100 `uris` from one play request.
 const WINDOW: usize = 100;
@@ -70,7 +72,7 @@ pub enum Action {
     Play, Pause, Toggle, Next, Previous, Seek(u32), Volume(u8), Shuffle(bool), Repeat(String), Speed(f32),
     /// Rows, start index, context, automatic start, start paused.
     Queue(Vec<Track>, usize, String, bool, bool), Index(usize), Add(Track, String), AddBatch(Vec<Track>, String), Remove(usize), Move(usize, usize),
-    Preview(Track, Vec<spotifine_common::protocol::TimeRange>, Option<spotifine_common::protocol::LoopRange>, u32, u64),
+    Preview(Track, Vec<TimeRange>, Option<LoopRange>, u32, u64),
     RestorePreview(u64),
 }
 
@@ -196,10 +198,6 @@ struct Remote {
     published_order: Option<u64>,
     shown: Option<Shown>,
     polling: bool,
-    /// Only child disconnection is automatically recoverable; a moved or
-    /// restricted Spotify output still requires an explicit selection.
-    engine_recovery: bool,
-    recovery_ready: bool,
     pending: Option<Pending>,
     start_intent: Option<StartIntent>,
     failures: u32,
@@ -246,8 +244,6 @@ impl Remote {
             published_order: None,
             shown: None,
             polling: false,
-            engine_recovery: false,
-            recovery_ready: false,
             pending: None,
             start_intent: None,
             failures: 0,
@@ -430,38 +426,28 @@ fn merge_devices(mut devices: Vec<Device>, local: Result<Vec<ConnectDevice>, Str
 }
 
 pub struct PlaybackRouter {
-    client: Arc<EngineClient>,
+    host: Arc<EngineHost>,
     personal: Arc<PersonalApi>,
     core: Core,
 }
 
 impl PlaybackRouter {
-    pub fn new(client: Arc<EngineClient>, personal: Arc<PersonalApi>, devices_enabled: bool) -> Arc<Self> {
+    pub fn new(host: Arc<EngineHost>, personal: Arc<PersonalApi>, devices_enabled: bool) -> Arc<Self> {
         let core = Core::default();
         core.enabled.store(devices_enabled, Ordering::Relaxed);
-        Arc::new(Self { client, personal, core })
+        Arc::new(Self { host, personal, core })
     }
 
-    fn host<'a>(&'a self, app: &'a AppHandle) -> AppHost<'a> {
-        AppHost { app, client: &self.client, personal: &self.personal }
+    fn app_host<'a>(&'a self, app: &'a AppHandle) -> AppHost<'a> {
+        AppHost { app, host: &self.host, personal: &self.personal }
     }
 
     pub fn is_remote(&self) -> bool { self.core.remote.lock().is_some() }
 
-    /// Fast lock-free guard for the state consumer: true only when a remote
-    /// output lost the local engine and is waiting for recovery.
-    pub fn awaits_engine_recovery(&self) -> bool {
-        self.core.awaits_engine_recovery.load(Ordering::Acquire)
-    }
-
-    /// Monotonic counter bumped on remote session transitions and publishes so
-    /// the local state consumer never omits `queue`/`upcoming` after handback.
     pub fn remote_generation(&self) -> u64 { self.core.remote_generation.load(Ordering::Relaxed) }
 
-    /// Turning devices off first brings playback on a device back here,
-    /// paused, through the one hand-back path; the grant is left alone.
     pub async fn set_devices_enabled(&self, app: &AppHandle, enabled: bool) {
-        self.core.set_enabled(&self.host(app), enabled).await;
+        self.core.set_enabled(&self.app_host(app), enabled).await;
     }
 
     pub fn snapshot(&self) -> Option<PlaybackState> { self.core.snapshot() }
@@ -470,29 +456,24 @@ impl PlaybackRouter {
         self.core.apply_cache_marks(reset, removed, added);
     }
 
-    pub fn report_error(&self, app: &AppHandle, error: &str) { self.core.report_error(&self.host(app), error); }
-
-    pub fn engine_disconnected(&self, app: &AppHandle, error: &str) {
-        self.core.engine_disconnected(&self.host(app), error);
-    }
-
-    pub async fn engine_recovered(&self, app: &AppHandle, state: &PlaybackState) {
-        self.core.engine_recovered(&self.host(app), state).await;
+    pub fn report_error(&self, app: &AppHandle, error: &str) {
+        self.core.report_error(&self.app_host(app), error);
     }
 
     pub async fn select(&self, app: &AppHandle, device_id: Option<String>) -> Result<(), String> {
-        self.core.select(&self.host(app), device_id).await
+        self.core.select(&self.app_host(app), device_id).await
     }
 
     pub async fn devices(&self, app: &AppHandle) -> Result<DeviceDiscovery, String> {
-        self.core.devices(&self.host(app)).await
+        self.core.devices(&self.app_host(app)).await
     }
 
-    /// Disconnect never resumes local audio or leaves a dormant remote timer.
-    pub async fn disconnect(&self, app: &AppHandle) { self.core.disconnect(&self.host(app)).await; }
+    pub async fn disconnect(&self, app: &AppHandle) {
+        self.core.disconnect(&self.app_host(app)).await;
+    }
 
     pub async fn run(&self, app: &AppHandle, action: Action) -> Result<(), String> {
-        self.core.run(&self.host(app), action).await
+        self.core.run(&self.app_host(app), action).await
     }
 
     pub async fn play_playlist_row(
@@ -504,23 +485,18 @@ impl PlaybackRouter {
         automatic_start: bool,
     ) -> Result<Option<PlayedPlaylistRow>, String> {
         self.core
-            .play_playlist_row(&self.host(app), &selection, index, &context, automatic_start)
+            .play_playlist_row(&self.app_host(app), &selection, index, &context, automatic_start)
             .await
     }
 
-    /// Re-read the engine's authoritative order after eligibility metadata
-    /// changes. A failed Spotify write is reported here and retried from a
-    /// stale window; it never makes the saved change look failed.
     pub async fn eligibility_changed(&self, app: &AppHandle) {
-        self.core.eligibility_changed(&self.host(app)).await;
+        self.core.eligibility_changed(&self.app_host(app)).await;
     }
 
-    /// The watcher reads a Spotify device regularly only while the window is
-    /// visible; `refresh` reads it at once.
     pub fn set_visible(&self, visible: bool, refresh: bool) { self.core.set_visible(visible, refresh); }
 
     pub async fn watch(self: Arc<Self>, app: AppHandle) {
-        let host = self.host(&app);
+        let host = self.app_host(&app);
         self.core.watch(&host).await;
     }
 }
@@ -529,26 +505,20 @@ struct Core {
     operation: AsyncMutex<()>,
     remote: Mutex<Option<Remote>>,
     changed: Notify,
-    /// Whether the window can be seen; it decides how often a device is read.
     visible: AtomicBool,
-    /// Whether Spotify devices are on at all.
     enabled: AtomicBool,
-    /// Bumped whenever remote output publishes or transitions so the local
-    /// consumer resets its delta cache on remote->local handback.
     remote_generation: AtomicU64,
-    /// Mirrors `remote.as_ref().is_some_and(|r| r.engine_recovery)` so
-    /// `consume_states` skips cloning `PlaybackState` and sending
-    /// `LifecycleHook::EngineRecovered` on every ready frame in normal play.
-    awaits_engine_recovery: AtomicBool,
 }
 
 impl Default for Core {
     fn default() -> Self {
         Self {
-            operation: AsyncMutex::new(()), remote: Mutex::new(None), changed: Notify::new(),
-            visible: AtomicBool::new(true), enabled: AtomicBool::new(true),
+            operation: AsyncMutex::new(()),
+            remote: Mutex::new(None),
+            changed: Notify::new(),
+            visible: AtomicBool::new(true),
+            enabled: AtomicBool::new(true),
             remote_generation: AtomicU64::new(0),
-            awaits_engine_recovery: AtomicBool::new(false),
         }
     }
 }
@@ -637,105 +607,8 @@ impl Core {
     fn suspend<H: Host>(&self, host: &H, error: &str) {
         if let Some(remote) = self.remote.lock().as_mut() {
             remote.polling = false;
-            remote.engine_recovery = false;
-            remote.recovery_ready = false;
         }
-        self.awaits_engine_recovery.store(false, Ordering::Release);
         self.report_error(host, error);
-    }
-
-    fn engine_disconnected<H: Host>(&self, host: &H, error: &str) {
-        let mut awaits = false;
-        if let Some(remote) = self.remote.lock().as_mut() {
-            remote.engine_recovery |= remote.polling || remote.kind() == Kind::Prepared;
-            remote.polling = false;
-            remote.recovery_ready = false;
-            awaits = remote.engine_recovery;
-        }
-        self.awaits_engine_recovery.store(awaits, Ordering::Release);
-        self.report_error(host, error);
-    }
-
-    async fn engine_recovered<H: Host>(&self, host: &H, state: &PlaybackState) {
-        // Only a device that lost its engine waits for this one, and only
-        // `engine_disconnected` (on the same consumer, before this state) can
-        // start that wait. So the question is asked before the operation lock:
-        // `run` holds it across whole engine commands, and every ready state,
-        // local mode above all, would otherwise queue behind them.
-        let awaits = |remote: &Remote| remote.engine_recovery && remote.state.username == state.username;
-        if state.auth_state != "ready" || !self.remote.lock().as_ref().is_some_and(awaits) { return; }
-        let _operation = self.operation.lock().await;
-        let eligible = self.remote.lock().as_mut().is_some_and(|remote| {
-            if !awaits(remote) { return false; }
-            remote.polling = true;
-            remote.recovery_ready = true;
-            remote.failures = 0;
-            remote.refresh = true;
-            true
-        });
-        if !eligible { return; }
-        self.reconcile(host).await;
-        self.changed.notify_one();
-    }
-
-    async fn recover_engine<H: Host>(&self, host: &H) -> Result<(), String> {
-        // A restored child must never become a second audible output.
-        host.pause_engine().await?;
-        let mut view = host.engine(None).await?;
-        let restored = view.state.get_or_insert_with(|| host.local_state());
-        {
-            let guard = self.remote.lock();
-            let remote = guard.as_ref().ok_or(RELEASED)?;
-            if restored.auth_state != "ready" || restored.username != remote.state.username {
-                return Err("The engine changed account during output recovery".into());
-            }
-        }
-        {
-            let mut guard = self.remote.lock();
-            let remote = guard.as_mut().ok_or(RELEASED)?;
-            if remote.kind() != Kind::Foreign {
-                // The new engine may refresh metadata or redraw shuffle.
-                // Preserve occurrences, not indexes into obsolete rows.
-                let old_current = remote.state.current_index;
-                let remap: Vec<Option<usize>> = {
-                    let mut occurrences: HashMap<&str, VecDeque<usize>> = HashMap::new();
-                    for (index, track) in restored.queue.iter().enumerate() {
-                        occurrences.entry(&track.uri).or_default().push_back(index);
-                    }
-                    remote.state.queue.iter()
-                        .map(|track| occurrences.get_mut(track.uri.as_str()).and_then(VecDeque::pop_front))
-                        .collect()
-                };
-                let current = old_current.and_then(|row| remap.get(row).copied().flatten());
-                if let Mode::Owned(window) = &mut remote.mode {
-                    for row in &mut window.rows {
-                        *row = row.and_then(|row| remap.get(row).copied().flatten());
-                    }
-                }
-                if let Some(intent) = remote.start_intent.as_mut() {
-                    if let Some(current) = remap.get(intent.current).copied().flatten() {
-                        intent.current = current;
-                    } else { remote.start_intent = None; }
-                }
-                let repeat_before = remote.spotify_repeat();
-                remote.adopt_engine(view);
-                remote.consumed.clear();
-                remote.repeat_dirty |= remote.spotify_repeat() != repeat_before;
-                remote.show_row(current.or(remote.anchor));
-                if old_current.is_some() && current.is_none() { remote.state.position_ms = 0; }
-                if remote.kind() == Kind::Prepared { remote.set_order(remote.plan.clone()); }
-            }
-            remote.pending = None;
-        }
-        self.sync(host).await?;
-        if let Some(remote) = self.remote.lock().as_mut() {
-            remote.engine_recovery = false;
-            remote.recovery_ready = false;
-            remote.state.error.clear();
-        }
-        self.awaits_engine_recovery.store(false, Ordering::Release);
-        self.publish_changed(host);
-        Ok(())
     }
 
     async fn command<H: Host>(&self, host: &H, method: Method, endpoint: &str, query: &[(&str, String)], body: Option<Value>) -> Result<(), String> {
@@ -784,13 +657,6 @@ impl Core {
         player_path(&device_id, "play", &[])?;
         let selected = self.remote.lock().as_ref().map(|remote| (remote.state.output_device_id == device_id, remote.kind(), remote.state.playing));
         if let Some((true, kind, _)) = selected {
-            let recovery = self.remote.lock().as_ref().filter(|remote| remote.engine_recovery)
-                .map(|remote| remote.recovery_ready);
-            if let Some(ready) = recovery {
-                if !ready { return Err("Playback engine recovery is still in progress".into()); }
-                return self.recover_engine(host).await;
-            }
-            // Reselecting a staged queue must not adopt an unrelated session there.
             return if kind == Kind::Prepared { Ok(()) } else { self.sync(host).await };
         }
         let device = self.connect_device(host, &device_id).await?;
@@ -838,7 +704,6 @@ impl Core {
             remote.polling = true;
         }
         *self.remote.lock() = Some(remote);
-        self.awaits_engine_recovery.store(false, Ordering::Release);
         self.publish(host);
         match current {
             Some(current) if was_playing => self.start(host, current, position_ms).await,
@@ -853,7 +718,6 @@ impl Core {
         let needs_pause = kind != Kind::Prepared || self.remote.lock().as_ref().is_some_and(|remote| remote.pause_dirty || remote.start_intent.is_some());
         let stopped = if needs_pause { self.command(host, Method::PUT, "pause", &[], None).await } else { Ok(()) };
         let Some(remote) = self.remote.lock().take() else { return Ok(()); };
-        self.awaits_engine_recovery.store(false, Ordering::Release);
         self.remote_generation.fetch_add(1, Ordering::Relaxed);
         self.changed.notify_one();
         // Resume here where the device was only if it played the engine's
@@ -886,41 +750,21 @@ impl Core {
         if let Err(error) = self.return_local(host).await { self.report_error(host, &error); }
     }
 
-    async fn prepare_operation<H: Host>(&self, host: &H) -> Result<(), String> {
-        let recovery = self.remote.lock().as_ref()
-            .filter(|remote| remote.engine_recovery).map(|remote| remote.recovery_ready);
-        if let Some(ready) = recovery {
-            let recovered = if ready { self.recover_engine(host).await }
-                else { Err("Playback engine recovery is still in progress".to_owned()) };
-            if let Err(error) = recovered {
-                self.report_error(host, &error);
-                return Err(error);
-            }
-        }
-        Ok(())
-    }
-
     async fn run<H: Host>(&self, host: &H, action: Action) -> Result<(), String> {
         let operation = self.operation.lock().await;
-        self.prepare_operation(host).await?;
         let kind = self.remote.lock().as_ref().map(Remote::kind);
         if kind == Some(Kind::Foreign) {
-            match &action {
-                Action::Add(track, _) => {
-                    let result = self.queue_on_spotify_unlocked(host, operation, std::slice::from_ref(track)).await;
-                    let _operation = self.operation.lock().await;
-                    let current_kind = self.remote.lock().as_ref().map(Remote::kind);
-                    self.finish_operation(host, current_kind, &result);
-                    return result;
-                }
-                Action::AddBatch(tracks, _) => {
-                    let result = self.queue_on_spotify_unlocked(host, operation, tracks).await;
-                    let _operation = self.operation.lock().await;
-                    let current_kind = self.remote.lock().as_ref().map(Remote::kind);
-                    self.finish_operation(host, current_kind, &result);
-                    return result;
-                }
-                _ => {}
+            let foreign_tracks = match &action {
+                Action::Add(track, _) => Some(std::slice::from_ref(track)),
+                Action::AddBatch(tracks, _) => Some(tracks.as_slice()),
+                _ => None,
+            };
+            if let Some(tracks) = foreign_tracks {
+                let result = self.queue_on_spotify_unlocked(host, operation, tracks).await;
+                let _operation = self.operation.lock().await;
+                let current_kind = self.remote.lock().as_ref().map(Remote::kind);
+                self.finish_operation(host, current_kind, &result);
+                return result;
             }
         }
         let result = match kind {
@@ -955,7 +799,6 @@ impl Core {
         automatic_start: bool,
     ) -> Result<Option<PlayedPlaylistRow>, String> {
         let _operation = self.operation.lock().await;
-        self.prepare_operation(host).await?;
         let target = {
             let guard = self.remote.lock();
             if let Some(remote) = guard.as_ref() {
@@ -1877,7 +1720,7 @@ impl Core {
             Seen::Staged => { self.publish_changed(host); Ok(()) }
             Seen::Start(current) => self.start(host, current, 0).await,
             Seen::Row(row) => {
-                if self.remote.lock().as_ref().is_some_and(|remote| remote.engine_recovery || remote.anchor != Some(row)) {
+                if self.remote.lock().as_ref().is_some_and(|remote| remote.anchor != Some(row)) {
                     self.reanchor(host, row, player.progress_ms.unwrap_or(0)).await?;
                 }
                 let order = self.order(host, Some(row), row).await?;
@@ -1951,7 +1794,7 @@ impl Core {
         loop {
             let visible = self.visible.load(Ordering::Relaxed);
             let delay = self.remote.lock().as_ref()
-                .filter(|remote| remote.polling && (!remote.engine_recovery || remote.recovery_ready))
+                .filter(|remote| remote.polling)
                 .and_then(|remote| reconcile_delay(remote, visible));
             let Some(delay) = delay else { self.changed.notified().await; continue; };
             tokio::select! {
@@ -1959,19 +1802,14 @@ impl Core {
                 _ = tokio::time::sleep(delay) => {},
             }
             let _operation = self.operation.lock().await;
-            if self.remote.lock().as_ref().is_some_and(|remote|
-                remote.polling && (!remote.engine_recovery || remote.recovery_ready)) {
+            if self.remote.lock().as_ref().is_some_and(|remote| remote.polling) {
                 self.reconcile(host).await;
             }
         }
     }
 
-    /// One timed check. A transient failure backs off and keeps control; it
-    /// surfaces only once it persists.
     async fn reconcile<H: Host>(&self, host: &H) {
-        let recovering = self.remote.lock().as_ref().is_some_and(|remote| remote.engine_recovery);
-        let result = if recovering { self.recover_engine(host).await } else { self.sync(host).await };
-        let Err(error) = result else { return; };
+        let Err(error) = self.sync(host).await else { return; };
         if !personal_api::is_transient(&error) {
             self.suspend(host, &error);
             return;
@@ -2088,32 +1926,9 @@ fn track_from_player(item: &Value) -> Result<Track, String> {
     })
 }
 
-async fn run_local(client: &EngineClient, action: Action) -> Result<(), String> {
-    match action {
-        Action::Play => client.play().await,
-        Action::Pause => client.pause().await,
-        Action::Toggle => if client.is_playing() { client.pause().await } else { client.play().await },
-        Action::Next => client.next().await,
-        Action::Previous => client.previous().await,
-        Action::Seek(ms) => client.seek(ms).await,
-        Action::Volume(percent) => client.set_volume(percent).await,
-        Action::Shuffle(enabled) => client.set_shuffle(enabled).await,
-        Action::Repeat(mode) => client.set_repeat(&mode).await,
-        Action::Speed(speed) => client.set_playback_speed(speed).await,
-        Action::Queue(queue, index, context, automatic, paused) => client.play_queue(&queue, index, 0, &context, automatic, paused).await,
-        Action::Index(index) => client.play_queue_index(index).await,
-        Action::Add(track, context) => client.add_queue(&track, &context).await,
-        Action::AddBatch(tracks, context) => client.add_queue_batch(&tracks, &context).await,
-        Action::Remove(index) => client.remove_queue(index).await,
-        Action::Move(from, to) => client.move_queue(from, to).await,
-        Action::Preview(track, cuts, loop_range, ms, lease) => client.preview_track_edit(&track, &cuts, loop_range, ms, lease).await,
-        Action::RestorePreview(lease) => client.restore_preview(lease).await,
-    }
-}
-
 struct AppHost<'a> {
     app: &'a AppHandle,
-    client: &'a EngineClient,
+    host: &'a EngineHost,
     personal: &'a PersonalApi,
 }
 
@@ -2123,48 +1938,64 @@ impl Host for AppHost<'_> {
     }
 
     async fn cloud_devices(&self) -> Result<Vec<Device>, String> { self.personal.devices(self.app).await }
-    async fn discover_connect_devices(&self) -> Result<Vec<ConnectDevice>, String> { self.client.discover_connect_devices().await }
-    async fn activate_connect_device(&self, device_id: &str) -> Result<(), String> { self.client.activate_connect_device(device_id).await }
+    async fn discover_connect_devices(&self) -> Result<Vec<ConnectDevice>, String> { self.host.discover_connect_devices().await }
+    async fn activate_connect_device(&self, device_id: &str) -> Result<(), String> { self.host.activate_connect_device(device_id).await }
 
     async fn engine(&self, op: Option<EngineOp<'_>>) -> Result<EngineView, String> {
-        // Subscribed before the command: the engine answers a command first
-        // and publishes the state it produced right after.
-        let mut lines = self.client.subscribe_lines();
+        let mut lines = self.host.subscribe_lines();
         match op {
             None => {}
-            Some(EngineOp::Restore { queue, index, position_ms, context, automatic }) => self.client.restore_queue(queue, index, position_ms, context, automatic, false).await?,
-            Some(EngineOp::Cursor { index, position_ms }) => self.client.set_queue_cursor(index, position_ms).await?,
-            Some(EngineOp::Add(track, context)) => self.client.add_queue(track, context).await?,
-            Some(EngineOp::AddBatch(tracks, context)) => self.client.add_queue_batch(tracks, context).await?,
-            Some(EngineOp::Remove(index)) => self.client.remove_queue(index).await?,
-            Some(EngineOp::Move(from, to)) => self.client.move_queue(from, to).await?,
-            Some(EngineOp::Shuffle(enabled)) => self.client.set_shuffle(enabled).await?,
-            Some(EngineOp::Repeat(mode)) => self.client.set_repeat(mode).await?,
+            Some(EngineOp::Restore { queue, index, position_ms, context, automatic }) => self.host.restore_queue(queue, index, position_ms, context, automatic, false).await?,
+            Some(EngineOp::Cursor { index, position_ms }) => self.host.set_queue_cursor(index, position_ms).await?,
+            Some(EngineOp::Add(track, context)) => self.host.add_queue(track, context).await?,
+            Some(EngineOp::AddBatch(tracks, context)) => self.host.add_queue_batch(tracks, context).await?,
+            Some(EngineOp::Remove(index)) => self.host.remove_queue(index).await?,
+            Some(EngineOp::Move(from, to)) => self.host.move_queue(from, to).await?,
+            Some(EngineOp::Shuffle(enabled)) => self.host.set_shuffle(enabled).await?,
+            Some(EngineOp::Repeat(mode)) => self.host.set_repeat(mode).await?,
         }
-        // The engine handles requests in order, so once this answer arrives
-        // every state line the command produced has already been fanned out.
-        let metadata = self.client.queue_metadata(None).await?;
+        let metadata = self.host.queue_metadata(None).await?;
         let mut state = None;
         loop {
             match lines.try_recv() {
                 Ok(StateLine::State(line)) => state = Some(line),
-                Ok(StateLine::Disconnected) => return Err("The playback engine disconnected during the queue operation".into()),
                 Ok(_) | Err(TryRecvError::Lagged(_)) => {}
                 Err(_) => break,
             }
         }
-        if state.is_none() { state = self.client.current_state(); }
-        let upcoming = metadata.upcoming;
-        Ok(EngineView { state, upcoming })
+        if state.is_none() { state = self.host.current_state(); }
+        Ok(EngineView { state, upcoming: metadata.upcoming })
     }
 
     async fn exclusions(&self, context: &str) -> Result<Vec<String>, String> {
-        Ok(self.client.queue_metadata(Some(context)).await?.excluded_track_ids)
+        Ok(self.host.queue_metadata(Some(context)).await?.excluded_track_ids)
     }
 
-    async fn pause_engine(&self) -> Result<(), String> { self.client.pause().await }
+    async fn pause_engine(&self) -> Result<(), String> { self.host.pause().await }
 
-    async fn local(&self, action: Action) -> Result<(), String> { run_local(self.client, action).await }
+    async fn local(&self, action: Action) -> Result<(), String> {
+        match action {
+            Action::Play => self.host.play().await,
+            Action::Pause => self.host.pause().await,
+            Action::Toggle => if self.host.is_playing() { self.host.pause().await } else { self.host.play().await },
+            Action::Next => self.host.next().await,
+            Action::Previous => self.host.previous().await,
+            Action::Seek(ms) => self.host.seek(ms).await,
+            Action::Volume(percent) => self.host.set_volume(percent).await,
+            Action::Shuffle(enabled) => self.host.set_shuffle(enabled).await,
+            Action::Repeat(mode) => self.host.set_repeat(&mode).await,
+            Action::Speed(speed) => self.host.set_playback_speed(speed).await,
+            Action::Queue(queue, index, context, automatic, paused) => self.host.play_queue(&queue, index, 0, &context, automatic, paused).await,
+            Action::Index(index) => self.host.play_queue_index(index).await,
+            Action::Add(track, context) => self.host.add_queue(&track, &context).await,
+            Action::AddBatch(tracks, context) => self.host.add_queue_batch(&tracks, &context).await,
+            Action::Remove(index) => self.host.remove_queue(index).await,
+            Action::Move(from, to) => self.host.move_queue(from, to).await,
+            Action::Preview(track, cuts, loop_range, ms, lease) => self.host.preview_track_edit(&track, &cuts, loop_range, ms, lease).await,
+            Action::RestorePreview(lease) => self.host.restore_preview(lease).await,
+        }
+    }
+
     async fn playlist_row(
         &self,
         selection: &PlaylistRows<Vec<Track>>,
@@ -2173,14 +2004,14 @@ impl Host for AppHost<'_> {
         output: &str,
         automatic_start: bool,
     ) -> Result<Option<QueueReceipt>, String> {
-        self.client.play_playlist_row(selection, index, context, output, automatic_start).await
+        self.host.play_playlist_row(selection.clone(), index, context, output, automatic_start).await
     }
 
     fn local_state(&self) -> PlaybackState {
         let managed = self.app.state::<Mutex<AppState>>();
         let guard = managed.lock();
         if guard.playback.preview { return guard.playback.clone(); }
-        self.client.current_state().unwrap_or_else(|| guard.playback.clone())
+        self.host.current_state().unwrap_or_else(|| guard.playback.clone())
     }
 
     fn publish_local(&self) {
@@ -2198,9 +2029,7 @@ impl Host for AppHost<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::future::Future;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use std::collections::VecDeque;
 
     fn track(id: &str) -> Track { Track { id: id.into(), uri: format!("spotify:track:{id}"), name: id.into(), duration_ms: 100_000, ..Track::default() } }
 
@@ -2254,66 +2083,6 @@ mod tests {
         fn reads_of(&self, wanted: &str) -> usize {
             self.log.iter().filter(|(method, path, _)| method == "GET" && path.split('?').next() == Some(wanted)).count()
         }
-    }
-
-    async fn serve(spotify: Arc<Mutex<Spotify>>) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let spotify = spotify.clone();
-                tokio::spawn(async move {
-                    let mut bytes = Vec::new();
-                    let end = loop {
-                        let mut chunk = [0; 4096];
-                        let count = stream.read(&mut chunk).await.unwrap();
-                        assert!(count > 0, "request ended before its headers");
-                        bytes.extend_from_slice(&chunk[..count]);
-                        if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") { break end + 4; }
-                    };
-                    let head = String::from_utf8_lossy(&bytes[..end]).into_owned();
-                    let mut request = head.lines().next().unwrap().split(' ');
-                    let method = request.next().unwrap().to_owned();
-                    let path = request.next().unwrap().strip_prefix("/v1/").unwrap().to_owned();
-                    let length = head.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|value| value.trim().parse::<usize>().unwrap()));
-                    assert!(method == "GET" || length.is_some(), "{method} {path} was sent without a length");
-                    let length = length.unwrap_or(0);
-                    while bytes.len() - end < length {
-                        let mut chunk = [0; 4096];
-                        let count = stream.read(&mut chunk).await.unwrap();
-                        assert!(count > 0, "request ended before its body");
-                        bytes.extend_from_slice(&chunk[..count]);
-                    }
-                    let body = (length > 0).then(|| serde_json::from_slice::<Value>(&bytes[end..end + length]).unwrap());
-                    let (status, answer) = {
-                        let mut spotify = spotify.lock();
-                        spotify.log.push((method.clone(), path.clone(), body));
-                        match (method.as_str(), path.split('?').next().unwrap()) {
-                            ("GET", "me/player") => match spotify.failures.pop_front() {
-                                Some(status) => (status, None),
-                                None => spotify.player.clone().map_or((204, None), |player| (200, Some(player))),
-                            },
-                            ("GET", "me/player/devices") => match spotify.device_responses.pop_front() {
-                                Some(Ok(devices)) => (200, Some(json!({"devices": devices}))),
-                                Some(Err(status)) => (status, None),
-                                None => (200, Some(json!({"devices": spotify.devices.clone().unwrap_or_else(|| vec![device()])}))),
-                            },
-                            ("GET", "me/player/queue") => match spotify.queue_failures.pop_front() {
-                                Some(status) => (status, None),
-                                None => (200, Some(json!({"queue": spotify.queue}))),
-                            },
-                            _ => (spotify.write_failures.pop_front().unwrap_or(if spotify.write_acknowledgement.is_some() { 200 } else { 204 }), None),
-                        }
-                    };
-                    let body = answer.map(|answer| answer.to_string()).unwrap_or_else(|| {
-                        if method == "GET" { String::new() } else { spotify.lock().write_acknowledgement.clone().unwrap_or_default() }
-                    });
-                    stream.write_all(format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-                });
-            }
-        });
-        base
     }
 
     /// The engine's queue semantics, sequential only, without audio.
@@ -2382,8 +2151,6 @@ mod tests {
     }
 
     struct TestHost {
-        base: String,
-        http: reqwest::Client,
         spotify: Arc<Mutex<Spotify>>,
         engine: Mutex<FakeEngine>,
         local_shown: Mutex<u32>,
@@ -2397,11 +2164,34 @@ mod tests {
 
     impl Host for TestHost {
         async fn spotify(&self, method: Method, path: String, body: Option<Value>) -> Result<Option<Value>, String> {
-            let url = url::Url::parse(&format!("{}/v1/{path}", self.base)).unwrap();
-            let response = personal_api::api_request(&self.http, "fixture", method.clone(), url, body).send().await
-                .map_err(|_| personal_api::UNREACHABLE.to_owned())?;
-            if !response.status().is_success() { return Err(personal_api::spotify_error(response.status())); }
-            personal_api::read_player_response(response, &method).await
+            let (status, answer) = {
+                let mut spotify = self.spotify.lock();
+                spotify.log.push((method.to_string(), path.clone(), body));
+                match (method.as_str(), path.split('?').next().unwrap()) {
+                    ("GET", "me/player") => match spotify.failures.pop_front() {
+                        Some(status) => (status, None),
+                        None => spotify.player.clone().map_or((204, None), |player| (200, Some(player))),
+                    },
+                    ("GET", "me/player/devices") => match spotify.device_responses.pop_front() {
+                        Some(Ok(devices)) => (200, Some(json!({"devices": devices}))),
+                        Some(Err(status)) => (status, None),
+                        None => (200, Some(json!({"devices": spotify.devices.clone().unwrap_or_else(|| vec![device()])}))),
+                    },
+                    ("GET", "me/player/queue") => match spotify.queue_failures.pop_front() {
+                        Some(status) => (status, None),
+                        None => (200, Some(json!({"queue": spotify.queue}))),
+                    },
+                    _ => (
+                        spotify.write_failures.pop_front().unwrap_or(if spotify.write_acknowledgement.is_some() { 200 } else { 204 }),
+                        None,
+                    ),
+                }
+            };
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            if !status.is_success() {
+                return Err(personal_api::spotify_error(status));
+            }
+            Ok(if method == Method::GET { answer } else { None })
         }
         async fn cloud_devices(&self) -> Result<Vec<Device>, String> {
             self.device_read_state.lock().push((self.engine.lock().playing, self.spotify.lock().writes().len()));
@@ -2450,10 +2240,9 @@ mod tests {
 
     async fn fixture(rows: usize, playing: bool) -> (Core, TestHost) {
         let spotify = Arc::new(Mutex::new(Spotify::default()));
-        let base = serve(spotify.clone()).await;
         let engine = FakeEngine { rows: (0..rows).map(|row| track(&format!("t{row}"))).collect(), current: Some(0), repeat: "off".into(),
             revision: 1, playing, position_ms: 0, volume: 50, ops: Vec::new(), excluded: HashSet::new() };
-        let host = TestHost { base, http: reqwest::Client::builder().no_proxy().build().unwrap(), spotify, engine: Mutex::new(engine),
+        let host = TestHost { spotify, engine: Mutex::new(engine),
             local_shown: Mutex::new(0), events: Mutex::new(Vec::new()), discovery: Mutex::new(Ok(Vec::new())),
             discoveries: Mutex::new(0), activation: Mutex::new(Err("Receiver was not discovered; refresh devices".into())),
             activations: Mutex::new(Vec::new()), device_read_state: Mutex::new(Vec::new()) };
@@ -3104,183 +2893,6 @@ mod tests {
                 assert_eq!(error, MOVED_AWAY);
             }
         }
-    }
-
-    #[tokio::test]
-    async fn engine_restart_reconciles_device_progress_and_restored_metadata_without_restarting_matching_window() {
-        let (core, host) = owned(150).await;
-        core.engine_disconnected(&host, "engine disconnected");
-        assert!(next_read(&core).is_none());
-        {
-            let mut engine = host.engine.lock();
-            engine.revision += 1;
-            engine.rows[1].name = "Restored title".into();
-            engine.position_ms = 0;
-            engine.playing = true;
-        }
-        host.spotify.lock().player = Some(reading("spotify:track:t1", true, 42_000));
-        let ready = host.local_state();
-        core.engine_recovered(&host, &ready).await;
-        let shown = core.snapshot().unwrap();
-        assert_eq!(shown.current_uri, "spotify:track:t1");
-        assert_eq!(shown.queue[1].name, "Restored title");
-        assert!((42_000..43_000).contains(&shown.position_ms));
-        assert!(shown.error.is_empty());
-        assert!(!host.engine.lock().playing, "local audio stays paused");
-        assert_eq!(host.engine.lock().position_ms, 42_000);
-        assert!(next_read(&core).is_some());
-        assert!(host.spotify.lock().writes().is_empty(), "matching device window is not restarted");
-        host.spotify.lock().player = Some(reading("spotify:track:t95", true, 1234));
-        core.reconcile(&host).await;
-        assert_eq!(core.snapshot().unwrap().current_uri, "spotify:track:t95");
-        let play = host.spotify.lock().last_play().unwrap();
-        assert_eq!(uris(&play)[0], "spotify:track:t95");
-        assert_eq!(play["position_ms"], 1234, "window extension preserves progress");
-    }
-
-    #[tokio::test]
-    async fn engine_restart_uses_restored_canonical_eligibility_and_preserves_staged_output() {
-        for staged in [false, true] {
-            let (core, host) = if staged { fixture(3, false).await } else { owned(3).await };
-            if staged { core.select(&host, Some("phone".into())).await.unwrap(); }
-            host.spotify.lock().log.clear();
-            core.engine_disconnected(&host, "engine disconnected");
-            {
-                let mut engine = host.engine.lock();
-                engine.revision += 1;
-                engine.excluded.insert("t1".into());
-            }
-            if !staged { host.spotify.lock().player = Some(reading("spotify:track:t0", true, 4321)); }
-            core.engine_recovered(&host, &host.local_state()).await;
-            let state = core.snapshot().unwrap();
-            assert_eq!(state.upcoming.as_ref(), [2]);
-            assert!(!host.engine.lock().playing);
-            if staged {
-                assert!(!state.playing);
-                assert!(host.spotify.lock().writes().is_empty());
-                assert!(next_read(&core).is_none());
-            } else {
-                let play = host.spotify.lock().last_play().unwrap();
-                assert_eq!(uris(&play), ["spotify:track:t0", "spotify:track:t2"]);
-                assert_eq!(play["position_ms"], 4321);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn restored_engine_redraw_replaces_remote_shuffle_plan_at_device_progress() {
-        struct RedrawHost {
-            base: TestHost,
-        }
-        impl Host for RedrawHost {
-            async fn spotify(&self, method: Method, path: String, body: Option<Value>) -> Result<Option<Value>, String> {
-                self.base.spotify(method, path, body).await
-            }
-            async fn cloud_devices(&self) -> Result<Vec<Device>, String> { self.base.cloud_devices().await }
-            async fn discover_connect_devices(&self) -> Result<Vec<ConnectDevice>, String> { self.base.discover_connect_devices().await }
-            async fn activate_connect_device(&self, device_id: &str) -> Result<(), String> { self.base.activate_connect_device(device_id).await }
-            async fn engine(&self, op: Option<EngineOp<'_>>) -> Result<EngineView, String> {
-                let mut view = self.base.engine(op).await?;
-                let mut state = view.state.take().unwrap_or_else(|| self.base.local_state());
-                state.shuffle = true;
-                view.upcoming = [2, 1].into_iter().filter(|row| Some(*row) != state.current_index).collect();
-                state.upcoming = view.upcoming.as_slice().into();
-                view.state = Some(state);
-                Ok(view)
-            }
-            async fn exclusions(&self, context: &str) -> Result<Vec<String>, String> { self.base.exclusions(context).await }
-            async fn pause_engine(&self) -> Result<(), String> { self.base.pause_engine().await }
-            async fn local(&self, action: Action) -> Result<(), String> { self.base.local(action).await }
-            async fn playlist_row(
-                &self,
-                selection: &PlaylistRows<Vec<Track>>,
-                index: usize,
-                context: &str,
-                output: &str,
-                automatic_start: bool,
-            ) -> Result<Option<QueueReceipt>, String> {
-                self.base.playlist_row(selection, index, context, output, automatic_start).await
-            }
-            fn local_state(&self) -> PlaybackState { self.base.local_state() }
-            fn publish_local(&self) { self.base.publish_local(); }
-            fn emit<S: Serialize + Clone>(&self, event: &str, payload: S) { self.base.emit(event, payload); }
-            fn media(&self, state: &PlaybackState) { self.base.media(state); }
-        }
-        let (core, base) = owned(3).await;
-        remote(&core, |remote| remote.state.shuffle = true);
-        core.engine_disconnected(&base, "engine disconnected");
-        base.engine.lock().revision += 1;
-        base.spotify.lock().player = Some(reading("spotify:track:t0", true, 4321));
-        let host = RedrawHost { base };
-        core.engine_recovered(&host, &host.local_state()).await;
-        let state = core.snapshot().unwrap();
-        assert_eq!(state.upcoming.as_ref(), [2, 1]);
-        let play = host.base.spotify.lock().last_play().unwrap();
-        assert_eq!(uris(&play), ["spotify:track:t0", "spotify:track:t2", "spotify:track:t1"]);
-        assert_eq!(play["position_ms"], 4321);
-        assert!(!host.base.engine.lock().playing);
-    }
-
-    #[tokio::test]
-    async fn engine_ready_cannot_revive_moved_output_or_recover_under_a_different_account() {
-        let (core, host) = owned(3).await;
-        core.suspend(&host, MOVED_AWAY);
-        core.engine_disconnected(&host, "engine disconnected");
-        core.engine_recovered(&host, &host.local_state()).await;
-        assert!(next_read(&core).is_none());
-        assert!(host.spotify.lock().log.is_empty());
-        let (core, host) = owned(3).await;
-        core.engine_disconnected(&host, "engine disconnected");
-        let ready = PlaybackState { username: "other-account".into(), ..host.local_state() };
-        core.engine_recovered(&host, &ready).await;
-        assert!(next_read(&core).is_none());
-        assert!(host.spotify.lock().log.is_empty());
-    }
-
-    /// `run` holds the operation lock across whole engine commands. A ready
-    /// state that no device is waiting for must not queue behind one: in local
-    /// mode, and on a device that never lost its engine, the answer is known
-    /// without the lock.
-    #[tokio::test]
-    async fn a_ready_state_nothing_waits_for_never_waits_on_the_operation_lock() {
-        let (local, host) = fixture(2, true).await;
-        let (owned_core, owned_host) = owned(2).await;
-        for (core, host) in [(&local, &host), (&owned_core, &owned_host)] {
-            let held = core.operation.lock().await;
-            let ready = host.local_state();
-            let recovered = core.engine_recovered(host, &ready);
-            tokio::pin!(recovered);
-            let finished = std::future::poll_fn(|cx| std::task::Poll::Ready(recovered.as_mut().poll(cx).is_ready())).await;
-            assert!(finished, "a ready state waited on an operation that cannot concern it");
-            drop(held);
-        }
-        // A device that did lose its engine still recovers under the lock.
-        owned_core.engine_disconnected(&owned_host, "engine disconnected");
-        let held = owned_core.operation.lock().await;
-        let ready = owned_host.local_state();
-        let recovered = owned_core.engine_recovered(&owned_host, &ready);
-        tokio::pin!(recovered);
-        let finished = std::future::poll_fn(|cx| std::task::Poll::Ready(recovered.as_mut().poll(cx).is_ready())).await;
-        assert!(!finished, "recovery is serialized with the operation in flight");
-        drop(held);
-        recovered.await;
-        assert!(next_read(&owned_core).is_some(), "the waiting device resumes reading");
-    }
-
-    #[tokio::test]
-    async fn engine_restart_keeps_foreign_queue_and_reads_its_device_without_adopting_local_rows() {
-        let (core, host) = owned(3).await;
-        host.spotify.lock().player = Some(reading("spotify:track:foreign", true, 12_000));
-        core.sync(&host).await.unwrap();
-        core.engine_disconnected(&host, "engine disconnected");
-        host.spotify.lock().log.clear();
-        core.engine_recovered(&host, &host.local_state()).await;
-        let state = core.snapshot().unwrap();
-        assert_eq!(state.current_uri, "spotify:track:foreign");
-        assert_eq!(state.queue[0].id, "foreign");
-        assert!(!host.engine.lock().playing);
-        assert!(next_read(&core).is_some());
-        assert!(host.spotify.lock().writes().is_empty());
     }
 
     #[tokio::test]

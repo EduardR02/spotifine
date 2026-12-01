@@ -1,18 +1,7 @@
 import { expect, test } from "bun:test";
+import { installStateStub } from "./test-tauri-mock.js";
 
-/* The hub is a runes module: outside Svelte `$state` is just the value it is
-   handed, and what these tests are about is where a row sits in one array —
-   ordering, not reactivity. */
-globalThis.$state = Object.assign((value) => value, { raw: (value) => value });
-
-/* `invoke` is the Tauri bridge, which no test has. Nothing here calls a
-   command; the stub only keeps the module's import side from throwing. */
-globalThis.window = {
-  __TAURI_INTERNALS__: {
-    invoke: () => new Promise(() => {}),
-  },
-};
-
+installStateStub();
 const { library, insertPlaylist, setLibrary } = await import("./state.svelte.js");
 
 function playlist(id, last_activity = null) {

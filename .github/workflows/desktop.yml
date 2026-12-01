@@ -20,12 +20,9 @@ defaults:
   run:
     shell: bash
 
-env:
-  RELEASE_ENGINE: target/release/PlaybackEngine${{ inputs.platform == 'windows' && '.exe' || '' }}
-
 jobs:
   prepare:
-    name: Build frontend and release engine
+    name: Build frontend
     runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -38,28 +35,13 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           bun -e 'const v = require("./package.json").version; if (process.env.RELEASE_TAG !== `v${v}` || !/^\d+\.\d+\.\d+$/.test(v) || require("./src-tauri/tauri.conf.json").version !== v || Bun.TOML.parse(await Bun.file("src-tauri/Cargo.toml").text()).package.version !== v) throw Error(`Release tag ${process.env.RELEASE_TAG} must match all app versions`)'
-      - uses: dtolnay/rust-toolchain@stable
-      # rust-cache keys include the compiler and architecture, and ignore local
-      # crate versions in manifests and Cargo.lock. Only dependencies survive.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ${{ inputs.runner }}-release-engine-${{ hashFiles('Cargo.toml', 'vendor/*/Cargo.toml') }}
-          cache-bin: false
-          save-if: ${{ inputs.seed-cache }}
-      - name: Build and stage this run's release inputs
+      - name: Test and build frontend
         run: |
           bun install --frozen-lockfile
           bun test
           bun run build
-          cargo build --locked --release -p renderer-engine --bin PlaybackEngine
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            bash dev/sign-macos-engine.sh
-          fi
           test -s build/index.html
-          test -s "$RELEASE_ENGINE"
-          test -x "$RELEASE_ENGINE"
-          # Archive before upload: Actions' ZIP transport does not preserve executable bits.
-          tar -cf desktop-inputs.tar build "$RELEASE_ENGINE"
+          tar -cf desktop-inputs.tar build
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-inputs-${{ inputs.platform }}
@@ -86,19 +68,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: desktop-inputs-${{ inputs.platform }}
-      - name: Test shared code, playback engine, audio cache and shell
+      - name: Test playback engine, audio cache and shell
         run: |
           tar -xpf desktop-inputs.tar
           test -s build/index.html
-          test -s "$RELEASE_ENGINE"
-          test -x "$RELEASE_ENGINE"
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            SPOTIFY_ENGINE_PATH=$(cygpath -am "$RELEASE_ENGINE")
-          else
-            SPOTIFY_ENGINE_PATH="$PWD/$RELEASE_ENGINE"
-          fi
-          export SPOTIFY_ENGINE_PATH
-          cargo test --locked -p spotifine-common -p renderer-engine -p librespot-audio -p spotifine -- --test-threads=1
+          cargo test --locked -p renderer-engine -p librespot-audio -p spotifine -- --test-threads=1
 
   package:
     name: Build Tauri shell and bundles
@@ -118,18 +92,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: desktop-inputs-${{ inputs.platform }}
-      - name: Build from the staged frontend and engine
+      - name: Build from staged frontend
         env:
           SEED_CACHE: ${{ inputs.seed-cache }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           tar -xpf desktop-inputs.tar
           test -s build/index.html
-          test -s "$RELEASE_ENGINE"
-          test -x "$RELEASE_ENGINE"
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            codesign --verify --strict "$RELEASE_ENGINE"
-          fi
           bun install --frozen-lockfile
           flags=()
           if [[ "$SEED_CACHE" == true ]]; then
@@ -144,7 +113,6 @@ jobs:
         run: |
           app=target/release/bundle/macos/Spotifine.app
           test -x "$app/Contents/MacOS/Spotifine"
-          test -x "$app/Contents/Resources/PlaybackEngine"
           codesign --verify --deep --strict "$app"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = com.spotifine.client
           test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" = 14.0
@@ -158,7 +126,7 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "$app" release-assets/Spotifine-macos-arm64.zip
           cp "$archive" release-assets/Spotifine-macos-arm64.app.tar.gz
           cp "$archive.sig" release-assets/Spotifine-macos-arm64.app.tar.gz.sig
-      - name: Smoke-launch the app and bundled engine
+      - name: Smoke-launch the app
         if: ${{ !inputs.seed-cache && runner.os == 'macOS' }}
         run: |
           app=target/release/bundle/macos/Spotifine.app
@@ -167,7 +135,7 @@ jobs:
           app_pid=$!
           trap 'kill "$app_pid" 2>/dev/null || true' EXIT
           for attempt in {1..20}; do
-            if test -f "$log" && grep -q 'engine spawned (pid' "$log"; then
+            if test -f "$log" && grep -q 'engine auth_state ->' "$log"; then
               exit 0
             fi
             if ! kill -0 "$app_pid" 2>/dev/null; then

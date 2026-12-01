@@ -1,78 +1,22 @@
-//! Rational-ratio polyphase resampling for the output path.
+//! Rational-ratio Kaiser-windowed sinc polyphase resampler.
 //!
-//! librespot decodes at 44.1 kHz. Windows' shared-mode audio engine runs at
-//! whatever rate the user configured — 48 kHz on most machines — and cpal only
-//! ever opens shared-mode streams, so the device rate is not negotiable and
-//! every sample is resampled on the way out.
-//!
-//! rodio does that conversion with `SampleRateConverter`, which its own
-//! documentation describes as "simple linear interpolation for up-sampling".
-//! Straight-line interpolation between adjacent samples is a poor
-//! reconstruction of a band-limited signal: the error grows with the square of
-//! frequency, so it is inaudible in the bass and severe in the treble. Measured
-//! against the analytically exact answer at 44.1 -> 48 kHz it lands at -94.6 dB
-//! at 100 Hz but only -15.0 dB at 10 kHz and -8.5 dB at 15 kHz. That is the
-//! loudest thing in the signal path by a wide margin — far above the Ogg Vorbis
-//! quantisation noise the player exists to deliver faithfully.
-//!
-//! This module replaces it. Output frame `p` is reconstructed at input time
-//! `p * input_rate / output_rate` by a windowed-sinc kernel, evaluated through
-//! a precomputed polyphase bank so the per-sample cost is [`TAPS`] multiply-adds
-//! and no transcendental calls. The same measurement puts it at -133 dB at
-//! 100 Hz, -116 dB at 10 kHz and -110 dB at 19 kHz — below 16-bit resolution
-//! across the whole audible band, and far below what the codec itself leaves.
-//!
-//! Two properties beyond fidelity fall out of doing it here:
-//!
-//! - **No drift.** Position is tracked as an exact rational (`phase` over
-//!   `phase_count`, advanced by `step`), so the output frame count is
-//!   determined to the frame for any input length. The previous arrangement had
-//!   to stop rodio's converter from being rebuilt mid-stream, because each
-//!   rebuild leaked a fraction of a frame; that whole class of bug is gone
-//!   rather than managed.
-//! - **No downstream resampling.** The native callback receives device-rate
-//!   samples and only converts representation and channel layout.
-//!
-//! On AVX2 x86-64, 44.1 → 48 kHz stereo evaluates independent output samples
-//! in parallel. This changes neither the tap reduction order nor the streaming
-//! window: any output that doesn't fit a batch is emitted individually.
+//! Tracks position as an exact rational (`phase / phase_count`, step `step`)
+//! so output frame counts never drift. Dispatches to AVX2/NEON SIMD for stereo.
 
 use std::f64::consts::PI;
 
-/// Input frames spanned by each output sample. With [`KAISER_BETA`] this sets
-/// how steeply the filter can turn over at the cutoff, and 64 is comfortably
-/// enough: the measured reconstruction error stays below -109 dB across the
-/// whole audible band, which is two orders of magnitude under 16-bit
-/// resolution. The cost is 64 multiply-adds per output sample per channel —
-/// 6.1 M/s at 48 kHz stereo, and on the player thread rather than the audio
-/// callback, so it cannot contribute to an underrun.
+/// Filter length (taps per output sample), giving < -109 dB reconstruction error.
 const TAPS: usize = 64;
 
-/// Taps that sit before the output instant. The kernel is symmetric about the
-/// instant it reconstructs, so this centres the window on the interval the
-/// output falls in and the filter adds no delay — only `TAPS - CENTER` frames
-/// of look-ahead (~0.75 ms) before the first output can be emitted.
+/// Taps before the reconstructed instant (`TAPS - CENTER` frames of look-ahead).
 const CENTER: usize = TAPS / 2 - 1;
 
-/// Kaiser shape parameter: how deep the stopband goes, and therefore — for a
-/// fixed [`TAPS`] — how wide the transition around the cutoff has to be.
-///
-/// Swept against the measurement in
-/// `reconstruction_error_stays_below_the_codec_floor`. Lower values keep the
-/// passband flat a little closer to Nyquist but raise the floor everywhere:
-/// 9.5 measures -103 dB at 10 kHz where 11.0 measures -116 dB. The only thing
-/// 11.0 gives up is 0.009 dB of droop at 20 kHz, in a band Spotify's Ogg Vorbis
-/// has already discarded.
+/// Kaiser beta parameter balancing stopband attenuation (-116 dB at 10 kHz)
+/// against transition width (0.009 dB droop at 20 kHz).
 const KAISER_BETA: f64 = 11.0;
 
-/// Cap on precomputed phases, bounding the coefficient table at 1 MB.
-///
-/// The phase count is `output_rate / gcd(input_rate, output_rate)`: 160 for
-/// 44.1 -> 48 kHz, 320 for 96 kHz, 640 for 192 kHz. Every rate a sound device
-/// actually exposes is a multiple of 100, so the cap cannot bind in practice.
-/// If some device ever did report a rate near-coprime with 44100, only the
-/// *coefficient lookup* quantises — position stays exact rational arithmetic,
-/// so the rate stays exact and only reconstruction loses a little accuracy.
+/// Cap on precomputed phases (bounds coefficient table to ~1 MiB). Position
+/// arithmetic stays exact rational even if a near-coprime rate hits this cap.
 const MAX_PHASES: usize = 4096;
 
 /// Streaming resampler for one fixed rate pair.
@@ -117,25 +61,13 @@ impl Resampler {
         let phase_count = output_rate as usize / divisor;
         let table_phases = phase_count.min(MAX_PHASES);
 
-        // The cutoff belongs at the lower of the two Nyquist limits, in cycles
-        // per input sample. Upsampling must reject the input's images, which
-        // begin just above its own Nyquist; downsampling must additionally keep
-        // the input's own content from folding into the shorter output band.
-        // The transition band straddles it: content below stays flat, the
-        // images above are attenuated by the stopband depth [`KAISER_BETA`]
-        // buys.
+        // Cutoff at the lower Nyquist limit, in cycles per input sample.
         let cutoff = 0.5 * f64::from(input_rate.min(output_rate)) / f64::from(input_rate);
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let bank = if (input_rate, output_rate, channels) == (44_100, 48_000, 2)
-            && is_x86_feature_detected!("avx2")
+            && stereo_48k::is_available()
         {
-            FilterBank::Stereo48k(&stereo_48k::BANK)
-        } else {
-            FilterBank::Scalar(build_bank(table_phases, cutoff))
-        };
-        #[cfg(target_arch = "aarch64")]
-        let bank = if (input_rate, output_rate, channels) == (44_100, 48_000, 2) {
             FilterBank::Stereo48k(&stereo_48k::BANK)
         } else {
             FilterBank::Scalar(build_bank(table_phases, cutoff))
@@ -157,27 +89,19 @@ impl Resampler {
         Some(resampler)
     }
 
-    /// Discards filter state at a discontinuity (seek or explicit selection),
-    /// so old audio cannot bleed into what follows, and restarts phase at zero.
+    /// Discards filter state at a discontinuity and restarts phase at zero.
     pub fn reset(&mut self) {
         self.history.clear();
-        // A track begins from silence, so zero-filling the left context is not
-        // an approximation — it is what precedes the first sample.
         self.history.resize(CENTER * self.channels, 0.0);
         self.cursor = CENTER;
         self.phase = 0;
     }
 
-    /// Upper bound on the output `input_samples` can produce, for sizing the
-    /// destination. Deliberately generous rather than tight: the exact count
-    /// depends on how much history is already buffered.
     fn output_capacity(&self, input_samples: usize) -> usize {
         input_samples * self.phase_count / self.step + self.channels
     }
 
-    /// Consumes `input` (interleaved) and appends every output frame it
-    /// completes to `out`. Frames the filter still needs look-ahead for stay
-    /// buffered until the next call.
+    /// Consumes interleaved `input` and appends completed output frames to `out`.
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         out.reserve(self.output_capacity(input.len()));
         self.history.extend_from_slice(input);
@@ -284,12 +208,7 @@ fn gcd(mut left: usize, mut right: usize) -> usize {
     left
 }
 
-/// Windowed-sinc coefficients for every phase, each normalised to unity gain.
-///
-/// `cutoff` is in cycles per *input* sample. Normalising per phase rather than
-/// globally matters: without it the bank's DC gain varies slightly from phase
-/// to phase, which modulates the signal at the phase-cycle rate — an audible
-/// artefact exactly where a resampler is supposed to be silent.
+/// Windowed-sinc coefficients per phase, each normalised to unity DC gain.
 fn build_bank(table_phases: usize, cutoff: f64) -> Vec<f32> {
     let half_width = (TAPS / 2) as f64;
     let beta_scale = bessel_i0(KAISER_BETA);
@@ -301,8 +220,6 @@ fn build_bank(table_phases: usize, cutoff: f64) -> Vec<f32> {
         let mut sum = 0.0f64;
 
         for tap in 0..TAPS {
-            // Distance, in input samples, from this tap to the instant being
-            // reconstructed. Positive means the tap precedes it.
             let offset = CENTER as f64 - tap as f64 + fraction;
             let value = kernel(offset, half_width, cutoff, beta_scale);
             sum += value;
@@ -334,9 +251,7 @@ fn kernel(offset: f64, half_width: f64, cutoff: f64, beta_scale: f64) -> f64 {
     2.0 * cutoff * sinc * window
 }
 
-/// Modified Bessel function of the first kind, order zero, by its power series.
-/// The Kaiser window only ever needs `0 ..= KAISER_BETA`, where this converges
-/// in a handful of terms.
+/// Modified Bessel function I0(x) via power series (converges rapidly for x <= KAISER_BETA).
 fn bessel_i0(x: f64) -> f64 {
     let quarter_square = x * x / 4.0;
     let mut term = 1.0f64;
@@ -474,9 +389,9 @@ unsafe fn emit_stereo_neon(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod stereo_48k {
-    use std::{arch::x86_64::*, sync::LazyLock};
+    use std::sync::LazyLock;
 
     use super::{CENTER, TAPS};
 
@@ -484,146 +399,24 @@ mod stereo_48k {
     const PHASES: usize = 160;
     const BATCH: usize = 16;
 
-    pub(super) struct Bank {
-        pub(super) phases: Vec<f32>,
-        tiles: Box<[Tile]>,
-    }
+    #[cfg(target_arch = "x86_64")]
+    const GROUPS: usize = 4;
+    #[cfg(target_arch = "aarch64")]
+    const GROUPS: usize = 8;
 
-    pub(super) static BANK: LazyLock<Bank> = LazyLock::new(|| {
-        let phases = super::build_bank(PHASES, 0.5); // exact cutoff for upsampling
-        // A batch advances the phase by a multiple of 16. Only ten starting
-        // phases need tiles, shared across streams (~82 KiB altogether).
-        let tiles = (0..PHASES).step_by(BATCH).map(|p| Tile::new(p, &phases)).collect();
-        Bank { phases, tiles }
-    });
+    const FRAMES_PER_GROUP: usize = BATCH / GROUPS;
+    const LANES: usize = FRAMES_PER_GROUP * 2;
 
-    // Each of four vectors covers four consecutive stereo outputs. Their
-    // source positions usually advance by one, but may repeat once in those
-    // four frames. Shift the coefficients for the lagging lanes by one tap:
-    // the inner loop can then read consecutive samples without any gathers.
-    #[repr(C, align(32))]
-    struct Tile {
-        coeff: [[[f32; 8]; 4]; TAPS + 1],
-        offset: [usize; 4],
-        lag_mask: [[i32; 8]; 4],
-    }
-
-    impl Tile {
-        fn new(phase: usize, phases: &[f32]) -> Self {
-            let mut tile = Self {
-                coeff: [[[0.0; 8]; 4]; TAPS + 1],
-                offset: [0; 4],
-                lag_mask: [[0; 8]; 4],
-            };
-            for group in 0..4 {
-                let start = phase + group * 4 * STEP;
-                let base = start / PHASES;
-                tile.offset[group] = base * 2;
-                for frame in 0..4 {
-                    let position = start + frame * STEP;
-                    let lag = base + frame - position / PHASES;
-                    debug_assert!(lag <= 1);
-                    let lanes = frame * 2..frame * 2 + 2;
-                    tile.lag_mask[group][lanes.clone()].fill(-(lag as i32));
-                    let index = position % PHASES * TAPS;
-                    for (tap, &coefficient) in phases[index..index + TAPS].iter().enumerate() {
-                        tile.coeff[tap + 1 - lag][group][lanes.clone()].fill(coefficient);
-                    }
-                }
-            }
-            tile
+    pub(super) fn is_available() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            is_x86_feature_detected!("avx2")
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            true
         }
     }
-
-    impl Bank {
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn emit(
-            &self,
-            history: &[f32],
-            cursor: &mut usize,
-            phase: &mut usize,
-            out: &mut Vec<f32>,
-        ) {
-            let frames = history.len() / 2;
-            while *cursor + TAPS - CENTER <= frames {
-                let base = *cursor - CENTER;
-                let advance = if *phase % BATCH == 0 && frames - base >= TAPS + BATCH - 1 {
-                    let tile = &self.tiles[*phase / BATCH];
-                    out.reserve(BATCH * 2); // finish() may supply padding via history, not input
-                    // SAFETY: there are TAPS + BATCH - 1 complete stereo frames.
-                    // Group g starts at most 4*g frames later (STEP < PHASES),
-                    // so even the widest load at tap TAPS-1 stays in history.
-                    // reserve() guarantees room for exactly four 8-float stores.
-                    unsafe {
-                        tile.write(history.as_ptr().add(base * 2), out.as_mut_ptr().add(out.len()));
-                        out.set_len(out.len() + BATCH * 2);
-                    }
-                    STEP * BATCH
-                } else {
-                    // Unaligned prefix and short suffix, including startup and EOF.
-                    // Never save a ready frame for a future SIMD batch.
-                    let window = &history[base * 2..(base + TAPS) * 2];
-                    let index = *phase * TAPS;
-                    let mut pair = [0.0; 2];
-                    for (sample, &c) in window.chunks_exact(2).zip(&self.phases[index..index + TAPS]) {
-                        pair[0] += sample[0] * c;
-                        pair[1] += sample[1] * c;
-                    }
-                    out.extend_from_slice(&pair);
-                    STEP
-                };
-                let advanced = *phase + advance;
-                *cursor += advanced / PHASES;
-                *phase = advanced % PHASES;
-            }
-        }
-    }
-
-    impl Tile {
-        #[target_feature(enable = "avx2")]
-        unsafe fn write(&self, src: *const f32, dst: *mut f32) {
-            let mut sum = [_mm256_setzero_ps(); 4];
-            let mut lag = [_mm256_setzero_ps(); 4];
-            let previous = _mm256_setr_epi32(0, 1, 0, 1, 2, 3, 4, 5);
-            // SAFETY: emit checked the input and output spans. Each coefficient
-            // vector is 32-byte aligned; sample loads/stores may be unaligned.
-            unsafe {
-                for group in 0..4 {
-                    lag[group] = _mm256_castsi256_ps(_mm256_loadu_si256(self.lag_mask[group].as_ptr().cast()));
-                    let x = _mm256_permutevar8x32_ps(_mm256_loadu_ps(src.add(self.offset[group])), previous);
-                    let c = _mm256_load_ps(self.coeff[0][group].as_ptr());
-                    // Only lagging lanes start here; others start the loop at +0.
-                    sum[group] = _mm256_and_ps(lag[group], _mm256_add_ps(sum[group], _mm256_mul_ps(x, c)));
-                }
-                for tap in 0..TAPS - 1 {
-                    for (group, acc) in sum.iter_mut().enumerate() {
-                        let x = _mm256_loadu_ps(src.add(self.offset[group] + tap * 2));
-                        let c = _mm256_load_ps(self.coeff[tap + 1][group].as_ptr());
-                        *acc = _mm256_add_ps(*acc, _mm256_mul_ps(x, c));
-                    }
-                }
-                for group in 0..4 {
-                    let x = _mm256_loadu_ps(src.add(self.offset[group] + (TAPS - 1) * 2));
-                    let c = _mm256_load_ps(self.coeff[TAPS][group].as_ptr());
-                    let last = _mm256_add_ps(sum[group], _mm256_mul_ps(x, c));
-                    // Lagging lanes already accumulated their last tap. Every
-                    // retained lane did 64 separate multiply/adds, oldest first.
-                    _mm256_storeu_ps(dst.add(group * 8), _mm256_blendv_ps(last, sum[group], lag[group]));
-                }
-            }
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-mod stereo_48k {
-    use std::{arch::aarch64::*, sync::LazyLock};
-
-    use super::{CENTER, TAPS};
-
-    const STEP: usize = 147;
-    const PHASES: usize = 160;
-    const BATCH: usize = 16;
 
     pub(super) struct Bank {
         pub(super) phases: Vec<f32>,
@@ -631,9 +424,8 @@ mod stereo_48k {
     }
 
     pub(super) static BANK: LazyLock<Bank> = LazyLock::new(|| {
-        let phases = super::build_bank(PHASES, 0.5); // exact cutoff for upsampling
-        // A batch advances the phase by a multiple of 16. Only ten starting
-        // phases need tiles, shared across streams (~83 KiB altogether).
+        let phases = super::build_bank(PHASES, 0.5);
+        // Only ten starting phases need tiles (~82 KiB shared across streams).
         let tiles = (0..PHASES)
             .step_by(BATCH)
             .map(|p| Tile::new(p, &phases))
@@ -641,29 +433,28 @@ mod stereo_48k {
         Bank { phases, tiles }
     });
 
-    // Eight 128-bit NEON vectors cover 16 consecutive stereo outputs (2 frames
-    // per vector). When the second frame of a pair lags by one source frame,
-    // shift its coefficients by one tap so the inner loop loads consecutive
-    // input frames without gathers.
-    #[repr(C, align(16))]
+    // Each SIMD vector covers `FRAMES_PER_GROUP` consecutive stereo outputs.
+    // Lagging lanes shift coefficients by one tap so loads stay contiguous.
+    #[cfg_attr(target_arch = "x86_64", repr(C, align(32)))]
+    #[cfg_attr(target_arch = "aarch64", repr(C, align(16)))]
     struct Tile {
-        coeff: [[[f32; 4]; 8]; TAPS + 1],
-        offset: [usize; 8],
-        lag_mask: [[u32; 4]; 8],
+        coeff: [[[f32; LANES]; GROUPS]; TAPS + 1],
+        offset: [usize; GROUPS],
+        lag_mask: [[u32; LANES]; GROUPS],
     }
 
     impl Tile {
         fn new(phase: usize, phases: &[f32]) -> Self {
             let mut tile = Self {
-                coeff: [[[0.0; 4]; 8]; TAPS + 1],
-                offset: [0; 8],
-                lag_mask: [[0; 4]; 8],
+                coeff: [[[0.0; LANES]; GROUPS]; TAPS + 1],
+                offset: [0; GROUPS],
+                lag_mask: [[0; LANES]; GROUPS],
             };
-            for group in 0..8 {
-                let start = phase + group * 2 * STEP;
+            for group in 0..GROUPS {
+                let start = phase + group * FRAMES_PER_GROUP * STEP;
                 let base = start / PHASES;
                 tile.offset[group] = base * 2;
-                for frame in 0..2 {
+                for frame in 0..FRAMES_PER_GROUP {
                     let position = start + frame * STEP;
                     let lag = base + frame - position / PHASES;
                     debug_assert!(lag <= 1);
@@ -680,7 +471,8 @@ mod stereo_48k {
     }
 
     impl Bank {
-        #[target_feature(enable = "neon")]
+        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
         pub(super) unsafe fn emit(
             &self,
             history: &[f32],
@@ -694,9 +486,9 @@ mod stereo_48k {
                 let advance = if *phase % BATCH == 0 && frames - base >= TAPS + BATCH - 1 {
                     let tile = &self.tiles[*phase / BATCH];
                     out.reserve(BATCH * 2);
-                    // SAFETY: `frames - base >= TAPS + BATCH - 1` guarantees
-                    // every group's 2-frame load at tap `TAPS - 1` stays within
-                    // `history`, and `reserve` guarantees room for 8 4-float stores.
+                    // SAFETY: `frames - base >= TAPS + BATCH - 1` bounds every
+                    // group's load at tap `TAPS - 1` within `history`, and
+                    // `reserve` guarantees room for `BATCH * 2` output floats.
                     unsafe {
                         tile.write(
                             history.as_ptr().add(base * 2),
@@ -726,13 +518,57 @@ mod stereo_48k {
     }
 
     impl Tile {
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        unsafe fn write(&self, src: *const f32, dst: *mut f32) {
+            use std::arch::x86_64::*;
+
+            let mut sum = [_mm256_setzero_ps(); GROUPS];
+            let mut lag = [_mm256_setzero_ps(); GROUPS];
+            let previous = _mm256_setr_epi32(0, 1, 0, 1, 2, 3, 4, 5);
+            // SAFETY: emit checked the input and output spans. Each coefficient
+            // vector is 32-byte aligned; sample loads/stores may be unaligned.
+            unsafe {
+                for group in 0..GROUPS {
+                    lag[group] =
+                        _mm256_castsi256_ps(_mm256_loadu_si256(self.lag_mask[group].as_ptr().cast()));
+                    let x = _mm256_permutevar8x32_ps(
+                        _mm256_loadu_ps(src.add(self.offset[group])),
+                        previous,
+                    );
+                    let c = _mm256_load_ps(self.coeff[0][group].as_ptr());
+                    sum[group] =
+                        _mm256_and_ps(lag[group], _mm256_add_ps(sum[group], _mm256_mul_ps(x, c)));
+                }
+                for tap in 0..TAPS - 1 {
+                    for (group, acc) in sum.iter_mut().enumerate() {
+                        let x = _mm256_loadu_ps(src.add(self.offset[group] + tap * 2));
+                        let c = _mm256_load_ps(self.coeff[tap + 1][group].as_ptr());
+                        *acc = _mm256_add_ps(*acc, _mm256_mul_ps(x, c));
+                    }
+                }
+                for group in 0..GROUPS {
+                    let x = _mm256_loadu_ps(src.add(self.offset[group] + (TAPS - 1) * 2));
+                    let c = _mm256_load_ps(self.coeff[TAPS][group].as_ptr());
+                    let last = _mm256_add_ps(sum[group], _mm256_mul_ps(x, c));
+                    _mm256_storeu_ps(
+                        dst.add(group * LANES),
+                        _mm256_blendv_ps(last, sum[group], lag[group]),
+                    );
+                }
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
         #[target_feature(enable = "neon")]
         unsafe fn write(&self, src: *const f32, dst: *mut f32) {
+            use std::arch::aarch64::*;
+
             let zero = vdupq_n_f32(0.0);
-            let mut sum = [zero; 8];
-            let mut lag = [vdupq_n_u32(0); 8];
+            let mut sum = [zero; GROUPS];
+            let mut lag = [vdupq_n_u32(0); GROUPS];
             unsafe {
-                for group in 0..8 {
+                for group in 0..GROUPS {
                     lag[group] = vld1q_u32(self.lag_mask[group].as_ptr());
                     let first = vld1_f32(src.add(self.offset[group]));
                     let x = vcombine_f32(first, first);
@@ -746,11 +582,11 @@ mod stereo_48k {
                         *acc = vaddq_f32(*acc, vmulq_f32(x, c));
                     }
                 }
-                for group in 0..8 {
+                for group in 0..GROUPS {
                     let x = vld1q_f32(src.add(self.offset[group] + (TAPS - 1) * 2));
                     let c = vld1q_f32(self.coeff[TAPS][group].as_ptr());
                     let last = vaddq_f32(sum[group], vmulq_f32(x, c));
-                    vst1q_f32(dst.add(group * 4), vbslq_f32(lag[group], sum[group], last));
+                    vst1q_f32(dst.add(group * LANES), vbslq_f32(lag[group], sum[group], last));
                 }
             }
         }
@@ -860,62 +696,33 @@ mod tests {
     }
 
     #[test]
-    fn other_rates_and_channel_layouts_keep_the_general_filter() {
-        for (input, output, channels) in [(44_100, 48_000, 1), (44_100, 48_000, 6),
-            (48_000, 44_100, 2), (44_100, 96_000, 2), (88_200, 96_000, 2)] {
-            assert!(matches!(Resampler::new(input, output, channels).unwrap().bank, FilterBank::Scalar(_)));
+    fn rate_dispatch_and_common_device_rates() {
+        assert!(Resampler::new(IN_RATE, IN_RATE, CHANNELS).is_none());
+        for (input, output, channels) in [
+            (44_100, 48_000, 1),
+            (44_100, 48_000, 6),
+            (48_000, 44_100, 2),
+            (44_100, 96_000, 2),
+            (88_200, 96_000, 2),
+        ] {
+            assert!(matches!(
+                Resampler::new(input, output, channels).unwrap().bank,
+                FilterBank::Scalar(_)
+            ));
         }
-    }
 
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    #[ignore = "release-only throughput measurement"]
-    fn benchmark_stereo_packets() {
-        use std::{hint::black_box, time::Instant};
-
-        assert!(!cfg!(debug_assertions), "run with --release");
-        assert!(is_x86_feature_detected!("avx2"), "requires AVX2 for the comparison");
-        let source = stereo_noise(16_384);
-        for packet in [1, 16, 1024] {
-            let measure = |r: &mut Resampler| {
-                let mut out = Vec::new();
-                let samples = packet * 2;
-                r.process(&source[..samples], &mut out); // warm production buffers
-                r.reset();
-                let iterations = 32 * IN_RATE as usize / packet;
-                let mut emitted = 0;
-                let start = Instant::now();
-                for n in 0..iterations {
-                    let offset = n % (source.len() / samples) * samples;
-                    out.clear();
-                    r.process(black_box(&source[offset..offset + samples]), &mut out);
-                    emitted += out.len();
-                    black_box(out.as_slice());
-                }
-                out.clear();
-                r.finish(&mut out);
-                emitted += out.len();
-                black_box(out.as_slice());
-                let elapsed = start.elapsed();
-                assert_eq!(emitted, 2 * (iterations * packet * 160).div_ceil(147));
-                elapsed.as_secs_f64() * 1000.0 * f64::from(OUT_RATE) * 2.0 / emitted as f64
-            };
-            let mut actual = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).unwrap();
-            let mut scalar = scalar_48k();
-            let (mut baseline, mut dispatched) = ([0.0; 11], [0.0; 11]);
-            for n in 0..baseline.len() {
-                if n % 2 == 0 {
-                    baseline[n] = measure(&mut scalar);
-                    dispatched[n] = measure(&mut actual);
-                } else {
-                    dispatched[n] = measure(&mut actual);
-                    baseline[n] = measure(&mut scalar);
-                }
-            }
-            baseline.sort_by(f64::total_cmp);
-            dispatched.sort_by(f64::total_cmp);
-            let (old, new) = (baseline[5], dispatched[5]);
-            eprintln!("{packet:4} frames/packet: scalar {old:.3}, dispatched {new:.3} ms/output-second ({:.2}x)", old / new);
+        let input = tone(1_000.0, 1);
+        for rate in [48_000u32, 88_200, 96_000, 192_000, 32_000, 22_050] {
+            let mut resampler = Resampler::new(IN_RATE, rate, CHANNELS).unwrap();
+            let mut out = Vec::new();
+            resampler.process(&input, &mut out);
+            let frames = (out.len() / CHANNELS as usize) as f64;
+            let expected = f64::from(rate);
+            let lookahead = TAPS as f64 * expected / f64::from(IN_RATE);
+            assert!(
+                frames <= expected && expected - frames <= lookahead,
+                "{rate} Hz produced {frames} frames, expected {expected} - <={lookahead:.0}"
+            );
         }
     }
 
@@ -948,9 +755,6 @@ mod tests {
         out
     }
 
-    /// A tone is the one signal whose resampled form is known exactly, so the
-    /// error against it is the reconstruction error with no alignment or
-    /// windowing ambiguity anywhere in the measurement.
     fn error_db(resampled: &[f32], freq: f64) -> f64 {
         let frames = resampled.len() / CHANNELS as usize;
         let skip = OUT_RATE as usize / 10;
@@ -975,44 +779,33 @@ mod tests {
         out
     }
 
-    /// The whole point of the module: reconstruction must sit far below the
-    /// codec noise it carries, at every frequency — not just in the bass, which
-    /// is the one band linear interpolation also gets right.
-    /// For reference, the same measurement of what rodio does instead:
-    /// -94.6 dB at 100 Hz, -54.6 dB at 1 kHz, -26.8 dB at 5 kHz, -15.0 dB at
-    /// 10 kHz, -8.5 dB at 15 kHz.
     #[test]
-    fn reconstruction_error_stays_below_the_codec_floor() {
-        for freq in [100.0, 1_000.0, 5_000.0, 10_000.0, 15_000.0, 19_000.0] {
-            let mut resampler = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).expect("rates differ");
-            let out = resample_all(&mut resampler, &tone(freq, 2), 1024);
-            let db = error_db(&out, freq);
-            assert!(
-                db < -105.0,
-                "reconstruction error at {freq} Hz was {db:.1} dB, expected below -105 dB"
-            );
+    fn frequency_response_unity_gain_and_passband_flatness() {
+        let resampler = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).unwrap();
+        let phases = match &resampler.bank {
+            FilterBank::Scalar(phases) | FilterBank::ScalarOracle(phases) => phases,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            FilterBank::Stereo48k(bank) => &bank.phases,
+        };
+        for phase in 0..resampler.table_phases {
+            let sum: f32 = phases[phase * TAPS..(phase + 1) * TAPS].iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "phase {phase} sums to {sum}");
         }
-    }
 
-    /// 20 kHz sits inside the transition band, where the error above is droop
-    /// rather than noise. It has to stay small enough to be meaningless: the
-    /// whole point of resampling correctly is not to trade one audible defect
-    /// for another.
-    #[test]
-    fn the_top_of_the_band_is_not_rolled_off() {
-        let mut resampler = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).expect("rates differ");
-        let out = resample_all(&mut resampler, &tone(20_000.0, 2), 1024);
+        for freq in [100.0, 1_000.0, 5_000.0, 10_000.0, 15_000.0, 19_000.0] {
+            let mut r = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).unwrap();
+            let out = resample_all(&mut r, &tone(freq, 2), 1024);
+            let db = error_db(&out, freq);
+            assert!(db < -105.0, "reconstruction error at {freq} Hz was {db:.1} dB");
+        }
+
+        let mut r = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).unwrap();
+        let out = resample_all(&mut r, &tone(20_000.0, 2), 1024);
         let error = 10f64.powf(error_db(&out, 20_000.0) / 20.0);
         let droop_db = -20.0 * (1.0 - error).log10();
-        assert!(
-            droop_db < 0.05,
-            "20 kHz is {droop_db:.3} dB down; the passband must stay flat"
-        );
+        assert!(droop_db < 0.05, "20 kHz droop was {droop_db:.3} dB");
     }
 
-    /// Drift is what sent us here in the first place. The frame count must be
-    /// exactly the ratio, and must not depend on how the input was chunked —
-    /// decoder packet sizes vary with the material.
     #[test]
     fn output_frame_count_is_exact_and_chunk_independent() {
         let input = tone(1_000.0, 10);
@@ -1020,53 +813,17 @@ mod tests {
         let ideal = frames_in as u64 * u64::from(OUT_RATE) / u64::from(IN_RATE);
 
         for chunk in [256usize, 1152, 4096, 32_768] {
-            let mut resampler = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).expect("rates differ");
+            let mut resampler = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).unwrap();
             let out = resample_all(&mut resampler, &input, chunk * CHANNELS as usize);
             let frames_out = (out.len() / CHANNELS as usize) as u64;
-            // The only shortfall permitted is the look-ahead the filter has not
-            // been fed yet: a fixed handful of frames, not a growing fraction.
             let shortfall = ideal.saturating_sub(frames_out);
             assert!(
-                shortfall <= TAPS as u64,
+                shortfall <= TAPS as u64 && frames_out <= ideal,
                 "chunk {chunk}: produced {frames_out} frames, ideal {ideal}"
             );
-            assert!(
-                frames_out <= ideal,
-                "chunk {chunk}: produced more than ideal"
-            );
         }
     }
 
-    /// Silence in must be silence out. A bank whose phases did not each sum to
-    /// unity would instead ring at the phase-cycle rate.
-    #[test]
-    fn every_phase_has_unity_gain() {
-        let resampler = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).expect("rates differ");
-        let phases = match &resampler.bank {
-            FilterBank::Scalar(phases) | FilterBank::ScalarOracle(phases) => phases,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            FilterBank::Stereo48k(bank) => &bank.phases,
-        };
-        for phase in 0..resampler.table_phases {
-            let sum: f32 = phases[phase * TAPS..(phase + 1) * TAPS]
-                .iter()
-                .sum();
-            assert!(
-                (sum - 1.0).abs() < 1e-5,
-                "phase {phase} sums to {sum}, which would modulate the signal"
-            );
-        }
-    }
-
-    /// Matching rates must not build a filter at all — running audio through a
-    /// resampler that has nothing to do would only add its passband ripple.
-    #[test]
-    fn matching_rates_need_no_resampler() {
-        assert!(Resampler::new(IN_RATE, IN_RATE, CHANNELS).is_none());
-    }
-
-    /// Channels must stay independent: a bug in the interleave arithmetic would
-    /// blend left into right, which is inaudible on the mono test tones above.
     #[test]
     fn channels_do_not_bleed_into_each_other() {
         let frames = IN_RATE as usize;
@@ -1075,7 +832,7 @@ mod tests {
             input.push((std::f64::consts::TAU * 1_000.0 * n as f64 / 44_100.0).sin() as f32);
             input.push(0.0);
         }
-        let mut resampler = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).expect("rates differ");
+        let mut resampler = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).unwrap();
         let out = resample_all(&mut resampler, &input, 1024);
 
         let right_peak = out
@@ -1084,29 +841,6 @@ mod tests {
             .step_by(2)
             .fold(0.0f32, |peak, s| peak.max(s.abs()));
         assert!(right_peak < 1e-4, "silent channel picked up {right_peak}");
-    }
-
-    /// Rates the reference rig will never see must still resample rather than
-    /// panic or silently degrade to nothing.
-    #[test]
-    fn handles_the_other_common_device_rates() {
-        for rate in [48_000u32, 88_200, 96_000, 192_000, 32_000, 22_050] {
-            let mut resampler =
-                Resampler::new(IN_RATE, rate, CHANNELS).expect("rates differ from 44100");
-            let mut out = Vec::new();
-            resampler.process(&tone(1_000.0, 1), &mut out);
-            let frames = (out.len() / CHANNELS as usize) as f64;
-            let expected = f64::from(rate);
-            // The filter still holds its look-ahead, which is a fixed number of
-            // *input* frames and so scales into more output frames the higher
-            // the device rate.
-            let lookahead = TAPS as f64 * expected / f64::from(IN_RATE);
-            assert!(
-                frames <= expected && expected - frames <= lookahead,
-                "{rate} Hz produced {frames} frames in one second, expected \
-                 {expected} less at most {lookahead:.0} frames of look-ahead"
-            );
-        }
     }
 
     #[test]

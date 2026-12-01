@@ -4,110 +4,80 @@
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
   import TrackEditWaveform from "../components/TrackEditWaveform.svelte";
+  import {
+    sortCuts,
+    canonicalCuts,
+    canonicalLoop,
+    editSnapshot,
+    editSignature,
+    copyEdit,
+    editKey,
+    sourceToCompiled,
+    compiledToSource,
+  } from "../components/track-edit.js";
   import { formatExactTime, formatTime, parseExactTime } from "../lib/time.js";
 
   const playlistId = $derived(route.param || null);
   const track = $derived(getTrackEditorTrack(route.id, playlistId));
   const duration = $derived(Math.max(1, Math.round(Number(track?.duration_ms) || 1)));
   const ready = $derived(!!track && !loading && !loadError);
+
   let loading = $state(true), saving = $state(false), loadError = $state(""), actionError = $state("");
   let cuts = $state([]), loopRange = $state(null), selected = $state(null);
-  let cursorMs = $state(0), previewState = $state("idle"), previewSignature = $state("");
-  let previewBusy = $state(false);
+  let cursorMs = $state(0);
   let undoStack = $state([]), redoStack = $state([]);
   let enabled = $state(false), definitionExists = $state(false), baseline = $state("");
   let retryGeneration = $state(0), waveform = $state(null), waveformState = $state("idle"), waveformError = $state("");
   let definitionGeneration = 0, waveformGeneration = 0, previewGeneration = 0, keySequence = 0;
-  let previewRequest = $state(null), previewQueueAwaiting = $state(null), previewQueueIdentity = $state("");
+
+  const preview = $state({ state: "idle", signature: "", busy: false, request: null, awaiting: null, queueId: "" });
   let previewCutsSource = null, previewCutsSignature = "", previewCuts = [];
   let previewContext = null;
 
-  function keyed(range, prefix) {
-    return {
-      _key: range?._key || `${prefix}-${++keySequence}`,
-      start_ms: Math.round(Number(range?.start_ms) || 0),
-      end_ms: Math.round(Number(range?.end_ms) || 0),
-    };
-  }
-  function keyedLoop(range) {
-    const playCount = range?.play_count;
-    return {
-      ...keyed(range, "loop"),
-      play_count: playCount === undefined ? undefined : Number(playCount),
-    };
-  }
-  function hydrateCuts(value) {
-    return (value ?? []).map((range) => keyed(range, "cut")).sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
-  }
-  function hydrateLoop(value) {
-    return value == null ? null : keyedLoop(value);
-  }
-  function canonicalCuts(value = cuts) {
-    return value.map(({ start_ms, end_ms }) => ({ start_ms: Math.round(start_ms), end_ms: Math.round(end_ms) })).sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
-  }
-  function canonicalLoop(value = loopRange) {
-    if (!value) return null;
-    return {
-      start_ms: Math.round(value.start_ms),
-      end_ms: Math.round(value.end_ms),
-      play_count: value.play_count === undefined ? undefined : Number(value.play_count),
-    };
-  }
-  function snapshot(editCuts = cuts, editLoop = loopRange) {
-    return JSON.stringify({ cuts: canonicalCuts(editCuts), loop_range: canonicalLoop(editLoop) });
-  }
-  function editSignature(edit) {
-    return snapshot(edit?.cuts ?? [], edit?.loopRange ?? edit?.loop_range ?? null);
-  }
-  function copyEdit(editCuts = cuts, editLoop = loopRange) {
-    return {
-      cuts: editCuts.map((range) => ({ ...range })),
-      loopRange: editLoop ? { ...editLoop } : null,
-    };
-  }
-  function editKey(edit) {
-    return JSON.stringify({
-      cuts: (edit?.cuts ?? []).map(({ start_ms, end_ms }) => [start_ms, end_ms]),
-      loop: edit?.loopRange
-        ? [edit.loopRange.start_ms, edit.loopRange.end_ms, edit.loopRange.play_count ?? null]
-        : null,
-    });
-  }
-  function commitHistory(before, after = copyEdit()) {
+  const activeRoute = (id, sourcePlaylist) =>
+    route.name === "track-editor" && route.id === id && (route.param || null) === sourcePlaylist;
+  const active = (id, sourcePlaylist, generation = definitionGeneration) =>
+    generation === definitionGeneration && activeRoute(id, sourcePlaylist);
+
+  const keyed = (range, prefix) => ({
+    _key: range?._key || `${prefix}-${++keySequence}`,
+    start_ms: Math.round(Number(range?.start_ms) || 0),
+    end_ms: Math.round(Number(range?.end_ms) || 0),
+  });
+  const hydrateCuts = (value) => sortCuts((value ?? []).map((r) => keyed(r, "cut")));
+  const hydrateLoop = (value) => value == null ? null : {
+    ...keyed(value, "loop"),
+    play_count: value.play_count === undefined ? undefined : Number(value.play_count),
+  };
+
+  const draftSignature = $derived(editSnapshot(cuts, loopRange));
+  const dirty = $derived(ready && draftSignature !== baseline);
+
+  function commitHistory(before, after = copyEdit(cuts, loopRange)) {
     if (editKey(before) === editKey(after)) return;
     undoStack = [...undoStack, copyEdit(before.cuts, before.loopRange)];
     redoStack = [];
     markPreviewStale();
   }
   function applyEdit(edit) {
-    cuts = (edit?.cuts ?? []).map((range) => ({ ...range }));
+    cuts = (edit?.cuts ?? []).map((r) => ({ ...r }));
     loopRange = edit?.loopRange ? { ...edit.loopRange } : null;
     if (selected?.type === "loop" && !loopRange) selected = null;
-    if (selected?.type === "cut" && !cuts.some((range) => range._key === selected.key)) selected = null;
+    if (selected?.type === "cut" && !cuts.some((r) => r._key === selected.key)) selected = null;
   }
-  function undo() {
-    if (!undoStack.length || !ready || saving) return;
-    const current = copyEdit();
-    const target = undoStack[undoStack.length - 1];
-    undoStack = undoStack.slice(0, -1);
-    redoStack = [...redoStack, current];
+  function stepHistory(fromRedo) {
+    const src = fromRedo ? redoStack : undoStack;
+    if (!src.length || !ready || saving) return;
+    const current = copyEdit(cuts, loopRange);
+    const target = src[src.length - 1];
+    if (fromRedo) { redoStack = src.slice(0, -1); undoStack = [...undoStack, current]; }
+    else { undoStack = src.slice(0, -1); redoStack = [...redoStack, current]; }
     applyEdit(target);
     markPreviewStale();
   }
-  function redo() {
-    if (!redoStack.length || !ready || saving) return;
-    const current = copyEdit();
-    const target = redoStack[redoStack.length - 1];
-    redoStack = redoStack.slice(0, -1);
-    undoStack = [...undoStack, current];
-    applyEdit(target);
-    markPreviewStale();
-  }
-  function clearHistory() {
-    undoStack = [];
-    redoStack = [];
-  }
-  const dirty = $derived(ready && snapshot() !== baseline);
+  const undo = () => stepHistory(false);
+  const redo = () => stepHistory(true);
+
   const validation = $derived.by(() => {
     const cutErrors = cuts.map(() => "");
     let loopError = "";
@@ -133,21 +103,18 @@
     }
     return { cutErrors, loopError, firstError: cutErrors.find(Boolean) || loopError };
   });
-  function active(id, sourcePlaylist, generation = definitionGeneration) {
-    return generation === definitionGeneration && route.name === "track-editor" && route.id === id && (route.param || null) === sourcePlaylist;
-  }
-  function currentRange(type, key) {
-    return type === "loop" ? loopRange : cuts.find((range) => range._key === key);
-  }
+
+  const currentRange = (type, key) => (type === "loop" ? loopRange : cuts.find((r) => r._key === key));
+
   function setRange(type, key, field, value) {
     if (!ready || saving) return;
     const current = currentRange(type, key);
     if (!current) return;
-    const before = copyEdit();
+    const before = copyEdit(cuts, loopRange);
     let next = Math.max(0, Math.min(duration, Math.round(Number(value) || 0)));
     next = field === "start_ms" ? Math.min(next, current.end_ms - 1) : Math.max(next, current.start_ms + 1);
     if (type === "loop") loopRange = { ...current, [field]: next };
-    else cuts = cuts.map((range) => range._key === key ? { ...range, [field]: next } : range).sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+    else cuts = sortCuts(cuts.map((r) => (r._key === key ? { ...r, [field]: next } : r)));
     selected = { type, key };
     actionError = "";
     commitHistory(before);
@@ -155,16 +122,14 @@
 
   function setPlayCount(key, value) {
     if (!ready || saving || !loopRange || loopRange._key !== key) return;
-    const before = copyEdit();
+    const before = copyEdit(cuts, loopRange);
     const numeric = Number(value);
-    loopRange = {
-      ...loopRange,
-      play_count: Number.isFinite(numeric) ? numeric : 0,
-    };
+    loopRange = { ...loopRange, play_count: Number.isFinite(numeric) ? numeric : 0 };
     selected = { type: "loop", key };
     actionError = "";
     commitHistory(before);
   }
+
   function commitTime(event, type, key, field) {
     const input = event.currentTarget, value = parseExactTime(input.value), current = currentRange(type, key);
     if (value === null || !current) {
@@ -177,6 +142,7 @@
     setRange(type, key, field, value);
     input.value = formatExactTime(currentRange(type, key)[field]);
   }
+
   function nudgeTime(event, type, key, field) {
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
     const current = currentRange(type, key);
@@ -186,165 +152,133 @@
     setRange(type, key, field, current[field] + (event.key === "ArrowUp" ? amount : -amount));
     event.currentTarget.value = formatExactTime(currentRange(type, key)[field]);
   }
+
   function removeCut(key) {
-    if (!ready || saving) return;
-    const current = cuts.find((range) => range._key === key);
-    if (!current) return;
-    const before = copyEdit();
-    cuts = cuts.filter((range) => range._key !== key);
+    if (!ready || saving || !cuts.some((r) => r._key === key)) return;
+    const before = copyEdit(cuts, loopRange);
+    cuts = cuts.filter((r) => r._key !== key);
     if (selected?.type === "cut" && selected.key === key) selected = null;
     commitHistory(before);
   }
+
   function removeLoop() {
     if (!ready || saving || !loopRange) return;
-    const before = copyEdit();
+    const before = copyEdit(cuts, loopRange);
     loopRange = null;
     if (selected?.type === "loop") selected = null;
     commitHistory(before);
   }
-  async function save() {
-    if (!dirty || !ready || !track || saving || validation.firstError || (!cuts.length && !loopRange)) return;
+
+  async function runSaveOp(op, fallbackMsg) {
     const id = track.id, sourcePlaylist = playlistId, generation = definitionGeneration;
-    const nextCuts = canonicalCuts(), nextLoop = canonicalLoop();
     saving = true;
     actionError = "";
     try {
-      const definition = await api.saveTrackEdit(id, duration, nextCuts, nextLoop);
+      await op(id, sourcePlaylist, generation);
+    } catch (reason) {
+      if (active(id, sourcePlaylist, generation)) actionError = String(reason || fallbackMsg);
+    } finally {
+      if (active(id, sourcePlaylist, generation)) saving = false;
+    }
+  }
+
+  function save() {
+    if (!dirty || !ready || !track || saving || validation.firstError || (!cuts.length && !loopRange)) return;
+    return runSaveOp(async (id, sourcePlaylist, generation) => {
+      const definition = await api.saveTrackEdit(id, duration, canonicalCuts(cuts), canonicalLoop(loopRange));
       if (!active(id, sourcePlaylist, generation)) return;
       loopRange = hydrateLoop(definition?.loop_range);
-      baseline = snapshot();
+      baseline = editSnapshot(cuts, loopRange);
       definitionExists = true;
       selected = null;
       markPreviewStale();
-    } catch (reason) {
-      if (active(id, sourcePlaylist, generation)) actionError = String(reason || "Could not save this edit.");
-    } finally {
-      if (active(id, sourcePlaylist, generation)) saving = false;
-    }
+    }, "Could not save this edit.");
   }
-  async function removeDefinition() {
+
+  function removeDefinition() {
     if (!ready || !track || saving || !definitionExists) return;
-    const id = track.id, sourcePlaylist = playlistId, generation = definitionGeneration;
-    saving = true;
-    actionError = "";
-    try {
+    return runSaveOp(async (id, sourcePlaylist, generation) => {
       await api.deleteTrackEdit(id);
       if (!active(id, sourcePlaylist, generation)) return;
       cuts = [];
-      loopRange = null;
-      selected = null;
-      baseline = snapshot([], null);
-      definitionExists = false;
-      enabled = false;
+      loopRange = selected = null;
+      baseline = editSnapshot([], null);
+      definitionExists = enabled = false;
       markPreviewStale();
-    } catch (reason) {
-      if (active(id, sourcePlaylist, generation)) actionError = String(reason || "Could not remove this edit.");
-    } finally {
-      if (active(id, sourcePlaylist, generation)) saving = false;
-    }
+    }, "Could not remove this edit.");
   }
-  async function setEnabled(value) {
+
+  function setEnabled(value) {
     if (!ready || !playlistId || !track || saving) return;
-    const id = track.id, sourcePlaylist = playlistId, generation = definitionGeneration;
-    saving = true;
-    actionError = "";
-    try {
+    return runSaveOp(async (id, sourcePlaylist, generation) => {
       await api.setPlaylistTrackEditEnabled(sourcePlaylist, id, value);
       if (active(id, sourcePlaylist, generation)) enabled = value;
-    } catch (reason) {
-      if (active(id, sourcePlaylist, generation)) actionError = String(reason || "Could not update this playlist.");
-    } finally {
-      if (active(id, sourcePlaylist, generation)) saving = false;
-    }
+    }, "Could not update this playlist.");
   }
-  const currentQueueTrack = $derived(
-    playback.current_index >= 0 ? (playback.queue[playback.current_index] ?? null) : null,
-  );
+
+  // Preview lifecycle.
+  const currentQueueTrack = $derived(playback.current_index >= 0 ? (playback.queue[playback.current_index] ?? null) : null);
   const editorTrackCurrent = $derived(
-    !!track && !!currentQueueTrack &&
-      (currentQueueTrack.id === track.id || currentQueueTrack.uri === track.uri),
+    !!track && !!currentQueueTrack && (currentQueueTrack.id === track.id || currentQueueTrack.uri === track.uri),
   );
-  const queueEditSignature = $derived(
-    currentQueueTrack?.effective_edit ? editSignature(currentQueueTrack.effective_edit) : "",
-  );
+  const queueEditSignature = $derived(currentQueueTrack?.effective_edit ? editSignature(currentQueueTrack.effective_edit) : "");
   const queueIdentity = $derived([
-    playback.current_index,
-    playback.queue.length,
-    currentQueueTrack?.id || "",
-    currentQueueTrack?.uri || "",
-    currentQueueTrack?.context || "",
-    queueEditSignature,
+    playback.current_index, playback.queue.length,
+    currentQueueTrack?.id || "", currentQueueTrack?.uri || "",
+    currentQueueTrack?.context || "", queueEditSignature,
   ].join("|"));
-  const draftSignature = $derived(snapshot());
+
   const previewQueueEditMatches = $derived(
-    editorTrackCurrent &&
-      !!previewSignature &&
-      !!currentQueueTrack?.effective_edit &&
-      queueEditSignature === previewSignature,
+    editorTrackCurrent && !!preview.signature && !!currentQueueTrack?.effective_edit && queueEditSignature === preview.signature,
   );
-  const previewQueueMatches = $derived(
-    previewQueueEditMatches &&
-      (!previewQueueIdentity || queueIdentity === previewQueueIdentity),
-  );
+  const previewQueueMatches = $derived(previewQueueEditMatches && (!preview.queueId || queueIdentity === preview.queueId));
   const previewQueueActive = $derived(
-    previewQueueMatches &&
-      !previewBusy &&
-      (previewState === "playing" || previewState === "paused" || previewState === "stale"),
+    previewQueueMatches && !preview.busy && (preview.state === "playing" || preview.state === "paused" || preview.state === "stale"),
   );
-  const previewNeedsUpdate = $derived(!!previewSignature && draftSignature !== previewSignature);
-  const previewActionLabel = $derived(
-    previewBusy ? "Preparing preview…" : previewNeedsUpdate ? "Update preview" : "Preview draft",
+  const previewIsCurrent = $derived(
+    previewQueueMatches && draftSignature === preview.signature && (preview.state === "playing" || preview.state === "paused"),
   );
+  const previewNeedsUpdate = $derived(!!preview.signature && draftSignature !== preview.signature);
+  const previewActionLabel = $derived(preview.busy ? "Preparing preview…" : previewNeedsUpdate ? "Update preview" : "Preview draft");
+
+  const PREVIEW_COPY = {
+    playing: ["Playing", "You are hearing the edited version."],
+    paused: ["Paused", "Resume or update the preview."],
+    stale: ["Draft changed", "Update preview to hear the latest edit."],
+    error: ["Preview failed", "Try again. Your edit is unchanged."],
+    idle: ["Ready", "Play the preview to hear your edit."],
+  };
   const previewStatus = $derived.by(() => {
-    if (previewBusy) {
-      return { label: "Preparing…", copy: "Applying your cuts and loop.", active: false };
-    }
-    if (previewState === "playing") {
-      return { label: "Playing", copy: "You are hearing the edited version.", active: previewIsCurrent };
-    }
-    if (previewState === "paused") {
-      return { label: "Paused", copy: "Resume or update the preview.", active: previewIsCurrent };
-    }
-    if (previewState === "stale") {
-      return { label: "Draft changed", copy: "Update preview to hear the latest edit.", active: false };
-    }
-    if (previewState === "error") {
-      return { label: "Preview failed", copy: "Try again. Your edit is unchanged.", active: false };
-    }
-    return { label: "Ready", copy: "Play the preview to hear your edit.", active: false };
+    if (preview.busy) return { label: "Preparing…", copy: "Applying your cuts and loop.", active: false };
+    const [label, copy] = PREVIEW_COPY[preview.state] ?? PREVIEW_COPY.idle;
+    return { label, copy, active: (preview.state === "playing" || preview.state === "paused") && previewIsCurrent };
   });
 
   function markPreviewStale() {
-    if (!previewSignature || draftSignature === previewSignature) return;
-    if (previewState !== "idle" && previewState !== "stale") previewState = "stale";
+    if (preview.signature && draftSignature !== preview.signature && preview.state !== "idle" && preview.state !== "stale") {
+      preview.state = "stale";
+    }
   }
 
   function resetPreviewLifecycle() {
     previewGeneration += 1;
-    previewRequest = null;
-    previewQueueAwaiting = null;
-    previewQueueIdentity = "";
-    previewBusy = false;
-    previewState = "idle";
-    previewSignature = "";
+    Object.assign(preview, { state: "idle", signature: "", busy: false, request: null, awaiting: null, queueId: "" });
   }
+
   function reportPreviewRestoreError(context, reason) {
-    if (previewContext !== context || route.name !== "track-editor" ||
-        route.id !== context.id || (route.param || null) !== context.sourcePlaylist) return;
-    actionError = String(reason || "Could not restore playback after preview.");
+    if (previewContext === context && activeRoute(context.id, context.sourcePlaylist)) {
+      actionError = String(reason || "Could not restore playback after preview.");
+    }
   }
 
   function maybeRestorePreview(context) {
     if (!context || context.restoreRequested || !context.attempted) return;
     context.restoreRequested = true;
-    let restore;
     try {
-      restore = api.restorePreview(context.previewLeaseId);
+      Promise.resolve(api.restorePreview(context.previewLeaseId)).catch((r) => reportPreviewRestoreError(context, r));
     } catch (reason) {
       reportPreviewRestoreError(context, reason);
-      return;
     }
-    Promise.resolve(restore).catch((reason) => reportPreviewRestoreError(context, reason));
   }
 
   function teardownPreview(context) {
@@ -353,195 +287,106 @@
     resetPreviewLifecycle();
     const record = context.invocation;
     if (record && !record.settled) {
-      // The backend command may still be compiling. Restore only after that
-      // command settles so an older preview cannot race the cleanup.
-      record.promise.then(
-        () => maybeRestorePreview(context),
-        () => maybeRestorePreview(context),
-      );
+      // Wait for an in-flight compile before restoring so cleanup never races it.
+      record.promise.finally(() => maybeRestorePreview(context));
     } else {
       maybeRestorePreview(context);
     }
   }
 
   function previewRequestActive(request) {
-    return !!request &&
-      previewRequest?.generation === request.generation &&
-      previewGeneration === request.generation &&
-      route.name === "track-editor" &&
-      route.id === request.id &&
-      (route.param || null) === request.sourcePlaylist &&
-      track?.id === request.id;
+    return !!request && preview.request?.generation === request.generation
+      && previewGeneration === request.generation && activeRoute(request.id, request.sourcePlaylist)
+      && track?.id === request.id;
   }
 
-  function pausePreview() {
+  function togglePreviewPlayback(play) {
     if (!previewQueueActive) return;
     const generation = previewGeneration, id = track?.id, sourcePlaylist = playlistId;
-    api.pause().then(() => {
-      if (generation !== previewGeneration || route.name !== "track-editor" || route.id !== id ||
-          (route.param || null) !== sourcePlaylist) return;
-      if (previewState === "playing") previewState = "paused";
+    (play ? api.play() : api.pause()).then(() => {
+      if (generation !== previewGeneration || !activeRoute(id, sourcePlaylist)) return;
+      if (play && preview.state === "paused") preview.state = "playing";
+      else if (!play && preview.state === "playing") preview.state = "paused";
     }).catch((reason) => {
-      if (generation === previewGeneration && route.name === "track-editor" && route.id === id &&
-          (route.param || null) === sourcePlaylist) {
-        actionError = String(reason || "Could not pause preview.");
-      }
-    });
-  }
-
-  function resumePreview() {
-    if (!previewQueueActive) return;
-    const generation = previewGeneration, id = track?.id, sourcePlaylist = playlistId;
-    api.play().then(() => {
-      if (generation !== previewGeneration || route.name !== "track-editor" || route.id !== id ||
-          (route.param || null) !== sourcePlaylist) return;
-      if (previewState === "paused") previewState = "playing";
-    }).catch((reason) => {
-      if (generation === previewGeneration && route.name === "track-editor" && route.id === id &&
-          (route.param || null) === sourcePlaylist) {
-        actionError = String(reason || "Could not resume preview.");
+      if (generation === previewGeneration && activeRoute(id, sourcePlaylist)) {
+        actionError = String(reason || `Could not ${play ? "resume" : "pause"} preview.`);
       }
     });
   }
 
   async function playPreview() {
-    if (!ready || !track || previewBusy || previewQueueAwaiting || validation.firstError) return;
+    if (!ready || !track || preview.busy || preview.awaiting || validation.firstError || !previewContext) return;
     const context = previewContext;
-    if (!context) return;
-    const id = track.id;
-    const sourcePlaylist = playlistId;
-    const nextCuts = canonicalCuts();
-    const nextLoop = canonicalLoop();
-    const signature = snapshot(nextCuts, nextLoop);
+    const nextCuts = canonicalCuts(cuts), nextLoop = canonicalLoop(loopRange);
+    const signature = editSnapshot(nextCuts, nextLoop);
     const request = {
       generation: ++previewGeneration,
-      id,
-      sourcePlaylist,
+      id: track.id,
+      sourcePlaylist: playlistId,
       signature,
       baselineQueue: queueIdentity,
-      acceptedQueueIdentity: previewQueueIdentity,
-      recoveryState: previewQueueActive ? previewState : null,
+      acceptedQueueIdentity: preview.queueId,
+      recoveryState: previewQueueActive ? preview.state : null,
     };
-    previewRequest = request;
-    previewQueueAwaiting = null;
-    previewBusy = true;
-    previewState = "loading";
+    Object.assign(preview, { request, awaiting: null, busy: true, state: "loading" });
     actionError = "";
     const position = Math.max(0, Math.min(duration, Math.round(Number(cursorMs) || 0)));
     context.attempted = true;
     let invocation;
     try {
-      invocation = Promise.resolve(api.previewTrackEdit(
-        track,
-        nextCuts,
-        nextLoop,
-        position,
-        context.previewLeaseId,
-      ));
+      invocation = Promise.resolve(api.previewTrackEdit(track, nextCuts, nextLoop, position, context.previewLeaseId));
     } catch (reason) {
       invocation = Promise.reject(reason);
     }
     const record = { promise: invocation, settled: false };
     context.invocation = record;
-    invocation.then(
-      () => {
-        record.settled = true;
-      },
-      () => {
-        record.settled = true;
-      },
-    );
+    invocation.finally(() => { record.settled = true; });
     try {
       await invocation;
       if (!previewRequestActive(request)) return;
       const targetQueue = editorTrackCurrent && queueEditSignature === request.signature;
-      previewSignature = request.signature;
-      previewQueueIdentity = targetQueue ? queueIdentity : "";
-      previewRequest = null;
+      preview.signature = request.signature;
+      preview.queueId = targetQueue ? queueIdentity : "";
+      preview.request = null;
       if (targetQueue) {
-        previewQueueAwaiting = null;
-        previewBusy = false;
-        previewState = draftSignature === request.signature
-          ? (playback.playing ? "playing" : "paused")
-          : "stale";
+        preview.awaiting = null;
+        preview.busy = false;
+        preview.state = draftSignature === request.signature ? (playback.playing ? "playing" : "paused") : "stale";
       } else {
-        previewQueueAwaiting = {
-          generation: request.generation,
-          baselineQueue: request.baselineQueue,
-        };
+        preview.awaiting = { generation: request.generation, baselineQueue: request.baselineQueue };
       }
     } catch (reason) {
       if (!previewRequestActive(request)) return;
-      const recoveryState = request.recoveryState;
-      previewRequest = null;
-      previewBusy = false;
-      // Keep the last accepted queue usable when a replacement compile fails:
-      // the draft is still stale, but Pause/Resume must not disappear.
-      previewState = recoveryState && previewQueueMatches ? "stale" : "error";
+      preview.request = null;
+      preview.busy = false;
+      preview.state = request.recoveryState && previewQueueMatches ? "stale" : "error";
       actionError = String(reason || "Could not preview this edit.");
     } finally {
-      if (context?.invocation === record) context.invocation = null;
+      if (context.invocation === record) context.invocation = null;
     }
-  }
-
-  function sourceToCompiled(position) {
-    const source = Math.max(0, Math.min(duration, Math.round(Number(position) || 0)));
-    let removed = 0;
-    for (const cut of canonicalCuts()) {
-      if (source <= cut.start_ms) break;
-      if (source < cut.end_ms) return Math.max(0, cut.start_ms - removed);
-      removed += cut.end_ms - cut.start_ms;
-    }
-    const compiled = Math.max(0, source - removed);
-    return playback.duration_ms > 0 ? Math.min(compiled, playback.duration_ms) : compiled;
-  }
-
-  function compiledToSource(position, editCuts = []) {
-    const transportDuration = playback.duration_ms > 0
-      ? playback.duration_ms
-      : Math.max(0, duration - editCuts.reduce((total, cut) => total + (cut.end_ms - cut.start_ms), 0));
-    const compiled = Math.max(0, Math.min(transportDuration, Math.round(Number(position) || 0)));
-    let removed = 0;
-    for (const cut of editCuts) {
-      const seam = cut.start_ms - removed;
-      if (compiled < seam) break;
-      removed += cut.end_ms - cut.start_ms;
-    }
-    return Math.min(duration, compiled + removed);
   }
 
   function seekPreview(position) {
     if (!previewIsCurrent || !editorTrackCurrent) return;
     const generation = previewGeneration, id = track?.id, sourcePlaylist = playlistId;
-    api.seek(sourceToCompiled(position)).catch((reason) => {
-      if (generation === previewGeneration && route.name === "track-editor" && route.id === id &&
-          (route.param || null) === sourcePlaylist) {
+    const compiled = sourceToCompiled(position, canonicalCuts(cuts), duration, playback.duration_ms);
+    api.seek(compiled).catch((reason) => {
+      if (generation === previewGeneration && activeRoute(id, sourcePlaylist)) {
         actionError = String(reason || "Could not seek preview.");
       }
     });
   }
+
   $effect(() => {
-    const routeName = route.name;
-    const routeId = route.id;
-    const sourcePlaylist = route.param || null;
-    if (routeName !== "track-editor" || !routeId) return;
+    if (route.name !== "track-editor" || !route.id) return;
     const context = {
-      id: routeId,
-      sourcePlaylist,
+      id: route.id, sourcePlaylist: route.param || null,
       previewLeaseId: allocatePreviewLeaseId(),
-      attempted: false,
-      invocation: null,
-      restoreRequested: false,
-      tornDown: false,
+      attempted: false, invocation: null, restoreRequested: false, tornDown: false,
     };
     previewContext = context;
     return () => teardownPreview(context);
   });
-  const previewIsCurrent = $derived(
-    previewQueueMatches &&
-      draftSignature === previewSignature &&
-      (previewState === "playing" || previewState === "paused"),
-  );
 
   function readPreviewPosition() {
     if (!previewIsCurrent || !editorTrackCurrent || !currentQueueTrack?.effective_edit) return null;
@@ -551,61 +396,41 @@
       previewCutsSignature = queueEditSignature;
       previewCuts = canonicalCuts(editCuts ?? []);
     }
-    return compiledToSource(projectedPlaybackPositionMs(), previewCuts);
+    return compiledToSource(projectedPlaybackPositionMs(), previewCuts, duration, playback.duration_ms);
   }
-
   const previewPositionMs = $derived.by(() => readPreviewPosition());
 
   $effect(() => {
     const queueKey = queueIdentity;
-    const request = previewRequest;
-    const awaiting = previewQueueAwaiting;
-    const requestTarget = !!request && editorTrackCurrent && queueEditSignature === request.signature;
-    const requestAccepted = !!request &&
-      !!previewSignature &&
-      queueEditSignature === previewSignature &&
-      queueKey === request.acceptedQueueIdentity;
-    if (request && previewBusy) {
-      if (requestTarget || requestAccepted || queueKey === request.baselineQueue) return;
-      resetPreviewLifecycle();
+    const { request, awaiting } = preview;
+    if (request && preview.busy) {
+      const requestTarget = editorTrackCurrent && queueEditSignature === request.signature;
+      const requestAccepted = !!preview.signature && queueEditSignature === preview.signature && queueKey === request.acceptedQueueIdentity;
+      if (!requestTarget && !requestAccepted && queueKey !== request.baselineQueue) resetPreviewLifecycle();
       return;
     }
-    if (!previewSignature) return;
+    if (!preview.signature) return;
     if (awaiting?.generation === previewGeneration) {
       if (!previewQueueEditMatches) {
-        if (queueKey === awaiting.baselineQueue) return;
-        resetPreviewLifecycle();
+        if (queueKey !== awaiting.baselineQueue) resetPreviewLifecycle();
         return;
       }
-      previewQueueIdentity = queueKey;
-      previewQueueAwaiting = null;
-      previewBusy = false;
-      if (playback.error) {
-        previewState = "error";
-        actionError = String(playback.error);
-      } else {
-        previewState = draftSignature === previewSignature
-          ? (playback.playing ? "playing" : "paused")
-          : "stale";
-      }
+      preview.queueId = queueKey;
+      preview.awaiting = null;
+      preview.busy = false;
+      if (playback.error) { preview.state = "error"; actionError = String(playback.error); }
+      else preview.state = draftSignature === preview.signature ? (playback.playing ? "playing" : "paused") : "stale";
       return;
     }
-    if (!previewQueueMatches) {
-      resetPreviewLifecycle();
+    if (!previewQueueMatches) { resetPreviewLifecycle(); return; }
+    if (playback.error) { preview.state = "error"; actionError = String(playback.error); return; }
+    if (draftSignature !== preview.signature) {
+      if (preview.state === "playing" || preview.state === "paused") preview.state = "stale";
       return;
     }
-    if (playback.error) {
-      previewState = "error";
-      actionError = String(playback.error);
-      return;
-    }
-    if (draftSignature !== previewSignature) {
-      if (previewState === "playing" || previewState === "paused") previewState = "stale";
-      return;
-    }
-    if (previewState === "stale" || previewState === "playing" || previewState === "paused") {
+    if (preview.state === "stale" || preview.state === "playing" || preview.state === "paused") {
       const nextState = playback.playing ? "playing" : "paused";
-      if (previewState !== nextState) previewState = nextState;
+      if (preview.state !== nextState) preview.state = nextState;
     }
   });
 
@@ -618,11 +443,12 @@
     loadError = actionError = "";
     cursorMs = 0;
     resetPreviewLifecycle();
-    clearHistory();
+    undoStack = [];
+    redoStack = [];
     cuts = [];
     loopRange = selected = null;
     enabled = definitionExists = false;
-    baseline = snapshot([], null);
+    baseline = editSnapshot([], null);
     if (!id) return;
     untrack(() => api.getTrackEdit(id, sourcePlaylist).then((status) => {
       if (!active(id, sourcePlaylist, generation)) return;
@@ -630,7 +456,7 @@
       loopRange = hydrateLoop(status?.definition?.loop_range);
       definitionExists = !!status?.definition;
       enabled = !!status?.enabled;
-      baseline = snapshot();
+      baseline = editSnapshot(cuts, loopRange);
     }).catch((reason) => {
       if (active(id, sourcePlaylist, generation)) loadError = String(reason || "Could not load this edit.");
     }).finally(() => {
@@ -655,6 +481,7 @@
     }));
     return () => { api.cancelTrackWaveform(id).catch(() => {}); };
   });
+
   $effect(() => {
     if (!dirty) return;
     return setNavigationGuard(() => window.confirm("Discard your unsaved playback edit?"));
@@ -666,6 +493,21 @@
     return () => window.removeEventListener("beforeunload", warn);
   });
 </script>
+
+{#snippet timeField(label, ariaLabel, type, key, field, ms)}
+  <label>
+    {label}
+    <input
+      class="time-input tnum"
+      disabled={!ready || saving}
+      value={formatExactTime(ms)}
+      inputmode="decimal"
+      aria-label={ariaLabel}
+      onkeydown={(event) => nudgeTime(event, type, key, field)}
+      onchange={(event) => commitTime(event, type, key, field)}
+    />
+  </label>
+{/snippet}
 
 <section class="view page edit-page">
   <button class="page-back" onclick={goBack}><Icon name="back" size={14} />Back</button>
@@ -687,12 +529,12 @@
       </div>
       <div class="preview-strip">
         <div class="preview-actions">
-          <button class="preview-button" disabled={!ready || previewBusy || !!validation.firstError} onclick={playPreview} title={previewActionLabel}>
+          <button class="preview-button" disabled={!ready || preview.busy || !!validation.firstError} onclick={playPreview} title={previewActionLabel}>
             <Icon name="play" size={14} />
             {previewActionLabel}
           </button>
           {#if previewQueueActive}
-            <button class="preview-pause" onclick={playback.playing ? pausePreview : resumePreview} title={playback.playing ? "Pause preview" : "Resume preview"}>
+            <button class="preview-pause" onclick={() => togglePreviewPlayback(!playback.playing)} title={playback.playing ? "Pause preview" : "Resume preview"}>
               <Icon name={playback.playing ? "pause" : "play"} size={13} />
               {playback.playing ? "Pause" : "Resume"}
             </button>
@@ -702,7 +544,7 @@
           <strong>{previewStatus.label}</strong>
           <span class="tnum">{previewStatus.copy} · cursor {formatExactTime(cursorMs)}</span>
         </div>
-        <span class="preview-status" class:active={previewStatus.active} class:stale={previewState === "stale"} aria-hidden="true"></span>
+        <span class="preview-status" class:active={previewStatus.active} class:stale={preview.state === "stale"} aria-hidden="true"></span>
       </div>
       <TrackEditWaveform
         durationMs={duration}
@@ -716,7 +558,7 @@
         bind:cursorMs
         previewActive={previewIsCurrent}
         previewPlaying={previewIsCurrent && playback.playing}
-        previewPositionMs={previewPositionMs}
+        {previewPositionMs}
         previewPositionReader={readPreviewPosition}
         onsave={save}
         oncommit={commitHistory}
@@ -734,9 +576,9 @@
           {#each cuts as cut, index (cut._key)}
             <div class="exact-row cut-row" class:selected={selected?.type === "cut" && selected.key === cut._key}>
               <button class="region-index" onclick={() => (selected = { type: "cut", key: cut._key })} aria-label={`Select cut ${index + 1}`}><span></span>{String(index + 1).padStart(2, "0")}</button>
-              <label>Start<input class="time-input tnum" disabled={!ready || saving} value={formatExactTime(cut.start_ms)} inputmode="decimal" aria-label={`Cut ${index + 1} start time`} onkeydown={(event) => nudgeTime(event, "cut", cut._key, "start_ms")} onchange={(event) => commitTime(event, "cut", cut._key, "start_ms")} /></label>
+              {@render timeField("Start", `Cut ${index + 1} start time`, "cut", cut._key, "start_ms", cut.start_ms)}
               <span class="arrow">→</span>
-              <label>End<input class="time-input tnum" disabled={!ready || saving} value={formatExactTime(cut.end_ms)} inputmode="decimal" aria-label={`Cut ${index + 1} end time`} onkeydown={(event) => nudgeTime(event, "cut", cut._key, "end_ms")} onchange={(event) => commitTime(event, "cut", cut._key, "end_ms")} /></label>
+              {@render timeField("End", `Cut ${index + 1} end time`, "cut", cut._key, "end_ms", cut.end_ms)}
               <span class="range-duration tnum">{formatExactTime(cut.end_ms - cut.start_ms)}</span>
               <button class="remove-region" disabled={!ready || saving} title={`Remove cut ${index + 1}`} onclick={() => removeCut(cut._key)}><Icon name="x" size={12} /></button>
               {#if validation.cutErrors[index]}<p class="range-error" role="alert">{validation.cutErrors[index]}</p>{/if}
@@ -750,9 +592,9 @@
         {#if loopRange}
           <div class="exact-row loop-row" class:selected={selected?.type === "loop"}>
             <button class="region-index" onclick={() => (selected = { type: "loop", key: loopRange._key })} aria-label="Select loop"><span></span>LP</button>
-            <label>Start<input class="time-input tnum" disabled={!ready || saving} value={formatExactTime(loopRange.start_ms)} inputmode="decimal" aria-label="Loop start time" onkeydown={(event) => nudgeTime(event, "loop", loopRange._key, "start_ms")} onchange={(event) => commitTime(event, "loop", loopRange._key, "start_ms")} /></label>
+            {@render timeField("Start", "Loop start time", "loop", loopRange._key, "start_ms", loopRange.start_ms)}
             <span class="arrow">→</span>
-            <label>End<input class="time-input tnum" disabled={!ready || saving} value={formatExactTime(loopRange.end_ms)} inputmode="decimal" aria-label="Loop end time" onkeydown={(event) => nudgeTime(event, "loop", loopRange._key, "end_ms")} onchange={(event) => commitTime(event, "loop", loopRange._key, "end_ms")} /></label>
+            {@render timeField("End", "Loop end time", "loop", loopRange._key, "end_ms", loopRange.end_ms)}
             <label class="play-count-field">Plays<input class="time-input tnum" type="number" min="2" max="32" step="1" disabled={!ready || saving} value={loopRange.play_count ?? ""} aria-label="Total loop passes" onchange={(event) => setPlayCount(loopRange._key, event.currentTarget.value)} /></label>
             <span class="range-duration tnum">{Number.isInteger(loopRange.play_count) ? `${loopRange.play_count} total` : "Invalid"}</span>
             <button class="remove-region" disabled={!ready || saving} title="Remove loop" onclick={removeLoop}><Icon name="x" size={12} /></button>
@@ -780,19 +622,12 @@
 
 <style>
 .edit-page { max-width: 1240px; margin-inline: auto; }
-/* Same left-aligned quiet column as every other empty state — centring it
-   would dress a missing track up as a modal event. */
-.edit-head p { font-size: var(--t-12); }
 .edit-head { display: flex; align-items: center; gap: var(--s4); margin-bottom: var(--s5); }
 .edit-head :global(.art) { flex: none; }
+.edit-head p { font-size: var(--t-12); }
 .edit-title { min-width: 0; }
-.edit-head h1 {
-  margin: 6px 0 5px; overflow: hidden;
-  font: var(--w-bold) clamp(28px, 4vw, 42px)/1.02 var(--font-display);
-  letter-spacing: -.025em; text-overflow: ellipsis; white-space: nowrap;
-}
+.edit-head h1 { margin: 6px 0 5px; overflow: hidden; font: var(--w-bold) clamp(28px, 4vw, 42px)/1.02 var(--font-display); letter-spacing: -.025em; text-overflow: ellipsis; white-space: nowrap; }
 .edit-head p, .sheet-note, .range-heading p, .empty-range { color: var(--fg-2); }
-/* A card on the pane (.glass-card, in the markup). */
 .repair-sheet { position: relative; overflow: clip; border-radius: var(--r3); }
 .sheet-head {
   display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 430px);
@@ -811,14 +646,10 @@
   border-radius: var(--r2); background: color-mix(in srgb, var(--accent) 7%, transparent);
 }
 .preview-actions { display: flex; align-items: center; gap: 6px; flex: none; }
-.preview-button, .preview-pause {
-  display: inline-flex; align-items: center; gap: 7px; min-height: 34px;
-  border-radius: var(--r2); white-space: nowrap;
-}
+.preview-button, .preview-pause { display: inline-flex; align-items: center; gap: 7px; min-height: 34px; border-radius: var(--r2); white-space: nowrap; }
 .preview-button {
   padding: 0 var(--s3); border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
-  background: var(--accent) var(--bead); color: var(--accent-ink);
-  box-shadow: var(--bead-edge);
+  background: var(--accent) var(--bead); color: var(--accent-ink); box-shadow: var(--bead-edge);
   font-size: var(--t-12); font-weight: var(--w-semi);
   transition: filter var(--d1) var(--ease), transform var(--d1) var(--ease);
 }
@@ -834,68 +665,37 @@
 .preview-copy strong { color: var(--fg-1); font-size: var(--t-12); }
 .preview-copy span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .preview-status {
-  display: inline-flex; align-items: center; gap: 6px;
-  margin-left: auto; padding: 3px 9px; border: 1px solid var(--line);
-  border-radius: var(--rf); color: var(--fg-3); font: var(--t-11) var(--font-small);
-  white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 6px; margin-left: auto; padding: 3px 9px;
+  border: 1px solid var(--line); border-radius: var(--rf); color: var(--fg-3);
+  font: var(--t-11) var(--font-small); white-space: nowrap;
 }
-/* A status lamp, not a second headline: the label already runs in the copy,
-   so the pill leads with the dot and lets colour carry the state. */
 .preview-status::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--fg-3); }
 .preview-status.active { border-color: color-mix(in srgb, var(--accent) 40%, transparent); color: var(--accent); }
 .preview-status.active::before { background: var(--accent); }
 .preview-status.stale { border-color: color-mix(in srgb, var(--gold) 40%, transparent); color: var(--gold); }
 .preview-status.stale::before { background: var(--gold); }
 :global(.repair-sheet>.waveform-editor) { padding: 0 var(--s6) var(--s4); }
-.definition-status, .definition-error {
-  min-height: 42px; margin: 0 var(--s6); padding: 10px var(--s3);
-  border-top: 1px solid var(--line); color: var(--fg-2);
-}
+.definition-status, .definition-error { min-height: 42px; margin: 0 var(--s6); padding: 10px var(--s3); border-top: 1px solid var(--line); color: var(--fg-2); }
 .definition-error { display: flex; align-items: center; justify-content: space-between; color: var(--rose); }
 .range-section { padding: var(--s5) var(--s6); border-top: 1px solid var(--line-2); }
-.range-heading {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: var(--s4); margin-bottom: var(--s3);
-}
+.range-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--s4); margin-bottom: var(--s3); }
 .range-heading h3 { font: var(--w-bold) var(--t-15) var(--font-display); letter-spacing: -.01em; }
 .range-heading p, .empty-range { font: var(--t-12) var(--font-small); }
-.range-count, .loop-chip {
-  flex: none; padding: 3px 8px; border: 1px solid var(--line);
-  border-radius: var(--rf); font: var(--t-11) var(--font-small);
-}
-/* A quantity, so it wears the app's count colour like every other count. */
+.range-count, .loop-chip { flex: none; padding: 3px 8px; border: 1px solid var(--line); border-radius: var(--rf); font: var(--t-11) var(--font-small); }
 .range-count { color: var(--count); }
 .loop-chip { border-color: color-mix(in srgb, var(--gold) 28%, var(--line)); color: var(--gold); }
 .range-list { display: grid; gap: 6px; }
 .exact-row {
-  display: grid; align-items: end; column-gap: var(--s2); row-gap: 5px;
-  min-height: 62px; padding: 7px 8px 7px 0; border: 1px solid transparent;
-  border-radius: var(--r2); background: var(--raise-1);
+  display: grid; align-items: end; column-gap: var(--s2); row-gap: 5px; min-height: 62px;
+  padding: 7px 8px 7px 0; border: 1px solid transparent; border-radius: var(--r2); background: var(--raise-1);
   transition: border-color var(--d1) var(--ease), background-color var(--d1) var(--ease);
 }
-.exact-row.cut-row {
-  grid-template-columns: 44px minmax(120px, 1.1fr) 18px minmax(120px, 1.1fr) minmax(100px, .8fr) 38px;
-}
-.exact-row.loop-row {
-  grid-template-columns: 44px minmax(120px, 1.1fr) 18px minmax(120px, 1.1fr) minmax(84px, .6fr) minmax(100px, .8fr) 38px;
-}
+.exact-row.cut-row { grid-template-columns: 44px minmax(120px, 1.1fr) 18px minmax(120px, 1.1fr) minmax(100px, .8fr) 38px; }
+.exact-row.loop-row { grid-template-columns: 44px minmax(120px, 1.1fr) 18px minmax(120px, 1.1fr) minmax(84px, .6fr) minmax(100px, .8fr) 38px; }
 .exact-row:hover:not(.selected) { border-color: var(--line-2); }
-/* Selection is the region's hue as a wash under the row, matching the
-   tint the region paints on the waveform above — one fact, two surfaces. */
-.exact-row.cut-row.selected {
-  border-color: color-mix(in srgb, var(--rose-ink) 38%, var(--line));
-  background: color-mix(in srgb, var(--rose-ink) 7%, var(--raise-1));
-}
-.loop-row.selected {
-  border-color: color-mix(in srgb, var(--gold) 38%, var(--line));
-  background: color-mix(in srgb, var(--gold) 7%, var(--raise-1));
-}
-.region-index {
-  align-self: stretch; display: flex; align-items: center; gap: 7px; padding-left: 10px;
-  border: 0; color: var(--fg-2); background: transparent;
-  font: var(--t-11) var(--font-mono);
-  transition: color var(--d1) var(--ease);
-}
+.exact-row.cut-row.selected { border-color: color-mix(in srgb, var(--rose-ink) 38%, var(--line)); background: color-mix(in srgb, var(--rose-ink) 7%, var(--raise-1)); }
+.loop-row.selected { border-color: color-mix(in srgb, var(--gold) 38%, var(--line)); background: color-mix(in srgb, var(--gold) 7%, var(--raise-1)); }
+.region-index { align-self: stretch; display: flex; align-items: center; gap: 7px; padding-left: 10px; border: 0; color: var(--fg-2); background: transparent; font: var(--t-11) var(--font-mono); transition: color var(--d1) var(--ease); }
 .region-index:hover { color: var(--fg); }
 .region-index span { width: 3px; height: 22px; border-radius: var(--rf); background: var(--rose-ink); }
 .loop-row .region-index span { background: var(--gold); }
@@ -916,10 +716,7 @@
   border: 1px solid transparent; border-radius: var(--r1); color: var(--fg-2); background: transparent;
   transition: color var(--d1) var(--ease), border-color var(--d1) var(--ease), background-color var(--d1) var(--ease);
 }
-.remove-region:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--rose-ink) 34%, transparent); color: var(--rose-ink);
-  background: color-mix(in srgb, var(--rose-ink) 10%, transparent);
-}
+.remove-region:hover:not(:disabled) { border-color: color-mix(in srgb, var(--rose-ink) 34%, transparent); color: var(--rose-ink); background: color-mix(in srgb, var(--rose-ink) 10%, transparent); }
 .range-error { grid-column: 2/-1; color: var(--love); font-size: var(--t-11); }
 .enable-row {
   display: flex; align-items: flex-start; gap: var(--s3); margin: 0 var(--s6) var(--s5); padding: var(--s4);
@@ -928,24 +725,18 @@
 }
 .enable-row:hover:not(:has(.enable-check:disabled)) { border-color: color-mix(in srgb, var(--fg) 18%, var(--line-2)); }
 .enable-row:focus-within { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
-/* The commit is gated on a saved definition existing; while it is gated the
-   whole row steps back rather than leaving an active-looking control dead. */
 .enable-row:has(.enable-check:disabled) { opacity: .55; }
 .enable-row span { display: grid; gap: 2px; }
 .enable-row strong { font-weight: var(--w-semi); }
 .enable-row small { color: var(--fg-2); font-size: var(--t-11); }
-/* The app's one checkbox (.set-check, in the markup), on the title's line.
-   Gated, the whole row steps back, so the box does not dim a second time. */
 .enable-check { margin-top: 1px; flex: none; }
 .enable-check:disabled { opacity: 1; }
 .edit-error { margin: 0 var(--s6) var(--s3); color: var(--love); font-size: var(--t-12); }
 .edit-footer {
   position: sticky; z-index: 8; bottom: 0; display: flex; align-items: center;
   justify-content: space-between; min-height: 64px; padding: var(--s3) var(--s6);
-  /* Strip glass: always covering, since the sheet runs on under it. */
   border-top: 1px solid var(--line-2); background: var(--tint-strip);
-  -webkit-backdrop-filter: var(--frost-strip);
-          backdrop-filter: var(--frost-strip);
+  -webkit-backdrop-filter: var(--frost-strip); backdrop-filter: var(--frost-strip);
 }
 .edit-footer>div, .footer-left, .history-actions { display: flex; align-items: center; gap: var(--s2); }
 .save-state { color: var(--fg-2); font-size: var(--t-12); white-space: nowrap; }
@@ -963,15 +754,13 @@
   .edit-footer { padding-inline: var(--s4); }
 }
 @media(max-width:560px) {
-  .sheet-head { display: block; }.sheet-note { margin-top: var(--s2); }
+  .sheet-head { display: block; } .sheet-note { margin-top: var(--s2); }
   .preview-strip { grid-template-columns: 1fr; align-items: flex-start; }
-  .preview-actions { flex-wrap: wrap; }.preview-status { margin-left: 0; }
-  .exact-row, .exact-row.cut-row, .exact-row.loop-row {
-    grid-template-columns: 38px minmax(0, 1fr) 40px; row-gap: 6px;
-  }
+  .preview-actions { flex-wrap: wrap; } .preview-status { margin-left: 0; }
+  .exact-row, .exact-row.cut-row, .exact-row.loop-row { grid-template-columns: 38px minmax(0, 1fr) 40px; row-gap: 6px; }
   .exact-row label:first-of-type { grid-column: 2; }
   .exact-row label:nth-of-type(2) { grid-column: 2; grid-row: 2; }
-  .region-index { grid-row: 1/3; }.arrow { display: none; }
+  .region-index { grid-row: 1/3; } .arrow { display: none; }
   .remove-region { grid-column: 3; grid-row: 1/3; }
   .loop-row .play-count-field { grid-column: 2; grid-row: 3; }
   .loop-row .region-index, .loop-row .remove-region { grid-row: 1/4; }
@@ -979,6 +768,6 @@
   .edit-footer>div:last-child { width: 100%; justify-content: flex-end; }
 }
 @media(max-width:420px) {
-  .edit-head :global(.art) { display: none; }.edit-head { margin-bottom: var(--s4); }
+  .edit-head :global(.art) { display: none; } .edit-head { margin-bottom: var(--s4); }
 }
 </style>

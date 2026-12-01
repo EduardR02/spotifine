@@ -41,12 +41,13 @@ sha1 = "0.10"
 souvlaki = "0.8"
 sha2 = "0.10"
 base64 = "0.22"
-rand = "0.8"
+log = "0.4"
+rand = { version = "0.9", default-features = false, features = ["thread_rng"] }
 keyring = { version = "3.6", default-features = false, features = ["windows-native", "apple-native"] }
 url = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
-spotifine-common = { path = "../common" }
+renderer-engine = { path = "../engine" }
 
 [target.'cfg(windows)'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }

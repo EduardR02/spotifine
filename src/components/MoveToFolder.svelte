@@ -3,24 +3,13 @@
   import { folderTargets, parentOf } from "../lib/library-tree.js";
   import { scrollbar } from "../lib/scrollbar.js";
   import Icon from "./Icon.svelte";
-  import Menu from "./Menu.svelte";
+  import Menu, { placeSubmenuPopover } from "./Menu.svelte";
 
-  /**
-   * "Move to folder" for a playlist or a folder (`item`, `{ kind, id }`): an
-   * item in the menu it sits in, and the submenu of the folders it can go
-   * into, hung beside that menu. "Remove from folders" (Spotify's words)
-   * takes it out of every folder. The item draws nothing while there is
-   * nowhere to move it.
-   *
-   * The host menu must be a `group` menu, so a press in this submenu does
-   * not dismiss it; choosing closes both through `close`.
-   */
+  /** "Move to folder" menu item + submenu for a playlist or folder. */
   let { item, close } = $props();
 
   let button = $state(null);
   let placement = $state(null);
-  const SUBMENU_W = 220;
-  const ROW_H = 32;
 
   const targets = $derived(folderTargets(libraryState.tree, item));
   const inside = $derived(parentOf(libraryState.tree, item) !== null);
@@ -30,21 +19,12 @@
       placement = null;
       return;
     }
-    const host = button.closest(".menu")?.getBoundingClientRect() ?? button.getBoundingClientRect();
-    const row = button.getBoundingClientRect();
-    const right = host.right + 4;
-    const x = right + SUBMENU_W <= window.innerWidth - 8 ? right : Math.max(8, host.left - 4 - SUBMENU_W);
-    const wanted = (targets.length + (inside ? 1 : 0)) * ROW_H + 16;
-    const below = window.innerHeight - 8 - (row.top - 4);
-    const above = row.bottom + 4 - 8;
-    placement = below >= wanted || below >= above
-      ? { x, top: row.top - 4, bottom: null, maxH: below }
-      : { x, top: null, bottom: window.innerHeight - (row.bottom + 4), maxH: above };
+    const wanted = (targets.length + (inside ? 1 : 0)) * 32 + 16;
+    placement = placeSubmenuPopover(button, wanted, { width: 220, preferLeft: false, minH: 0 });
   }
 
   function choose(folder) {
-    /* Read before closing: closing the host menu drops what `item` is
-       derived from. */
+    // Capture before closing the host menu drops what `item` derives from.
     const moving = { kind: item.kind, id: item.id };
     placement = null;
     close?.();

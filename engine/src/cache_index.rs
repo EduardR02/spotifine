@@ -1,26 +1,13 @@
-//! Which tracks' audio the cache holds, kept across restarts.
+//! Persistent track-id -> cached `FileId` hint index across restarts.
 //!
-//! A track's download mark means "one of its files is in the audio cache", and
-//! the cache is content-addressed: files are named by file id, and only track
-//! metadata says which ids belong to a track. Within a session the browse
-//! index learns that from every metadata parse, but a fresh process knows
-//! nothing until it fetches metadata again. This index keeps the part of that
-//! knowledge worth keeping — the files actually stored, by the track they were
-//! stored or found for — so an unchanged playlist can report its marks after a
-//! restart without a single metadata request.
-//!
-//! It vouches for marks only while it accounts for every file in the cache. A
-//! file nobody has mapped (cached before this index existed, or whose commit
-//! raced a crash) could belong to any row, so while one remains the index
-//! answers "cannot say" and the caller resolves metadata as it always did;
-//! resolves, plays and prunes map those files away over time. Mappings are
-//! hints, never trusted alone: every answer checks the files it names on disk,
-//! so a file removed behind the index's back costs a hint, never a false mark.
+//! Only vouches for cached marks when every file in the audio cache is accounted
+//! for (`unmapped` is empty); otherwise returns `None` so callers fall back to
+//! metadata resolution. Every positive hint is still verified against disk.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use librespot_core::FileId;
 use librespot_core::cache::Cache;
@@ -35,12 +22,9 @@ struct Index {
 }
 
 static INDEX: Mutex<Option<Index>> = Mutex::new(None);
-/// Serializes disk writes so concurrent saves cannot race on renames or
-/// overwrite a newer snapshot with an older one. Lock ordering is always
-/// `WRITE_LOCK -> INDEX`.
+/// Serializes disk writes (`WRITE_LOCK -> INDEX`).
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 static SAVE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -53,7 +37,9 @@ fn file_hex(file_id: FileId) -> Option<String> {
 }
 
 fn file_from_hex(hex: &str) -> Option<FileId> {
-    if hex.len() != 40 { return None; }
+    if hex.len() != 40 {
+        return None;
+    }
     let mut bytes = [0u8; 20];
     for (index, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
         bytes[index] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
@@ -62,14 +48,23 @@ fn file_from_hex(hex: &str) -> Option<FileId> {
 }
 
 fn on_disk(cache: &Cache, file_id: FileId) -> bool {
-    cache.file_path(file_id).is_some_and(|path| std::fs::exists(path).unwrap_or(false))
+    cache
+        .file_path(file_id)
+        .is_some_and(|path| std::fs::exists(path).unwrap_or(false))
 }
 
-/// Opens the index at `path` against the files the cache holds now
-/// (`librespot_audio::install_audio_cache`'s answer), dropping mappings to
-/// files that are gone and noting files no mapping covers.
+fn is_dirty() -> bool {
+    INDEX
+        .lock()
+        .expect("cache index mutex poisoned")
+        .as_ref()
+        .is_some_and(|index| index.dirty)
+}
+
+/// Opens the index at `path` against `cached_files`, pruning missing files and tracking unmapped ones.
 pub fn install(path: PathBuf, cached_files: Vec<FileId>) {
-    let stored: Stored = std::fs::read(&path).ok()
+    let stored: Stored = std::fs::read(&path)
+        .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     let mut unmapped: HashSet<FileId> = cached_files.into_iter().collect();
@@ -78,18 +73,28 @@ pub fn install(path: PathBuf, cached_files: Vec<FileId>) {
     let mut tracks = HashMap::with_capacity(stored.tracks.len());
     for (track, files) in stored.tracks {
         let total = files.len();
-        let files: Vec<FileId> = files.iter().filter_map(|hex| file_from_hex(hex))
-            .filter(|file_id| present.contains(file_id)).collect();
+        let files: Vec<FileId> = files
+            .iter()
+            .filter_map(|hex| file_from_hex(hex))
+            .filter(|file_id| present.contains(file_id))
+            .collect();
         dirty |= files.len() != total;
-        for file_id in &files { unmapped.remove(file_id); }
-        if !files.is_empty() { tracks.insert(track, files); }
+        for file_id in &files {
+            unmapped.remove(file_id);
+        }
+        if !files.is_empty() {
+            tracks.insert(track, files);
+        }
     }
-    *INDEX.lock().expect("cache index mutex poisoned") = Some(Index { path, tracks, unmapped, dirty });
+    *INDEX.lock().expect("cache index mutex poisoned") = Some(Index {
+        path,
+        tracks,
+        unmapped,
+        dirty,
+    });
     save_if_dirty_sync();
 }
 
-/// `file_id` holds `track_id`'s audio: it was stored or played for it, or a
-/// metadata parse found it on disk.
 pub fn record(track_id: &str, file_id: FileId) {
     let mut guard = INDEX.lock().expect("cache index mutex poisoned");
     let Some(index) = guard.as_mut() else { return };
@@ -101,7 +106,6 @@ pub fn record(track_id: &str, file_id: FileId) {
     }
 }
 
-/// The file is gone from the cache.
 pub fn forget_file(file_id: FileId) {
     let mut guard = INDEX.lock().expect("cache index mutex poisoned");
     let Some(index) = guard.as_mut() else { return };
@@ -109,12 +113,13 @@ pub fn forget_file(file_id: FileId) {
     index.tracks.retain(|_, files| {
         let before = files.len();
         files.retain(|held| *held != file_id);
-        if files.len() != before { index.dirty = true; }
+        if files.len() != before {
+            index.dirty = true;
+        }
         !files.is_empty()
     });
 }
 
-/// The whole cache was cleared.
 pub fn clear() {
     let mut guard = INDEX.lock().expect("cache index mutex poisoned");
     let Some(index) = guard.as_mut() else { return };
@@ -123,21 +128,28 @@ pub fn clear() {
     index.unmapped.clear();
 }
 
-/// Which of `ids` have audio on disk, or `None` while some cached file is not
-/// accounted for (and any of `ids` might be the one it belongs to). Only the
-/// candidates the index names are checked on disk.
-pub fn cached_among<'a>(ids: impl IntoIterator<Item = &'a str>, cache: &Cache) -> Option<Vec<String>> {
+/// Returns which `ids` have audio on disk, or `None` while any cached file is unmapped.
+pub fn cached_among<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+    cache: &Cache,
+) -> Option<Vec<String>> {
     let mut guard = INDEX.lock().expect("cache index mutex poisoned");
     let index = guard.as_mut()?;
     if !index.unmapped.is_empty() {
         index.unmapped.retain(|file_id| on_disk(cache, *file_id));
-        if !index.unmapped.is_empty() { return None; }
+        if !index.unmapped.is_empty() {
+            return None;
+        }
     }
     let mut seen = HashSet::new();
     let mut cached = Vec::new();
     for id in ids {
-        if !seen.insert(id) { continue; }
-        let Some(files) = index.tracks.get_mut(id) else { continue };
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(files) = index.tracks.get_mut(id) else {
+            continue;
+        };
         let before = files.len();
         files.retain(|file_id| on_disk(cache, *file_id));
         index.dirty |= files.len() != before;
@@ -150,9 +162,6 @@ pub fn cached_among<'a>(ids: impl IntoIterator<Item = &'a str>, cache: &Cache) -
     Some(cached)
 }
 
-/// Serializes pending dirty snapshots to disk under [`WRITE_LOCK`] using a
-/// unique temporary file in the destination directory. Returns `true` when no
-/// dirty state remains unwritten and `false` if a disk write failed.
 fn write_pending_now() -> bool {
     let _write = WRITE_LOCK.lock().expect("cache index write mutex poisoned");
     loop {
@@ -179,18 +188,8 @@ fn write_pending_now() -> bool {
             index.dirty = false;
             (index.path.clone(), bytes)
         };
-        let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("audio-index");
-        let temporary = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-        let written = std::fs::write(&temporary, &bytes).and_then(|()| {
-            spotifine_common::atomic::replace_file_atomically(&temporary, &path, false)
-        });
-        if let Err(error) = written {
+        if let Err(error) = crate::atomic::write_bytes_atomic(&path, &bytes, false) {
             eprintln!("could not save the audio cache index: {error}");
-            let _ = std::fs::remove_file(&temporary);
             if let Some(index) = INDEX.lock().expect("cache index mutex poisoned").as_mut() {
                 index.dirty = true;
             }
@@ -199,23 +198,14 @@ fn write_pending_now() -> bool {
     }
 }
 
-/// Synchronously flushes any dirty cache index state to disk (used at startup
-/// and during shutdown so the final snapshot lands before process exit).
+/// Synchronously flushes dirty state to disk (used at startup and shutdown).
 pub fn save_if_dirty_sync() {
     let _ = write_pending_now();
 }
 
-/// Writes the index if it changed since it was last written. Small (one line
-/// per cached track) and written only after the cache itself changed. Inside a
-/// Tokio runtime, coalesces concurrent requests onto a single-flight
-/// `spawn_blocking` worker so async tasks never block on disk I/O.
+/// Coalesces dirty writes onto a single-flight `spawn_blocking` worker inside Tokio.
 pub fn save_if_dirty() {
-    let is_dirty = INDEX
-        .lock()
-        .expect("cache index mutex poisoned")
-        .as_ref()
-        .is_some_and(|index| index.dirty);
-    if !is_dirty {
+    if !is_dirty() {
         return;
     }
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -239,15 +229,7 @@ pub fn save_if_dirty() {
                 let flushed = write_pending_now();
                 guard.0 = false;
                 SAVE_IN_FLIGHT.store(false, Ordering::Release);
-                if !flushed {
-                    return;
-                }
-                let still_dirty = INDEX
-                    .lock()
-                    .expect("cache index mutex poisoned")
-                    .as_ref()
-                    .is_some_and(|index| index.dirty);
-                if !still_dirty {
+                if !flushed || !is_dirty() {
                     return;
                 }
                 if SAVE_IN_FLIGHT
@@ -309,16 +291,13 @@ mod tests {
         record("track-a", a);
         record("track-b", b);
         assert_eq!(cached_among(["track-a"], &cache), None, "one file still unaccounted for");
-        // The orphan goes: everything left is accounted for.
         std::fs::remove_file(cache.file_path(orphan).unwrap()).unwrap();
         assert_eq!(cached_among(["track-a", "track-a", "track-c"], &cache), Some(vec!["track-a".to_owned()]));
         save_if_dirty();
 
-        // A restart reads the mappings back and checks them against the disk.
         std::fs::remove_file(cache.file_path(b).unwrap()).unwrap();
         install(path.clone(), vec![a]);
         assert_eq!(cached_among(["track-a", "track-b"], &cache), Some(vec!["track-a".to_owned()]));
-        // A file deleted behind the index is a stale hint, never a mark.
         std::fs::remove_file(cache.file_path(a).unwrap()).unwrap();
         assert_eq!(cached_among(["track-a"], &cache), Some(Vec::new()));
         write(&cache, a);

@@ -6,7 +6,7 @@ import { expect, test } from "bun:test";
    module is evaluated. */
 globalThis.$state = Object.assign((value) => value, { raw: (value) => value });
 
-const { applyPlayback, detail, playback, isPlayingSource } = await import("./state.svelte.js");
+const { applyPlayback, detail, playback, isPlayingSource, isCached } = await import("./state.svelte.js");
 
 function track(id, cached = false) {
   return { id, uri: `spotify:track:${id}`, name: `Track ${id}`, duration_ms: 180_000, cached };
@@ -53,34 +53,27 @@ test("a payload that keeps the queue still updates everything else", () => {
 });
 
 test("a download mark that moved reaches the list on screen", () => {
-  applyPlayback({ queue: [track("a"), track("b")], queue_revision: 20, current_index: 0 });
-  detail.playlist = { tracks: [track("a"), track("b")] };
-  applyPlayback({ queue: [track("a", true), track("b")], queue_revision: 21, current_index: 0 });
-  expect(detail.playlist.tracks[0].cached).toBe(true);
-  expect(detail.playlist.tracks[1].cached).toBe(false);
+  applyPlayback({ queue: [track("pq-a"), track("pq-b")], queue_revision: 20, current_index: 0 });
+  detail.playlist = { tracks: [track("pq-a"), track("pq-b")] };
+  applyPlayback({ queue: [track("pq-a", true), track("pq-b")], queue_revision: 21, current_index: 0 });
+  expect(isCached(detail.playlist.tracks[0])).toBe(true);
+  expect(isCached(detail.playlist.tracks[1])).toBe(false);
 });
 
 test("rows that shifted under a mark are never misread", () => {
-  /* Same length, different rows: an index-wise comparison would hand the flag
-     at index 0 to whatever now sits there, so the identity check has to reject
-     the alignment and mark only rows the payload really calls cached. */
-  applyPlayback({ queue: [track("a"), track("b", true)], queue_revision: 30, current_index: 0 });
-  detail.playlist = { tracks: [track("a"), track("b"), track("x")] };
-  applyPlayback({ queue: [track("x", true), track("a")], queue_revision: 31, current_index: 0 });
+  applyPlayback({ queue: [track("pq-c"), track("pq-d", true)], queue_revision: 30, current_index: 0 });
+  detail.playlist = { tracks: [track("pq-c"), track("pq-d"), track("pq-x")] };
+  applyPlayback({ queue: [track("pq-x", true), track("pq-c")], queue_revision: 31, current_index: 0 });
   const rows = detail.playlist.tracks;
-  expect(rows.find((row) => row.id === "x").cached).toBe(true);
-  expect(rows.find((row) => row.id === "a").cached).toBe(false);
+  expect(isCached(rows.find((row) => row.id === "pq-x"))).toBe(true);
+  expect(isCached(rows.find((row) => row.id === "pq-c"))).toBe(false);
 });
 
 test("a row replaced in place still carries its mark to the list", () => {
-  /* Same length and both rows already marked, so nothing about the flags
-     differs — only the row does. An index whose row is not the row retained is
-     an insertion or a removal that shifted the rest, never an alignment, so the
-     payload's own rows have to be read rather than skipped. */
-  applyPlayback({ queue: [track("a", true)], queue_revision: 40, current_index: 0 });
-  detail.playlist = { tracks: [track("x")] };
-  applyPlayback({ queue: [track("x", true)], queue_revision: 41, current_index: 0 });
-  expect(detail.playlist.tracks[0].cached).toBe(true);
+  applyPlayback({ queue: [track("pq-e", true)], queue_revision: 40, current_index: 0 });
+  detail.playlist = { tracks: [track("pq-y")] };
+  applyPlayback({ queue: [track("pq-y", true)], queue_revision: 41, current_index: 0 });
+  expect(isCached(detail.playlist.tracks[0])).toBe(true);
 });
 
 test("revision 0 names no generation, so it is never matched", () => {

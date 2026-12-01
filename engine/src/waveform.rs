@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime};
 use librespot_audio::{AudioDecrypt, AudioFile, KeySource, StreamLoaderController};
 use librespot_core::{FileId, Session, SpotifyId, SpotifyUri, cache::Cache};
 use librespot_metadata::audio::{AudioFileFormat, AudioFiles, AudioItem};
-use spotifine_common::atomic::replace_file_atomically;
-use spotifine_common::protocol::TrackWaveform;
+use crate::atomic::replace_file_atomically;
+use crate::types::TrackWaveform;
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer, Signal};
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
@@ -114,14 +114,7 @@ impl JobBook {
     }
 }
 
-/// What the artifact a response was built from looked like.
-///
-/// A cached response carries the payload a `.wfm` file held, which is only an
-/// answer while that file is still the file it was read from: an artifact
-/// rewritten or corrupted after the entry was built would otherwise be served
-/// from memory with its size check, its checksum and its bin walk all skipped.
-/// Size and mtime are enough to notice a replacement, and cost one
-/// `metadata()` call where finding out by re-reading costs ~840 KB.
+/// Size and mtime snapshot of a `.wfm` artifact used to detect on-disk changes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ArtifactIdentity {
     len: u64,
@@ -137,119 +130,52 @@ impl ArtifactIdentity {
         })
     }
 
-    /// `false` for a file that changed, and for one that is gone: only the
-    /// artifact this identity was taken from can vouch for the payload.
     fn matches(&self, path: &Path) -> bool {
         Self::of(path).is_some_and(|current| current == *self)
     }
 }
 
-/// Metadata for a verified `.wfm` artifact kept in memory so warm lookups send
-/// only the ~110-byte file key over IPC instead of megabytes of base64 JSON.
-#[derive(Clone)]
-struct CachedWaveform {
-    duration_ms: u32,
-    interval_ms: u16,
-    bin_count: u32,
-    file_id: Arc<str>,
-}
-
-impl CachedWaveform {
-    fn to_track_waveform(&self, track_id: String) -> TrackWaveform {
-        TrackWaveform {
-            track_id,
-            duration_ms: self.duration_ms,
-            interval_ms: self.interval_ms,
-            bin_count: self.bin_count,
-            peaks_base64: String::new(),
-            file_id: Some(self.file_id.to_string()),
-        }
-    }
-}
-
-/// A finished response and the artifact it was read from.
-struct CachedResponse {
-    identity: ArtifactIdentity,
-    waveform: CachedWaveform,
-}
-
-/// Finished responses for the audio files most recently asked for.
-///
-/// A warm request re-read the whole artifact off disk, checksummed it,
-/// validated every bin, and base64-encoded ~840 KB — 7-9 ms for a
-/// three-and-a-half-minute track, and the encode copies the payload again on
-/// top of the read. None of that depends on *which* track id asked: the key is
-/// the audio file and its duration, so an entry here is the answer to the
-/// artifact's own content, and the disk artifact stays the source of truth —
-/// every entry records the identity of the file it was read from and a hit
-/// that no longer matches it is a miss, so a replaced artifact is decoded
-/// again instead of answered from here. An eviction or a restart behaves
-/// exactly as today — one cold read later — and the artifact is still what a
-/// decode is validated against and written to.
+/// Bounded in-memory index of recently verified `.wfm` artifact identities so
+/// warm lookups avoid re-reading and re-validating ~840 KB off disk.
 #[derive(Default)]
-struct ResponseCache {
-    /// Insertion order, oldest first. A hit deliberately does not re-insert:
-    /// the answer did not change, and refreshing the order would only churn
-    /// which entries survive.
-    order: VecDeque<(FileId, u32)>,
-    responses: HashMap<(FileId, u32), CachedResponse>,
-}
+struct ResponseCache(VecDeque<((FileId, u32), ArtifactIdentity)>);
 
-/// Small on purpose. This makes revisiting a handful of tracks cheap — the
-/// waveform panel, a queue stepped back and forth — rather than mirroring the
-/// disk cache, which is bounded separately and has a much larger budget.
 const RESPONSE_CACHE_CAPACITY: usize = 8;
 
 impl ResponseCache {
-    fn get(&self, file_id: FileId, duration_ms: u32) -> Option<&CachedResponse> {
-        self.responses.get(&(file_id, duration_ms))
+    fn get(&self, file_id: FileId, duration_ms: u32) -> Option<ArtifactIdentity> {
+        self.0
+            .iter()
+            .find(|(key, _)| *key == (file_id, duration_ms))
+            .map(|(_, identity)| *identity)
     }
 
-    fn insert(
-        &mut self,
-        file_id: FileId,
-        duration_ms: u32,
-        identity: ArtifactIdentity,
-        waveform: CachedWaveform,
-    ) {
+    fn insert(&mut self, file_id: FileId, duration_ms: u32, identity: ArtifactIdentity) {
         let key = (file_id, duration_ms);
-        if self
-            .responses
-            .insert(key, CachedResponse { identity, waveform })
-            .is_none()
-        {
-            self.order.push_back(key);
+        if let Some((_, existing)) = self.0.iter_mut().find(|(k, _)| *k == key) {
+            *existing = identity;
+            return;
         }
-        if self.order.len() > RESPONSE_CACHE_CAPACITY {
-            if let Some(oldest) = self.order.pop_front() {
-                self.responses.remove(&oldest);
-            }
+        if self.0.len() >= RESPONSE_CACHE_CAPACITY {
+            self.0.pop_front();
         }
+        self.0.push_back((key, identity));
     }
 }
 
-/// Extracts the cached entry without holding the mutex across filesystem I/O
-/// or cloning the base64 payload.
-fn lookup_cached_entry(
-    responses: &Mutex<ResponseCache>,
-    file_id: FileId,
+fn track_waveform(
+    track_id: String,
     duration_ms: u32,
-) -> Option<(ArtifactIdentity, CachedWaveform)> {
-    let cache = responses.lock().ok()?;
-    let entry = cache.get(file_id, duration_ms)?;
-    Some((entry.identity, entry.waveform.clone()))
-}
-
-fn store_cached_entry(
-    responses: &Mutex<ResponseCache>,
-    file_id: FileId,
-    duration_ms: u32,
-    identity: ArtifactIdentity,
-    waveform: CachedWaveform,
-) {
-    if let Ok(mut cache) = responses.lock() {
-        cache.insert(file_id, duration_ms, identity, waveform);
-    }
+    file_key: String,
+) -> Result<TrackWaveform, String> {
+    Ok(TrackWaveform {
+        track_id,
+        duration_ms,
+        interval_ms: INTERVAL_MS,
+        bin_count: u32::try_from(bin_count(duration_ms))
+            .map_err(|_| "waveform contains too many bins".to_owned())?,
+        file_id: Some(file_key),
+    })
 }
 
 /// In-memory index of `.wfm` files in the waveform cache directory so cold
@@ -474,15 +400,6 @@ async fn drive_job(
     });
 }
 
-enum CacheLookup {
-    MemoryHit(CachedWaveform),
-    DiskHit {
-        identity: Option<ArtifactIdentity>,
-        waveform: CachedWaveform,
-    },
-    Miss,
-}
-
 async fn run_job(
     session: Session,
     cache: Cache,
@@ -511,48 +428,37 @@ async fn run_job(
     let (format, file_id, bytes_per_second) = select_file(&item.files, &cache)?;
     let duration_ms = item.duration_ms;
 
-    // Extract any cached response under the mutex without FS I/O, then validate
-    // its artifact identity and (on miss) read/validate from disk on a blocking
-    // thread so async workers never block on `metadata()` or file I/O.
+    // Extract any cached identity under the mutex without FS I/O, then verify
+    // or read/validate from disk on a blocking thread.
     let file_key = file_id
         .to_base16()
         .map_err(|error| format!("could not encode waveform cache key: {error}"))?;
     let path = cache_directory.join(format!("{file_key}.wfm"));
-    let cached_entry = lookup_cached_entry(&responses, file_id, duration_ms);
+    let cached_identity = responses.lock().ok().and_then(|c| c.get(file_id, duration_ms));
     let cached_path = path.clone();
-    let lookup_file_key = file_key.clone();
     let lookup_disk_cache = disk_cache.clone();
-    let lookup = tokio::task::spawn_blocking(move || -> Result<CacheLookup, String> {
-        if let Some((identity, waveform)) = cached_entry {
-            if identity.matches(&cached_path) {
-                DiskCacheIndex::touch(&lookup_disk_cache, &cached_path);
-                return Ok(CacheLookup::MemoryHit(waveform));
-            }
+    let hit = tokio::task::spawn_blocking(move || -> Result<Option<Option<ArtifactIdentity>>, String> {
+        if cached_identity.is_some_and(|id| id.matches(&cached_path)) {
+            DiskCacheIndex::touch(&lookup_disk_cache, &cached_path);
+            return Ok(Some(None));
         }
-        let Some(payload) =
-            read_or_invalidate_artifact(&cached_path, duration_ms, Some(&lookup_disk_cache))?
-        else {
-            return Ok(CacheLookup::Miss);
-        };
+        if read_or_invalidate_artifact(&cached_path, duration_ms, Some(&lookup_disk_cache))?.is_none() {
+            return Ok(None);
+        }
         let identity = ArtifactIdentity::of(&cached_path);
         DiskCacheIndex::touch(&lookup_disk_cache, &cached_path);
-        let waveform = cached_waveform(duration_ms, &payload, &lookup_file_key)?;
-        Ok(CacheLookup::DiskHit { identity, waveform })
+        Ok(Some(identity))
     })
     .await
     .map_err(|error| format!("waveform cache reader failed: {error}"))??;
     check_cancelled(&cancellation)?;
-    match lookup {
-        CacheLookup::MemoryHit(waveform) => {
-            return Ok(waveform.to_track_waveform(requested_track_id));
-        }
-        CacheLookup::DiskHit { identity, waveform } => {
-            if let Some(identity) = identity {
-                store_cached_entry(&responses, file_id, duration_ms, identity, waveform.clone());
+    if let Some(new_identity) = hit {
+        if let Some(identity) = new_identity {
+            if let Ok(mut cache) = responses.lock() {
+                cache.insert(file_id, duration_ms, identity);
             }
-            return Ok(waveform.to_track_waveform(requested_track_id));
         }
-        CacheLookup::Miss => {}
+        return track_waveform(requested_track_id, duration_ms, file_key);
     }
 
     // As in playback, a kept key the file will not decode with gets one
@@ -598,24 +504,24 @@ async fn run_job(
     };
 
     let write_path = path.clone();
-    let write_file_key = file_key;
-    let (identity, waveform) = tokio::task::spawn_blocking(move || {
+    let identity = tokio::task::spawn_blocking(move || {
         write_artifact_atomic(&write_path, duration_ms, &decoded)?;
         let identity = ArtifactIdentity::of(&write_path);
         let written_size = identity
             .map(|id| id.len)
             .unwrap_or((WAVEFORM_HEADER_LEN + decoded.len()) as u64);
         DiskCacheIndex::record_write(&disk_cache, write_path, written_size, MAX_CACHE_BYTES)?;
-        let waveform = cached_waveform(duration_ms, &decoded, &write_file_key)?;
-        Ok::<_, String>((identity, waveform))
+        Ok::<_, String>(identity)
     })
     .await
     .map_err(|error| format!("waveform cache writer failed: {error}"))??;
     check_cancelled(&cancellation)?;
     if let Some(identity) = identity {
-        store_cached_entry(&responses, file_id, duration_ms, identity, waveform.clone());
+        if let Ok(mut cache) = responses.lock() {
+            cache.insert(file_id, duration_ms, identity);
+        }
     }
-    Ok(waveform.to_track_waveform(requested_track_id))
+    track_waveform(requested_track_id, duration_ms, file_key)
 }
 
 async fn resolve_audio_item(
@@ -765,21 +671,28 @@ fn decode_audio(
                 envelope.push_planar_stereo_f32(audio_buf.chan(0), audio_buf.chan(1))?;
             }
             Ok(other) => {
-                let needed = other.frames() * other.spec().channels.count();
+                let frames = other.frames();
+                if frames == 0 {
+                    continue;
+                }
+                if other.spec().channels.count() != CHANNELS {
+                    return Err(format!(
+                        "could not decode track audio: unsupported channel count {}",
+                        other.spec().channels.count()
+                    ));
+                }
+                let needed = frames * CHANNELS;
                 let buf = match sample_buffer.as_mut() {
                     Some(buf) if buf.capacity() >= needed => buf,
                     _ => {
                         let spec = *other.spec();
-                        let duration = other.capacity().max(other.frames()) as u64;
+                        let duration = other.capacity().max(frames) as u64;
                         sample_buffer.insert(SampleBuffer::new(duration, spec))
                     }
                 };
-                buf.copy_interleaved_ref(other);
-                let samples = buf.samples();
-                if samples.is_empty() {
-                    continue;
-                }
-                envelope.push_interleaved_stereo_f32(samples)?;
+                buf.copy_planar_ref(other);
+                let (left, right) = buf.samples().split_at(frames);
+                envelope.push_planar_stereo_f32(left, right)?;
             }
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(error) => {
@@ -831,7 +744,7 @@ impl Envelope {
         self.remaining_frames -= frames as u64;
         let left = &left[..frames];
         let right = &right[..frames];
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             // SAFETY: the AVX2 packet loop is guarded once per decoder packet.
             unsafe { self.push_planar_bins_avx2(left, right) };
@@ -850,33 +763,7 @@ impl Envelope {
         }
     }
 
-    fn push_interleaved_stereo_f32(&mut self, samples: &[f32]) -> Result<(), String> {
-        if samples.len() % CHANNELS != 0 {
-            return Err("decoded stereo packet ended with a partial frame".to_owned());
-        }
-        let frames = self.remaining_frames.min((samples.len() / CHANNELS) as u64);
-        self.remaining_frames -= frames;
-        let samples = &samples[..frames as usize * CHANNELS];
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if is_x86_feature_detected!("avx2") {
-            // SAFETY: the AVX2 packet loop is guarded once per decoder packet.
-            unsafe { self.push_interleaved_bins_avx2(samples) };
-            return Ok(());
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            // SAFETY: NEON is always available on aarch64.
-            unsafe { self.push_interleaved_bins_neon(samples) };
-            return Ok(());
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            self.push_interleaved_bins(samples, scalar_interleaved_extrema_f32);
-            Ok(())
-        }
-    }
-
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn push_planar_bins_avx2(&mut self, left: &[f32], right: &[f32]) {
         self.push_planar_bins(left, right, |l, r| {
@@ -891,24 +778,6 @@ impl Envelope {
         self.push_planar_bins(left, right, |l, r| {
             // SAFETY: this whole loop runs with NEON enabled.
             unsafe { neon_planar_extrema_f32(l, r) }
-        });
-    }
-
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[target_feature(enable = "avx2")]
-    unsafe fn push_interleaved_bins_avx2(&mut self, samples: &[f32]) {
-        self.push_interleaved_bins(samples, |span| {
-            // SAFETY: this whole loop runs with AVX2 enabled.
-            unsafe { avx2_interleaved_extrema_f32(span) }
-        });
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[target_feature(enable = "neon")]
-    unsafe fn push_interleaved_bins_neon(&mut self, samples: &[f32]) {
-        self.push_interleaved_bins(samples, |span| {
-            // SAFETY: this whole loop runs with NEON enabled.
-            unsafe { neon_interleaved_extrema_f32(span) }
         });
     }
 
@@ -941,33 +810,6 @@ impl Envelope {
             }
             left = l_rest;
             right = r_rest;
-        }
-    }
-
-    #[inline(always)]
-    fn push_interleaved_bins(
-        &mut self,
-        mut samples: &[f32],
-        extrema: impl Fn(&[f32]) -> (i16, i16),
-    ) {
-        const BIN_PHASE: u64 = SAMPLE_RATE * INTERVAL_MS as u64;
-        while !samples.is_empty() {
-            let until_boundary = (BIN_PHASE - self.bin_phase).div_ceil(1_000) as usize;
-            let frames = until_boundary.min(samples.len() / CHANNELS);
-            let (span, rest) = samples.split_at(frames * CHANNELS);
-            let (mut low, mut high) = extrema(span);
-            if let Some((previous_low, previous_high)) = self.partial.take() {
-                low = low.min(previous_low);
-                high = high.max(previous_high);
-            }
-            self.bin_phase += frames as u64 * 1_000;
-            if self.bin_phase >= BIN_PHASE {
-                self.bin_phase -= BIN_PHASE;
-                self.append_peak(low, high);
-            } else {
-                self.partial = Some((low, high));
-            }
-            samples = rest;
         }
     }
 
@@ -1005,31 +847,13 @@ fn scalar_planar_extrema_f32(left: &[f32], right: &[f32]) -> (i16, i16) {
     (quantize_f32(low), quantize_f32(high))
 }
 
-fn scalar_interleaved_extrema_f32(samples: &[f32]) -> (i16, i16) {
-    let mut low = f32::INFINITY;
-    let mut high = f32::NEG_INFINITY;
-    for &sample in samples {
-        if !sample.is_finite() {
-            return nonfinite_interleaved_extrema_f32(samples);
-        }
-        low = low.min(sample);
-        high = high.max(sample);
-    }
-    (quantize_f32(low), quantize_f32(high))
-}
-
-#[cfg(target_arch = "x86")]
-type M256 = std::arch::x86::__m256;
 #[cfg(target_arch = "x86_64")]
-type M256 = std::arch::x86_64::__m256;
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn avx2_reduce_f32(lows: M256, highs: M256) -> (f32, f32) {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
+unsafe fn avx2_reduce_f32(
+    lows: std::arch::x86_64::__m256,
+    highs: std::arch::x86_64::__m256,
+) -> (f32, f32) {
     use std::arch::x86_64::*;
 
     let lo128 = _mm_min_ps(_mm256_castps256_ps128(lows), _mm256_extractf128_ps::<1>(lows));
@@ -1044,13 +868,10 @@ unsafe fn avx2_reduce_f32(lows: M256, highs: M256) -> (f32, f32) {
     (low, high)
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn avx2_planar_extrema_f32(left: &[f32], right: &[f32]) -> (i16, i16) {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
     let mut lows = _mm256_set1_ps(f32::INFINITY);
@@ -1087,40 +908,6 @@ unsafe fn avx2_planar_extrema_f32(left: &[f32], right: &[f32]) -> (i16, i16) {
     for (&l, &r) in l_tail.iter().zip(r_tail.iter()) {
         low = low.min(l).min(r);
         high = high.max(l).max(r);
-    }
-    (quantize_f32(low), quantize_f32(high))
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn avx2_interleaved_extrema_f32(samples: &[f32]) -> (i16, i16) {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    let mut lows = _mm256_set1_ps(f32::INFINITY);
-    let mut highs = _mm256_set1_ps(f32::NEG_INFINITY);
-    let exponent = _mm256_set1_epi32(0x7f80_0000_u32 as i32);
-    let mut nonfinite = _mm256_setzero_si256();
-    let mut groups = samples.chunks_exact(8);
-    for group in &mut groups {
-        // SAFETY: every chunk has eight f32s; alignment is not required.
-        let x = unsafe { _mm256_loadu_ps(group.as_ptr()) };
-        lows = _mm256_min_ps(lows, x);
-        highs = _mm256_max_ps(highs, x);
-        let bits = _mm256_and_si256(_mm256_castps_si256(x), exponent);
-        nonfinite = _mm256_or_si256(nonfinite, _mm256_cmpeq_epi32(bits, exponent));
-    }
-    let tail = groups.remainder();
-    if _mm256_testz_si256(nonfinite, nonfinite) == 0 || tail.iter().any(|x| !x.is_finite()) {
-        return nonfinite_interleaved_extrema_f32(samples);
-    }
-    let (mut low, mut high) = unsafe { avx2_reduce_f32(lows, highs) };
-    for &sample in tail {
-        low = low.min(sample);
-        high = high.max(sample);
     }
     (quantize_f32(low), quantize_f32(high))
 }
@@ -1167,38 +954,6 @@ unsafe fn neon_planar_extrema_f32(left: &[f32], right: &[f32]) -> (i16, i16) {
     (quantize_f32(low), quantize_f32(high))
 }
 
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-#[inline]
-unsafe fn neon_interleaved_extrema_f32(samples: &[f32]) -> (i16, i16) {
-    use std::arch::aarch64::*;
-
-    let mut lows = vdupq_n_f32(f32::INFINITY);
-    let mut highs = vdupq_n_f32(f32::NEG_INFINITY);
-    let exponent = vdupq_n_u32(0x7f80_0000);
-    let mut nonfinite = vdupq_n_u32(0);
-    let mut groups = samples.chunks_exact(4);
-    for group in &mut groups {
-        // SAFETY: every chunk has four f32s.
-        let x = unsafe { vld1q_f32(group.as_ptr()) };
-        lows = vminq_f32(lows, x);
-        highs = vmaxq_f32(highs, x);
-        let bits = vandq_u32(vreinterpretq_u32_f32(x), exponent);
-        nonfinite = vorrq_u32(nonfinite, vceqq_u32(bits, exponent));
-    }
-    let tail = groups.remainder();
-    if vmaxvq_u32(nonfinite) != 0 || tail.iter().any(|x| !x.is_finite()) {
-        return nonfinite_interleaved_extrema_f32(samples);
-    }
-    let mut low = vminvq_f32(lows);
-    let mut high = vmaxvq_f32(highs);
-    for &sample in tail {
-        low = low.min(sample);
-        high = high.max(sample);
-    }
-    (quantize_f32(low), quantize_f32(high))
-}
-
 // Nonfinite input breaks monotonicity: stereo min/max first ignore a lone
 // NaN, then the quantizer maps any remaining NaN or infinity to zero.
 #[cold]
@@ -1208,17 +963,6 @@ fn nonfinite_planar_extrema_f32(left: &[f32], right: &[f32]) -> (i16, i16) {
     for (&l, &r) in left.iter().zip(right.iter()) {
         low = low.min(quantize_f32(l.min(r)));
         high = high.max(quantize_f32(l.max(r)));
-    }
-    (low, high)
-}
-
-#[cold]
-fn nonfinite_interleaved_extrema_f32(samples: &[f32]) -> (i16, i16) {
-    let mut low = i16::MAX;
-    let mut high = i16::MIN;
-    for frame in samples.chunks_exact(CHANNELS) {
-        low = low.min(quantize_f32(frame[0].min(frame[1])));
-        high = high.max(quantize_f32(frame[0].max(frame[1])));
     }
     (low, high)
 }
@@ -1236,31 +980,6 @@ fn quantize_f32(sample: f32) -> i16 {
 
 fn bin_count(duration_ms: u32) -> usize {
     usize::try_from(u64::from(duration_ms).div_ceil(u64::from(INTERVAL_MS))).unwrap_or(usize::MAX)
-}
-
-/// The wire shape for a payload that has already been validated: every caller
-/// gets its bytes from [`read_artifact`] or [`write_artifact_atomic`], which
-/// reject a wrong length or an inverted peak before returning or storing them.
-fn cached_waveform(
-    duration_ms: u32,
-    payload: &[u8],
-    file_id: &str,
-) -> Result<CachedWaveform, String> {
-    Ok(CachedWaveform {
-        duration_ms,
-        interval_ms: INTERVAL_MS,
-        bin_count: u32::try_from(payload.len() / 4)
-            .map_err(|_| "waveform contains too many bins".to_owned())?,
-        file_id: Arc::from(file_id),
-    })
-}
-
-#[cfg(test)]
-fn cache_path(directory: &Path, file_id: FileId) -> Result<PathBuf, String> {
-    let key = file_id
-        .to_base16()
-        .map_err(|error| format!("could not encode waveform cache key: {error}"))?;
-    Ok(directory.join(format!("{key}.wfm")))
 }
 
 fn read_or_invalidate_artifact(
@@ -1290,7 +1009,7 @@ fn read_or_invalidate_artifact(
     }
 }
 
-fn read_artifact(path: &Path, expected_duration_ms: u32) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn read_artifact(path: &Path, expected_duration_ms: u32) -> Result<Option<Vec<u8>>, String> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1299,7 +1018,7 @@ fn read_artifact(path: &Path, expected_duration_ms: u32) -> Result<Option<Vec<u8
     if metadata.len() > MAX_ARTIFACT_BYTES || metadata.len() < WAVEFORM_HEADER_LEN as u64 {
         return Err("waveform cache artifact has an invalid size".to_owned());
     }
-    let bytes =
+    let mut bytes =
         fs::read(path).map_err(|error| format!("could not read waveform cache: {error}"))?;
     if u64::try_from(bytes.len()).map_or(true, |length| length > MAX_ARTIFACT_BYTES)
         || bytes.len() < WAVEFORM_HEADER_LEN
@@ -1334,22 +1053,17 @@ fn read_artifact(path: &Path, expected_duration_ms: u32) -> Result<Option<Vec<u8
     if payload_len != expected_payload_len || expected_artifact_len != bytes.len() {
         return Err("waveform cache length is invalid".to_owned());
     }
-    let payload = bytes[WAVEFORM_HEADER_LEN..].to_vec();
-    if crc32(&payload) != checksum {
+    let payload = &bytes[WAVEFORM_HEADER_LEN..];
+    if crc32(payload) != checksum {
         return Err("waveform cache checksum is invalid".to_owned());
     }
-    validate_payload(duration_ms, &payload)?;
-    Ok(Some(payload))
+    validate_payload(duration_ms, payload)?;
+    bytes.drain(..WAVEFORM_HEADER_LEN);
+    Ok(Some(bytes))
 }
 
 fn write_artifact_atomic(path: &Path, duration_ms: u32, payload: &[u8]) -> Result<(), String> {
     validate_payload(duration_ms, payload)?;
-    let total_len = WAVEFORM_HEADER_LEN
-        .checked_add(payload.len())
-        .ok_or_else(|| "waveform artifact length overflowed".to_owned())?;
-    if u64::try_from(total_len).map_or(true, |length| length > MAX_ARTIFACT_BYTES) {
-        return Err("waveform exceeds the 16 MiB artifact limit".to_owned());
-    }
     let stored_bins = u32::try_from(payload.len() / 4)
         .map_err(|_| "waveform contains too many bins".to_owned())?;
     let payload_len =
@@ -1409,11 +1123,6 @@ fn validate_payload(duration_ms: u32, payload: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-fn prune_cache(directory: &Path, limit: u64) -> Result<(), String> {
-    DiskCacheIndex::scan_and_prune(directory, limit).map(|_| ())
-}
-
 fn remove_temporary_files(directory: &Path) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
@@ -1442,39 +1151,10 @@ fn le_u32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-/// CRC-32 (reflected, polynomial `0xedb88320`), table-driven.
-///
-/// This runs over the whole payload on every artifact read and every write —
-/// 840 KB for a three-and-a-half-minute track, up to 16 MiB at the artifact
-/// limit — and the bit-at-a-time loop it replaces burnt a serial dependency
-/// chain of eight shifts per byte. The table is that same polynomial evaluated
-/// for all 256 byte values, so every payload still checksums to the same u32:
-/// artifacts already on disk stay valid and a corrupted one fails exactly as
-/// before.
-const CRC32_TABLE: [u32; 256] = crc32_table();
-
-const fn crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut index = 0;
-    while index < 256 {
-        let mut value = index as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            value = (value >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(value & 1));
-            bit += 1;
-        }
-        table[index] = value;
-        index += 1;
-    }
-    table
-}
-
 fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for byte in bytes {
-        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(*byte)) & 0xff) as usize];
-    }
-    !crc
+    let mut crc = flate2::Crc::new();
+    crc.update(bytes);
+    crc.sum()
 }
 
 struct Subfile<T: Read + Seek> {
@@ -1599,20 +1279,6 @@ mod tests {
         packets: impl IntoIterator<Item = &'a [f32]>,
     ) -> Vec<u8> {
         let mut envelope = Envelope::new(duration_ms).unwrap();
-        for packet in packets {
-            envelope.push_interleaved_stereo_f32(packet).unwrap();
-            if envelope.is_full() {
-                break;
-            }
-        }
-        envelope.finish()
-    }
-
-    fn planar_packet_envelope<'a>(
-        duration_ms: u32,
-        packets: impl IntoIterator<Item = &'a [f32]>,
-    ) -> Vec<u8> {
-        let mut envelope = Envelope::new(duration_ms).unwrap();
         let mut left = Vec::new();
         let mut right = Vec::new();
         for packet in packets {
@@ -1645,8 +1311,6 @@ mod tests {
             let end = ((bin + 1) * SAMPLE_RATE as usize).div_ceil(1_000);
             let frames = end - samples.len() / CHANNELS;
             for frame in 0..frames {
-                // Uniform pathological bins expose even inverted quantized
-                // peaks. Also isolate bad values in the SIMD body and tail.
                 let use_edge = match bin / pairs.len() {
                     0 => true,
                     1 => frame == bin % frames,
@@ -1662,10 +1326,8 @@ mod tests {
             }
         }
         samples.truncate(samples.len() - 13 * CHANNELS);
-        // Exercise the portable reducers even when packet dispatch selects SIMD.
         for span in samples.chunks(23 * CHANNELS) {
             let expected = peak(&reference_envelope(1, [span]), 0);
-            assert_eq!(scalar_interleaved_extrema_f32(span), expected);
             let left: Vec<f32> = span.chunks_exact(2).map(|f| f[0]).collect();
             let right: Vec<f32> = span.chunks_exact(2).map(|f| f[1]).collect();
             assert_eq!(scalar_planar_extrema_f32(&left, &right), expected);
@@ -1683,73 +1345,20 @@ mod tests {
             }
             for duration in [0, 1, 10, 37, 43] {
                 let expected = reference_envelope(duration, packets.iter().copied());
-                let actual_interleaved = packet_envelope(duration, packets.iter().copied());
-                let actual_planar = planar_packet_envelope(duration, packets.iter().copied());
-                assert_eq!(actual_interleaved, expected, "interleaved duration={duration}, schedule={schedule:?}");
-                assert_eq!(actual_planar, expected, "planar duration={duration}, schedule={schedule:?}");
+                let actual = packet_envelope(duration, packets.iter().copied());
+                assert_eq!(actual, expected, "planar duration={duration}, schedule={schedule:?}");
             }
         }
     }
 
     #[test]
-    fn envelope_rejects_partial_frames_even_after_filling() {
+    fn envelope_rejects_mismatched_channels_even_after_filling() {
         let mut envelope = Envelope::new(1).unwrap();
-        assert!(envelope.push_interleaved_stereo_f32(&[0.25]).is_err());
-        envelope.push_interleaved_stereo_f32(&[0.5; 88]).unwrap();
+        assert!(envelope.push_planar_stereo_f32(&[0.25], &[]).is_err());
+        envelope.push_planar_stereo_f32(&[0.5; 44], &[0.5; 44]).unwrap();
         assert!(envelope.is_full());
-        assert!(envelope.push_interleaved_stereo_f32(&[0.75]).is_err());
+        assert!(envelope.push_planar_stereo_f32(&[0.75], &[]).is_err());
         assert_eq!(peak(&envelope.finish(), 0), (16_384, 16_384));
-    }
-
-    #[test]
-    #[ignore = "release-mode cold waveform envelope benchmark"]
-    fn benchmark_waveform_envelope() {
-        use std::{hint::black_box, time::Instant};
-
-        const MS: u32 = 210_000;
-        const PACKET_FRAMES: usize = 1_024;
-        let frames = (u64::from(MS) * SAMPLE_RATE / 1_000) as usize;
-        let packet_count = frames.div_ceil(PACKET_FRAMES);
-        // Decoder output is consumed packet-by-packet while hot. Cycle a small
-        // PCM working set rather than timing reads of a track-sized cold array.
-        let mut seed = 527_946_763_u32;
-        let pcm: Vec<f32> = (0..16 * PACKET_FRAMES * CHANNELS)
-            .map(|_| {
-                seed ^= seed << 13;
-                seed ^= seed >> 17;
-                seed ^= seed << 5;
-                (0.975 * f64::from(seed as i32) / f64::from(i32::MAX)) as f32
-            })
-            .collect();
-        let run = |optimized| {
-            let packets = black_box(pcm.as_slice())
-                .chunks_exact(PACKET_FRAMES * CHANNELS)
-                .cycle()
-                .take(packet_count);
-            if optimized {
-                packet_envelope(MS, packets)
-            } else {
-                reference_envelope(MS, packets)
-            }
-        };
-        assert!(run(true) == run(false), "benchmark output differs");
-        let mut times = [[Duration::ZERO; 9]; 2];
-        for trial in 0..times[0].len() {
-            for k in 0..2 {
-                let path = (k + trial) % 2;
-                let start = Instant::now();
-                let payload = black_box(run(path != 0));
-                times[path][trial] = start.elapsed();
-                drop(payload);
-            }
-        }
-        for series in &mut times {
-            series.sort_unstable();
-        }
-        eprintln!(
-            "210 s stereo PCM, envelope only: per-frame {:?}, grouped {:?} (medians)",
-            times[0][4], times[1][4]
-        );
     }
 
     fn peak(payload: &[u8], index: usize) -> (i16, i16) {
@@ -1761,17 +1370,16 @@ mod tests {
     }
 
     #[test]
-    fn aggregation_quantization_and_one_millisecond_bins_are_exact() {
+    fn aggregation_quantization_and_short_decode_zero_fill() {
         let mut envelope = Envelope::new(3).unwrap();
-        let mut first = vec![0.0f32; 45 * 2];
-        first[0] = -1.0;
-        first[1] = 1.0;
-        first[2] = -0.5;
-        first[3] = 0.25;
-        envelope.push_interleaved_stereo_f32(&first).unwrap();
-        envelope
-            .push_interleaved_stereo_f32(&vec![0.5; 44 * 2])
-            .unwrap();
+        let mut left = vec![0.0f32; 45];
+        let mut right = vec![0.0f32; 45];
+        left[0] = -1.0;
+        right[0] = 1.0;
+        left[1] = -0.5;
+        right[1] = 0.25;
+        envelope.push_planar_stereo_f32(&left, &right).unwrap();
+        envelope.push_planar_stereo_f32(&[0.5; 44], &[0.5; 44]).unwrap();
         let payload = envelope.finish();
         assert_eq!(payload.len(), 12);
         assert_eq!(peak(&payload, 0), (i16::MIN, i16::MAX));
@@ -1779,17 +1387,28 @@ mod tests {
         assert_eq!(peak(&payload, 2), (0, 0));
         assert_eq!(quantize_f32(f32::NAN), 0);
         assert_eq!(quantize_f32(-0.5), -16_384);
-    }
 
-    #[test]
-    fn short_decode_is_zero_filled_without_stretching() {
-        let mut envelope = Envelope::new(3).unwrap();
-        envelope.push_interleaved_stereo_f32(&[-0.25, 0.25]).unwrap();
-        let payload = envelope.finish();
-        assert_eq!(payload.len(), 12);
-        assert_eq!(peak(&payload, 0), (-8_192, 8_192));
-        assert_eq!(peak(&payload, 1), (0, 0));
-        assert_eq!(peak(&payload, 2), (0, 0));
+        let mut short = Envelope::new(3).unwrap();
+        short.push_planar_stereo_f32(&[-0.25], &[0.25]).unwrap();
+        let short_payload = short.finish();
+        assert_eq!(short_payload.len(), 12);
+        assert_eq!(peak(&short_payload, 0), (-8_192, 8_192));
+        assert_eq!(peak(&short_payload, 1), (0, 0));
+        assert_eq!(peak(&short_payload, 2), (0, 0));
+
+        // Verify SampleBuffer::copy_planar_ref layout for non-F32 fallback path.
+        use symphonia::core::audio::{AudioBuffer, Channels, SignalSpec};
+        let spec = SignalSpec::new(SAMPLE_RATE as u32, Channels::FRONT_LEFT | Channels::FRONT_RIGHT);
+        let mut raw = AudioBuffer::<i16>::new(16, spec);
+        raw.render_reserved(Some(3));
+        raw.chan_mut(0).copy_from_slice(&[i16::MIN, 0, i16::MAX]);
+        raw.chan_mut(1).copy_from_slice(&[0, 16_384, -16_384]);
+        let mut sb = SampleBuffer::<f32>::new(16, spec);
+        sb.copy_planar_ref(AudioBufferRef::S16(std::borrow::Cow::Owned(raw)));
+        let (l, r) = sb.samples().split_at(3);
+        assert_eq!(l.len(), 3);
+        assert_eq!(r.len(), 3);
+        assert!(l[0] <= -0.99 && l[2] >= 0.99 && r[1] > 0.49 && r[2] < -0.49);
     }
 
     #[test]
@@ -1807,24 +1426,22 @@ mod tests {
         let mut files = AudioFiles::default();
         files.insert(AudioFileFormat::OGG_VORBIS_96, low);
         files.insert(AudioFileFormat::OGG_VORBIS_320, high);
-        // Any already-cached file is reused without downloading another copy.
         let low_path = cache.file_path(low).unwrap();
         fs::create_dir_all(low_path.parent().unwrap()).unwrap();
         fs::write(&low_path, b"cached").unwrap();
         assert_eq!(select_file(&files, &cache).unwrap().1, low);
-        // When nothing is cached, select the playback format (OGG_VORBIS_320)
-        // so the cached file matches what playback will open.
         fs::remove_file(low_path).unwrap();
         assert_eq!(select_file(&files, &cache).unwrap().1, high);
     }
 
     #[test]
     fn cache_round_trip_keying_and_corruption_validation() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         let scratch = ScratchDir::new();
         let file_id = FileId::from_raw(&[0xab; 20]);
-        let path = cache_path(&scratch.0, file_id).unwrap();
+        let path = scratch.0.join(format!("{}.wfm", file_id.to_base16().unwrap()));
         let mut envelope = Envelope::new(20).unwrap();
-        envelope.push_interleaved_stereo_f32(&[-1.0, 1.0]).unwrap();
+        envelope.push_planar_stereo_f32(&[-1.0], &[1.0]).unwrap();
         let payload = envelope.finish();
         write_artifact_atomic(&path, 20, &payload).unwrap();
         assert_eq!(read_artifact(&path, 20).unwrap().unwrap(), payload);
@@ -1843,10 +1460,7 @@ mod tests {
         fs::write(&path, corrupt).unwrap();
         assert!(read_artifact(&path, 20).is_err());
         assert!(read_or_invalidate_artifact(&path, 20, None).unwrap().is_none());
-        assert!(
-            !path.exists(),
-            "malformed artifacts are removed for regeneration"
-        );
+        assert!(!path.exists(), "malformed artifacts are removed for regeneration");
         write_artifact_atomic(&path, 20, &payload).unwrap();
         assert_eq!(read_artifact(&path, 20).unwrap().unwrap(), payload);
         assert!(read_artifact(&path, 21).is_err());
@@ -1860,7 +1474,7 @@ mod tests {
         fs::write(&first, vec![0u8; 8]).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         fs::write(&second, vec![0u8; 8]).unwrap();
-        prune_cache(&scratch.0, 8).unwrap();
+        DiskCacheIndex::scan_and_prune(&scratch.0, 8).unwrap();
         assert!(!first.exists());
         assert!(second.exists());
     }
@@ -1871,10 +1485,7 @@ mod tests {
         let (first_generation, first_cancel) = jobs
             .join_or_insert("track", "request-1".to_owned())
             .unwrap();
-        assert!(
-            jobs.join_or_insert("track", "request-2".to_owned())
-                .is_none()
-        );
+        assert!(jobs.join_or_insert("track", "request-2".to_owned()).is_none());
         assert_eq!(jobs.cancel("track"), ["request-1", "request-2"]);
         assert!(first_cancel.load(Ordering::Acquire));
         let (second_generation, _) = jobs
@@ -1885,16 +1496,8 @@ mod tests {
         assert_eq!(jobs.finish("track", second_generation), ["request-3"]);
     }
 
-
     #[tokio::test]
     async fn a_panicked_worker_still_answers_every_queued_request() {
-        // The regression: a worker panic used to drop the only outcome sender,
-        // so the job book entry leaked and every queued request id hung
-        // forever. drive_job must turn the JoinError into a failed outcome.
-        // The deliberate panic below unwinds through the process-global
-        // std::panic hook, which tests elsewhere in this binary install and
-        // restore around their own windows; take the shared crate test lock so
-        // this report never fires while another hook is half-installed.
         let _guard = crate::tests::TEST_PANIC_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1926,130 +1529,55 @@ mod tests {
         assert_eq!(subfile.seek(SeekFrom::Current(-200)).unwrap(), 0);
     }
 
-    /// The table must answer exactly what the bit-at-a-time loop answered:
-    /// every artifact already on disk carries a checksum it computed, so a
-    /// difference here would both invalidate the whole cache and let a
-    /// corrupted payload pass.
     #[test]
-    fn the_checksum_agrees_with_the_bit_at_a_time_reference() {
-        let reference = |bytes: &[u8]| -> u32 {
-            let mut crc = !0u32;
-            for byte in bytes {
-                crc ^= u32::from(*byte);
-                for _ in 0..8 {
-                    crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
-                }
-            }
-            !crc
-        };
-        assert_eq!(crc32(b"123456789"), 0xcbf4_3926, "the standard check value");
-        for length in [0usize, 1, 27, 28, 255, 256, 4096, 840 * 1024] {
-            let bytes: Vec<u8> = (0..length).map(|index| (index % 251) as u8).collect();
-            assert_eq!(crc32(&bytes), reference(&bytes), "at length {length}");
-        }
-    }
-
-    /// The finished-response cache remains bounded without losing a newly
-    /// completed response. File and duration both participate in its identity.
-    #[test]
-    fn finished_responses_are_bounded_without_losing_the_new_response() {
+    fn response_cache_bounds_entries_and_invalidates_changed_artifacts() {
         let mut cache = ResponseCache::default();
-        let waveform = || CachedWaveform {
-            duration_ms: 1000,
-            interval_ms: INTERVAL_MS,
-            bin_count: 1,
-            file_id: Arc::from("0000000000000000000000000000000000000000"),
-        };
-        // Nothing here is looked up against a file, so this is the shape of an
-        // identity rather than one taken from an artifact.
-        let identity = ArtifactIdentity {
-            len: 1,
-            modified: None,
-        };
+        let stub = ArtifactIdentity { len: 1, modified: None };
         for index in 0..RESPONSE_CACHE_CAPACITY {
-            let file_id = FileId::from_raw(&[index as u8; 20]);
-            cache.insert(file_id, 1000, identity, waveform());
+            cache.insert(FileId::from_raw(&[index as u8; 20]), 1000, stub);
         }
-        let oldest = FileId::from_raw(&[0u8; 20]);
-        assert_eq!(cache.responses.len(), RESPONSE_CACHE_CAPACITY);
-        assert!(cache.get(oldest, 1000).is_some());
+        assert_eq!(cache.0.len(), RESPONSE_CACHE_CAPACITY);
+        assert!(cache.get(FileId::from_raw(&[0u8; 20]), 1000).is_some());
 
         let newcomer = FileId::from_raw(&[0xff; 20]);
-        cache.insert(newcomer, 1000, identity, waveform());
-        assert_eq!(cache.responses.len(), RESPONSE_CACHE_CAPACITY);
+        cache.insert(newcomer, 1000, stub);
+        assert_eq!(cache.0.len(), RESPONSE_CACHE_CAPACITY);
         let survivors = (0..RESPONSE_CACHE_CAPACITY)
-            .filter(|index| cache.get(FileId::from_raw(&[*index as u8; 20]), 1000).is_some())
+            .filter(|i| cache.get(FileId::from_raw(&[*i as u8; 20]), 1000).is_some())
             .count();
-        assert_eq!(survivors, RESPONSE_CACHE_CAPACITY - 1,
-            "one old response makes room without discarding the rest");
+        assert_eq!(survivors, RESPONSE_CACHE_CAPACITY - 1);
         assert!(cache.get(newcomer, 1000).is_some());
-        assert!(
-            cache.get(newcomer, 1001).is_none(),
-            "the duration is part of the identity"
-        );
-    }
+        assert!(cache.get(newcomer, 1001).is_none());
 
-    /// A hit skips the artifact read, the checksum, the bin walk and the
-    /// encode, so it may only answer for the artifact it was built from: a
-    /// `.wfm` replaced or corrupted after the entry was filed has to be a miss,
-    /// or the panel renders a file that is no longer on disk until the entry
-    /// happens to be evicted.
-    #[test]
-    fn a_response_is_not_served_once_its_artifact_changes_on_disk() {
         let scratch = ScratchDir::new();
         let file_id = FileId::from_raw(&[0x91; 20]);
-        let path = cache_path(&scratch.0, file_id).unwrap();
+        let path = scratch.0.join(format!("{}.wfm", file_id.to_base16().unwrap()));
         let mut envelope = Envelope::new(20).unwrap();
-        envelope.push_interleaved_stereo_f32(&[-1.0, 1.0]).unwrap();
+        envelope.push_planar_stereo_f32(&[-1.0], &[1.0]).unwrap();
         let payload = envelope.finish();
         write_artifact_atomic(&path, 20, &payload).unwrap();
 
-        let responses = Mutex::new(ResponseCache::default());
-        let identity = ArtifactIdentity::of(&path).unwrap();
-        store_cached_entry(
-            &responses,
-            file_id,
-            20,
-            identity,
-            cached_waveform(20, &payload, &file_id.to_base16().unwrap()).unwrap(),
-        );
-        let check_cached = || {
-            lookup_cached_entry(&responses, file_id, 20)
-                .and_then(|(id, wf)| id.matches(&path).then(|| wf.to_track_waveform("track-a".to_owned())))
-        };
-        assert!(
-            check_cached().is_some(),
-            "a warm entry answers while its artifact is untouched"
-        );
+        let mut cache = ResponseCache::default();
+        cache.insert(file_id, 20, ArtifactIdentity::of(&path).unwrap());
+        let matches_disk = |c: &ResponseCache| c.get(file_id, 20).is_some_and(|id| id.matches(&path));
+        assert!(matches_disk(&cache));
 
-        // Replaced by something of another size. The read path would reject
-        // this too; the point is that the cache never gets to answer before it.
         fs::write(&path, b"WFM1").unwrap();
-        assert!(
-            check_cached().is_none(),
-            "a replaced artifact is not the artifact the response was read from"
-        );
+        assert!(!matches_disk(&cache));
         assert!(read_or_invalidate_artifact(&path, 20, None).unwrap().is_none());
 
-        // The timestamp half of the identity on its own, asserted against a
-        // synthetic stamp so this does not rest on filesystem resolution.
         write_artifact_atomic(&path, 20, &payload).unwrap();
         let identity = ArtifactIdentity::of(&path).unwrap();
-        assert!(identity.matches(&path), "the artifact as it stands matches");
+        assert!(identity.matches(&path));
         if let Some(modified) = identity.modified {
             let shifted = ArtifactIdentity {
                 modified: Some(modified + Duration::from_secs(60)),
                 ..identity
             };
-            assert!(
-                !shifted.matches(&path),
-                "the artifact's timestamp is part of its identity"
-            );
+            assert!(!shifted.matches(&path));
         }
 
-        // And an artifact that is gone: the entry outlives the file only if
-        // nothing looks.
         fs::remove_file(&path).unwrap();
-        assert!(check_cached().is_none());
+        assert!(!matches_disk(&cache));
     }
 }

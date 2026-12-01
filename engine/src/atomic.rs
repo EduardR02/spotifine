@@ -1,6 +1,4 @@
 //! Atomic single-file replacement shared by engine and shell writers.
-//! Standard rename replaces existing files on Windows too. Only durable
-//! user-state commits need the additional Windows write-through flag.
 
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -17,10 +15,9 @@ fn sibling_temp_path(destination: &Path) -> PathBuf {
     destination.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()))
 }
 
-/// Writes `bytes` to a sibling temp file and atomically renames it into place
-/// without `sync_all` or `MOVEFILE_WRITE_THROUGH`. Prevents partial/truncated
-/// reads on crash while avoiding periodic `FlushFileBuffers` disk barriers.
-pub fn write_bytes_atomic_fast(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Writes `bytes` to a sibling temp file and atomically renames it into place.
+/// When `durable` is true, flushes data with `sync_all` and uses Windows write-through rename.
+pub fn write_bytes_atomic(destination: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
     if let Some(parent) = destination.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -30,8 +27,11 @@ pub fn write_bytes_atomic_fast(destination: &Path, bytes: &[u8]) -> io::Result<(
     let result = (|| {
         let mut file = std::fs::File::create(&temp)?;
         file.write_all(bytes)?;
+        if durable {
+            file.sync_all()?;
+        }
         drop(file);
-        replace_file_atomically(&temp, destination, false)
+        replace_file_atomically(&temp, destination, durable)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -86,42 +86,25 @@ fn replace_durably(source: &Path, destination: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn atomic_replacement_overwrites_existing_destination_for_both_durability_modes() {
-        let directory = std::env::temp_dir().join(format!(
+    fn write_bytes_atomic_creates_and_replaces_for_both_durability_modes() {
+        let dir = std::env::temp_dir().join(format!(
             "renderer-atomic-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
         ));
-        std::fs::create_dir(&directory).unwrap();
-        let destination = directory.join("destination");
-        let source = directory.join("source");
-        std::fs::write(&destination, b"old").unwrap();
-        for (durable, bytes) in [(false, b"cache".as_slice()), (true, b"durable".as_slice())] {
-            std::fs::write(&source, bytes).unwrap();
-            super::replace_file_atomically(&source, &destination, durable).unwrap();
-            assert_eq!(std::fs::read(&destination).unwrap(), bytes);
-            assert!(!source.exists());
+        let dest = dir.join("nested").join("state.json");
+        for (durable, bytes) in [(false, b"fast".as_slice()), (true, b"durable".as_slice())] {
+            super::write_bytes_atomic(&dest, bytes, durable).unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), bytes);
         }
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn write_bytes_atomic_fast_creates_and_replaces_without_leaving_temps() {
-        let directory = std::env::temp_dir().join(format!(
-            "renderer-atomic-fast-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
-        ));
-        let destination = directory.join("nested").join("state.json");
-        super::write_bytes_atomic_fast(&destination, b"first").unwrap();
-        assert_eq!(std::fs::read(&destination).unwrap(), b"first");
-        super::write_bytes_atomic_fast(&destination, b"second").unwrap();
-        assert_eq!(std::fs::read(&destination).unwrap(), b"second");
-        let entries: Vec<_> = std::fs::read_dir(destination.parent().unwrap())
+        let entries: Vec<_> = std::fs::read_dir(dest.parent().unwrap())
             .unwrap()
             .flatten()
             .collect();
         assert_eq!(entries.len(), 1, "no leftover temp files");
-        std::fs::remove_dir_all(directory).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

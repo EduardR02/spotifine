@@ -1,11 +1,5 @@
 <script module>
-  /**
-   * An action asked for from outside the playlist's own page — the rail's
-   * right-click menu — that needs the page to carry it out: renaming happens
-   * in place of the title, the cleanup and the delete confirmation are
-   * sheets over it. The rail navigates there and leaves the request here;
-   * PlaylistView takes it once that playlist has loaded.
-   */
+  // Cross-view handoff for rail-initiated playlist actions (rename, cleanup, delete).
   export const playlistRequest = $state({ id: null, action: null });
 </script>
 
@@ -17,36 +11,18 @@
   import Icon from "./Icon.svelte";
   import MoveToFolder from "./MoveToFolder.svelte";
 
-  /**
-   * THE playlist menu: the items of the playlist header's "…" and of the
-   * rail's right-click menu, which are one menu with one wording.
-   *
-   * `playlist` is a library summary or the loaded playlist (id, name,
-   * owner_id). On the playlist's page the host passes `onRename`,
-   * `onCleanup` and `onDelete`; anywhere else those go through the page.
-   * Liked Songs is a collection rather than a playlist, so its menu is its
-   * pin and nothing else.
-   *
-   * Library membership follows Spotify: a playlist you made is deleted, one
-   * someone else made is removed from your library — at once, no question
-   * asked — and offered back here while its page is open. Both are the same
-   * rootlist edit. In the library it can also move between folders; the host
-   * menu is a `group` menu for that submenu.
-   */
+  // Shared playlist menu used by PlaylistView's header "…" and Sidebar's context menu.
   let { playlist, trackCount = null, close, onRename = null, onCleanup = null, onDelete = null } = $props();
 
   const id = $derived(playlist?.id ?? "");
   const count = $derived(trackCount ?? playlist?.tracks_total ?? 0);
   const liked = $derived(id === "liked");
-  /* A presentation offers nothing that would change the library: the link is
-     the whole menu. */
   const writable = $derived(!presentation.name);
   const editable = $derived(writable && !liked && !!playlist?.owner_id && playlist.owner_id === session.username);
   const inLibrary = $derived(writable && !liked && library.some((entry) => entry.id === id));
   const pinnable = $derived(liked || inLibrary);
 
-  /* Every item reads what it acts on before it closes the menu: in the rail
-     the playlist comes from the menu's own state, which closing clears. */
+  // Capture props before closing: closing the rail context menu clears its target state.
   function pin() {
     togglePin(id);
     close?.(true);

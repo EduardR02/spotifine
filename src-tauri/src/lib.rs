@@ -2,7 +2,7 @@ mod app;
 mod autostart;
 mod commands;
 mod covers;
-mod engine_client;
+mod engine_host;
 mod log;
 mod media_keys;
 mod personal_api;
@@ -20,7 +20,7 @@ use tauri::Manager;
 use app::{
     data_dir, load_app_settings, update_app_settings, AppState,
 };
-use engine_client::EngineClient;
+use engine_host::EngineHost;
 
 fn restore_main_window(app: &tauri::AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
@@ -132,8 +132,8 @@ fn report_window_state(window: tauri::WebviewWindow) {
 }
 
 pub(crate) fn shutdown_for_exit(app: &tauri::AppHandle) {
-    if let Some(client) = app.try_state::<Arc<EngineClient>>() {
-        client.shutdown_engine();
+    if let Some(host) = app.try_state::<Arc<EngineHost>>() {
+        host.shutdown_engine();
     }
 }
 
@@ -278,12 +278,10 @@ pub fn run() {
         .setup(|app| {
             let startup_settings = load_app_settings();
 
-            // Spawn the playback engine immediately after reading settings so
-            // it boots and authenticates in parallel with window creation and
-            // disk cache loading. The state consumer's subscription predates
-            // the child, so it hears the engine's own startup state directly.
-            let (client, lines) = EngineClient::start();
-            app.manage(client.clone());
+            let runtime = tauri::async_runtime::handle();
+            let (host, lines) = EngineHost::start(runtime.inner())
+                .map_err(std::io::Error::other)?;
+            app.manage(host.clone());
 
             // Check OS launch-at-login registration off the UI thread.
             let autostart_app = app.handle().clone();
@@ -369,19 +367,17 @@ pub fn run() {
             let personal = personal_api::PersonalApi::new().map_err(std::io::Error::other)?;
             app.manage(personal.clone());
 
-            let router = playback_router::PlaybackRouter::new(client.clone(), personal, startup_settings.devices_enabled);
+            let router = playback_router::PlaybackRouter::new(host.clone(), personal, startup_settings.devices_enabled);
             app.manage(router.clone());
             let output_app = app.handle().clone();
             tauri::async_runtime::spawn(async move { router.watch(output_app).await });
-            let supervisor = client.clone();
-            tauri::async_runtime::spawn(async move { supervisor.supervise().await });
 
             // Souvlaki needs the native window handle on Windows. On macOS it
             // attaches to the app's event loop without one.
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(windows)]
                 match window.hwnd() {
-                    Ok(hwnd) => media_keys::init(app.handle().clone(), client.clone(), Some(hwnd.0 as usize)),
+                    Ok(hwnd) => media_keys::init(app.handle().clone(), host.clone(), Some(hwnd.0 as usize)),
                     Err(error) => log::warn(&format!(
                         "could not get the main window handle for media keys: {error}"
                     )),
@@ -389,7 +385,7 @@ pub fn run() {
                 #[cfg(target_os = "macos")]
                 {
                     let _ = window;
-                    media_keys::init(app.handle().clone(), client.clone(), None);
+                    media_keys::init(app.handle().clone(), host.clone(), None);
                 }
             } else {
                 log::warn("could not find the main window for media keys");

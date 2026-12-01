@@ -2,7 +2,7 @@ import { formatExactTime, formatTime, parseExactTime } from "./time.js";
 
 const normalize = (value) => String(value ?? "").normalize("NFKC").toLowerCase();
 
-/** Choices are playlist metadata, never remote search results. IDs distinguish namesakes. */
+/** Extract deduplicated artist/album filter choices from playlist tracks (keyed by ID when present). */
 export function cleanupChoices(tracks, field) {
   const choices = new Map();
   for (const track of tracks) {
@@ -11,10 +11,6 @@ export function cleanupChoices(tracks, field) {
     names.forEach((name, index) => {
       if (!name) return;
       const id = ids[index] || "";
-      /* Folded once, here, because this runs when the playlist or the field
-         changes while the filter below runs on every keystroke: stored, one
-         keystroke costs one `includes` per choice instead of a new folded
-         string for every artist in the playlist. */
       const normalized = normalize(name);
       const key = id ? `id:${id}` : `name:${normalized}`;
       const existing = choices.get(key);
@@ -28,7 +24,6 @@ export function cleanupChoices(tracks, field) {
   return [...choices.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** Matches on the folded name `cleanupChoices` stored, never on a fresh fold. */
 export function filterCleanupChoices(choices, query) {
   const text = normalize(query).trim();
   return choices.filter((choice) => choice.normalized.includes(text));
@@ -39,13 +34,7 @@ export function cleanupDuration(value) {
   return duration !== null && duration > 0 && Number.isSafeInteger(duration) ? duration : null;
 }
 
-/**
- * The instant a `YYYY-MM-DD` date field names: LOCAL midnight, not the UTC
- * midnight `new Date("2024-03-01")` builds — read that way, a rule fires an
- * hour early in Berlin, a day early in Los Angeles, and the songs it removes
- * are the ones the reader never named. A date the calendar does not have
- * (2024-02-31) is refused rather than rolled into March.
- */
+/** Parse `YYYY-MM-DD` as local midnight, rejecting nonexistent calendar dates. */
 export function parseLocalDate(value) {
   const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value ?? "").trim());
   if (!parts) return null;
@@ -54,14 +43,7 @@ export function parseLocalDate(value) {
   return date.getMonth() === month - 1 && date.getDate() === day ? date.getTime() : null;
 }
 
-/**
- * The instant `amount` units before `now`, for the `Older than` rule. Every
- * unit is counted on the local calendar, never as a fixed number of days: one
- * month before 31 March is the last day of February, sat on by a `setMonth`
- * rollover into 3 March — and the songs added in those three days are songs
- * the rule never asked for. A short month therefore clamps down, the only
- * direction that cannot widen the removal set.
- */
+/** Local-calendar cutoff `amount` units before `now`, clamping short months down. */
 export function addedCutoff(amount, unit, now = Date.now()) {
   const date = new Date(now);
   if (unit === "days" || unit === "weeks") {
@@ -77,23 +59,14 @@ export function addedCutoff(amount, unit, now = Date.now()) {
 }
 
 const DATE_LABEL = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric" });
-
-/** The words a song-title rule reads with, one per comparison it offers. */
 const SONG_VERBS = {
   contains: "contains",
   "not-contains": "doesn't contain",
   words: "has whole words",
   "not-words": "doesn't have whole words",
 };
-
 const UNIT_NAMES = { days: "day", weeks: "week", months: "month", years: "year" };
 
-/**
- * What a rule says, in the words its chip shows. Read off the rule object
- * alone — the same object the matcher reads — so the chip and the predicate
- * cannot describe two different rules, and a negation cannot reach one of them
- * and miss the other.
- */
 export function ruleLabel(rule) {
   if (rule.field === "artist" || rule.field === "album") {
     const noun = rule.field === "artist" ? "Artist" : "Album";
@@ -114,32 +87,14 @@ export function ruleLabel(rule) {
   return "No longer playable";
 }
 
-/** The fields whose predicate reads `added_at`. A row without one cannot be
-    judged by them at all, which the preview discloses instead of guessing. */
 const ADDED_FIELDS = new Set(["added-before", "added-after", "older"]);
-
-/** Comparisons the reader asked for as the complement of a plain one. The
-    negation is applied once, around the finished predicate, never inside it:
-    one `!` per rule is one place for it to be right or wrong. */
 const NEGATED = new Set(["is-not", "not-contains", "not-words"]);
 
-/** Playlist browsing is the only writer of `added_at`, so it is absent on some
-    entries: zero and missing both mean unknown, never a 1970 date. */
 function addedAt(track) {
   const value = Number(track.added_at);
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
-/**
- * A title folded once per track, not once per rule.
- *
- * `normalize` is an NFKC pass and a new string: asked inside the predicate, a
- * sheet with fifteen rules over a five-thousand-song playlist folded the same
- * five thousand titles fifteen times, and two hundred rules took 292ms on a
- * synthetic playlist of that size — all of it the same fold. The keys are the
- * track objects, which the playlist payload owns and keeps for as long as the
- * sheet is open, so nothing is retained once it closes.
- */
 const FOLDED_TITLES = new WeakMap();
 function foldedTitle(track) {
   let folded = FOLDED_TITLES.get(track);
@@ -152,7 +107,6 @@ function foldedTitle(track) {
 
 function rulePredicate(rule, lenient) {
   if (rule.field === "artist" || rule.field === "album") {
-    // The rule's own name is folded once per matcher, not once per track.
     const wanted = rule.choice.normalized;
     return (track) => {
       const names = rule.field === "artist" ? track.artist_names ?? [] : [track.album_name];
@@ -172,8 +126,6 @@ function rulePredicate(rule, lenient) {
     if (rule.operator !== "words" && rule.operator !== "not-words") {
       return (track) => foldedTitle(track).includes(text);
     }
-    // User text is always literal. Unicode boundaries avoid treating accented
-    // letters as punctuation, unlike JavaScript's ASCII-only word boundary.
     const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const words = new RegExp(`(?<![\\p{L}\\p{N}\\p{M}_])${escaped}(?![\\p{L}\\p{N}\\p{M}_])`, "u");
     return (track) => words.test(foldedTitle(track));
@@ -181,10 +133,7 @@ function rulePredicate(rule, lenient) {
   if (rule.field === "unavailable") return (track) => track.unavailable === true;
   if (rule.field === "older") {
     const cutoff = rule.before;
-    return (track) => {
-      const added = addedAt(track);
-      return added === null ? lenient : added < cutoff;
-    };
+    return (track) => { const added = addedAt(track); return added === null ? lenient : added < cutoff; };
   }
   const cutoff = rule.date;
   const before = rule.field === "added-before";
@@ -194,32 +143,15 @@ function rulePredicate(rule, lenient) {
   };
 }
 
-/**
- * One rule as one predicate. `lenient` answers the single question the preview
- * has to ask about a row its added-date rules cannot see: what would this row
- * be if the missing date had matched? Counting those rows needs them
- * matchable; for every other purpose a missing date is simply not a match.
- */
 function ruleMatcher(rule, lenient = false) {
   const matches = rulePredicate(rule, lenient);
   return NEGATED.has(rule.operator) ? (track) => !matches(track) : matches;
 }
 
-/** The empty run: no rules, so nothing is a candidate and nothing to explain. */
 const NO_CANDIDATES = new Set();
 const NOTHING_KEPT = new Set();
 
-/**
- * What the rules select, and nothing about what happens to it.
- *
- * `direct` is the verdict per entry as the rules read it, `candidates` the
- * URIs removal would take (Spotify deletes by URI, so one entry selects all of
- * its copies), and the two counts explain what the rules could not judge. Split
- * from `cleanupSelection` because the rules and the reader's unticking are two
- * different clocks: the rules change when a chip is added or removed, while a
- * tick changes on every click — and re-running every rule over every entry to
- * account for one unticked song is work the answer does not depend on.
- */
+/** Evaluate cleanup rules across tracks; split from `cleanupSelection` so row ticks don't rerun rules. */
 export function cleanupMatches(tracks, rules, grouping) {
   if (!rules.length) return { tracks, direct: [], candidates: NO_CANDIDATES, missingCount: 0, undatedCount: 0 };
   const matches = grouping === "all"
@@ -227,9 +159,6 @@ export function cleanupMatches(tracks, rules, grouping) {
     : (matchers, track) => matchers.some((one) => one(track));
   const matchers = rules.map((rule) => ruleMatcher(rule));
   const direct = tracks.map((track) => matches(matchers, track));
-  /* What the same rules would say with an undecidable added date answered yes.
-     Only an added rule can tell a row apart from its strict self, so the second
-     set costs nothing when no added rule is on screen. */
   const lenient = rules.some((rule) => ADDED_FIELDS.has(rule.field))
     ? rules.map((rule) => ruleMatcher(rule, true))
     : null;
@@ -238,8 +167,6 @@ export function cleanupMatches(tracks, rules, grouping) {
   let undatedCount = 0;
   tracks.forEach((track, index) => {
     if (!direct[index]) {
-      /* Skipped *because* of the missing date, not merely beside it: the row
-         this rule set would have taken had the date been there to read. */
       if (lenient && matches(lenient, track)) undatedCount += 1;
       return;
     }
@@ -249,15 +176,7 @@ export function cleanupMatches(tracks, rules, grouping) {
   return { tracks, direct, candidates, missingCount, undatedCount };
 }
 
-/**
- * What removal would do to a run, given the URIs the reader kept.
- *
- * `kept` holds the songs unticked in this preview: a mark is a statement about
- * a song, not about a row, so every row of a kept URI is kept with it and none
- * of them leaves the preview — they are shown, marked, so the count above the
- * table and the copies below it never disagree. A run is only read here, never
- * written, so the same run can answer for any number of selections.
- */
+/** Project removal rows & counts for a cleanup run given the set of unticked (`kept`) URIs. */
 export function cleanupSelection(run, kept = NOTHING_KEPT) {
   const { tracks, direct, candidates } = run;
   const rows = [];
@@ -278,8 +197,6 @@ export function cleanupSelection(run, kept = NOTHING_KEPT) {
   for (const uri of candidates) (kept.has(uri) ? keptUris : uris).push(uri);
   return {
     rows, uris, keptUris,
-    /* Entries, not songs: every copy of every URI still going is an entry
-       Spotify will delete, which is what the reader is being asked to allow. */
     removalCount,
     duplicateCount: removalCount - uris.length,
     extraCount,
@@ -288,11 +205,6 @@ export function cleanupSelection(run, kept = NOTHING_KEPT) {
   };
 }
 
-/**
- * Every entry removal would take, and exactly what it would do to them. Both
- * halves in one call, for the unit tests and for any reader that has no reason
- * to hold a run open across selections.
- */
 export function cleanupPreview(tracks, rules, grouping, kept = NOTHING_KEPT) {
   return cleanupSelection(cleanupMatches(tracks, rules, grouping), kept);
 }

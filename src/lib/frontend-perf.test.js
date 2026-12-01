@@ -1,34 +1,22 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { formatTotal, formatTotalMs } from "./time.js";
+import { installStateStub, installTauriMock } from "./test-tauri-mock.js";
 
-globalThis.$state ??= Object.assign((value) => value, { raw: (value) => value });
+installStateStub();
 const {
-  api,
-  applyPlayback,
-  coverUrl,
-  isCoverProtocolUrl,
-  currentPositionMs,
-  playheadEpoch,
-  playheadHeartbeat,
+  api, applyPlayback, coverUrl, isCoverProtocolUrl,
+  currentPositionMs, playheadEpoch, playheadHeartbeat,
 } = await import("./state.svelte.js");
 
-let previousWindow;
-
+let mock;
 beforeEach(() => {
-  previousWindow = globalThis.window;
-  globalThis.window = {
-    __TAURI_INTERNALS__: {
-      convertFileSrc: (path, protocol) => `http://${protocol}.localhost/${encodeURIComponent(path)}`,
-      invoke: () => Promise.resolve(null),
-    },
-  };
+  mock = installTauriMock(() => Promise.resolve(null));
   applyPlayback({ playing: false, buffering: false, duration_ms: 180_000, position_ms: 0 });
 });
 
 afterEach(() => {
   applyPlayback({ playing: false });
-  if (previousWindow === undefined) delete globalThis.window;
-  else globalThis.window = previousWindow;
+  mock.restore();
 });
 
 test("coverUrl appends fixed thumbnail buckets only for cover protocol URLs", () => {

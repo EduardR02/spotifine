@@ -17,13 +17,12 @@ Common checks:
 
 ```text
 bun run build
-bun run build:engine
-cargo test --locked -p spotifine-common -p renderer-engine -p librespot-audio -p spotifine -- --test-threads=1
+cargo test --locked -p renderer-engine -p librespot-audio -p spotifine -- --test-threads=1
 bun test
 bun tauri build
 ```
 
-Native tests run serially: the audio and cache epochs are process-global. Build the frontend and release engine first. The shell's roundtrip test must launch an actual engine (the workspace release binary, or `SPOTIFY_ENGINE_PATH`).
+Native tests run serially: the audio and cache epochs are process-global. Build the frontend before running `spotifine` tests or `bun tauri build`.
 
 `dev/profile-app.ps1` measures the running app's own processes (CPU time and cycles, memory, I/O); its header explains the counters. Measure one controlled workload at a time; passive captures of normal use aren't comparable.
 

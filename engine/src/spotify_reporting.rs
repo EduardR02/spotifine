@@ -1,23 +1,9 @@
-//! Spotify's authenticated listening-event transport, separate from local history.
+//! Authenticated Spotify listening-event transport (`RawCoreStream` over gabo-receiver v3).
 //!
-//! Wire fields follow the installed desktop client's `RawCoreStream`, gabito and
-//! AUDIO_FILES descriptors. The closed librespot PR #1759 is a protocol reference,
-//! not an accounting source: the caller supplies actual rendered and nominal time.
-//! No playback/metadata work runs on the audio callback. Dropping `report` cancels
-//! metadata, authentication, backoff and HTTP waits; callers own account/opt-out
-//! cancellation and must never resubmit an old report with another reporter.
-//! Audio identity lookup must confirm the resolved entity owns the rendered
-//! file and format. Changed catalog metadata can therefore reject a cached-file
-//! listen rather than sending a guessed identity. Metadata and receiver bodies
-//! are capped before collection; upstream token APIs retain their own body
-//! handling, with their entire waits bounded here.
-//!
-//! Receiver schema-compatibility identifiers below come from desktop 1.2.96.518
-//! and that reference, NOT the installed app or this renderer's version. SDK,
-//! bundle and stack labels declare the receiver dialect, not our implementation.
-//! Device labels identify the software endpoint, not physical hardware.
-//! Audio-only zero counters and no-parent/local-control sentinels describe this
-//! renderer. An accepted event is not proof of ingestion.
+//! Wire fields follow Spotify desktop 1.2.96.518's `RawCoreStream`, gabito, and `AUDIO_FILES`
+//! descriptors. Callers supply measured rendered/nominal duration and own opt-out/account
+//! cancellation. Audio identity lookup verifies the resolved entity owns the rendered file
+//! and format; all HTTP waits and response bodies are bounded.
 
 use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -44,8 +30,6 @@ const REPORTING_SDK: &str = "0.9.4-rl-essopt-loginsend-onlinesend-bcdsend-heartb
 const ATTEMPTS: usize = 3;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 const REPORT_TIMEOUT: Duration = Duration::from_secs(60);
-// One entity and one event are requested. Leave generous schema-growth room,
-// but never collect arbitrary server bodies or unbounded rejection diagnostics.
 const METADATA_LIMIT: usize = 128 * 1024;
 const RESPONSE_LIMIT: usize = 16 * 1024;
 
@@ -68,8 +52,7 @@ impl EndReason {
     }
 }
 
-/// One completed Spotify audio segment. `uri` is the resolved playable URI,
-/// including relinking, and `file_id`/`audio_format` describe the actual file.
+/// One completed Spotify audio segment with resolved playable URI and actual file/format.
 #[derive(Debug)]
 pub struct PlaybackReport {
     pub uri: SpotifyUri,
@@ -87,8 +70,7 @@ pub struct PlaybackReport {
     pub repeat_context: bool,
 }
 
-/// Construct once per authenticated account/playback delivery task. All event
-/// identities, compression and retries live here, never in the output callback.
+/// Per-account event reporter holding session identity, sequence state, and retry logic.
 pub struct SpotifyReporter {
     session: Session,
     account: String,
@@ -122,18 +104,13 @@ impl SpotifyReporter {
         Ok(())
     }
 
-    /// Bounded transient retries reuse the exact compressed payload and event
-    /// sequence. Errors contain no tokens, credentials or server response bodies.
-    /// Same-account session updates interrupt any stage and refresh credentials,
-    /// retaining prepared event bytes, identities and the total attempt budget.
-    /// All handovers share one deadline; account changes fail without rebinding.
+    /// Publishes `report` with bounded retries, preserving payload/sequence across same-account
+    /// session handovers and failing immediately if the account changes.
     pub async fn report(
         &mut self, report: &PlaybackReport, sessions: &mut watch::Receiver<Session>,
     ) -> Result<(), String> {
         validate_report(report)?;
-        if report.played.is_zero() {
-            return Ok(());
-        }
+        if report.played.is_zero() { return Ok(()); }
         let mut prepared = None;
         tokio::time::timeout(REPORT_TIMEOUT, async {
             loop {
@@ -141,8 +118,6 @@ impl SpotifyReporter {
                 if prepared.as_ref().is_some_and(|event: &PreparedReport| event.attempts >= ATTEMPTS) {
                     return Err("Spotify listening retry attempts exhausted".to_owned());
                 }
-                // AP invalidation is not credential revocation. A handover
-                // shuts the old AP down before publishing its replacement.
                 if self.session.is_invalid() {
                     sessions.changed().await
                         .map_err(|_| "Spotify listening session updates ended".to_owned())?;
@@ -200,11 +175,7 @@ impl SpotifyReporter {
         }
         let prepared = prepared.as_mut().expect("report prepared before publishing");
         let body = prepared.body.clone();
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri(ENDPOINT)
-            .header("content-type", "application/x-protobuf")
-            .header("accept", "application/x-protobuf")
+        let request = protobuf_post(ENDPOINT, &authorization, &client_token)
             .header("content-encoding", "gzip")
             .header("app-platform", match config::OS {
                 "windows" => "Win32",
@@ -212,8 +183,6 @@ impl SpotifyReporter {
                 _ => "Linux",
             })
             .header("spotify-app-version", REPORTING_VERSION_CODE.to_string())
-            .header("authorization", authorization)
-            .header("client-token", client_token)
             .body(body.clone())
             .map_err(|_| "Spotify listening request construction failed".to_owned())?;
         let session = &self.session;
@@ -226,8 +195,6 @@ impl SpotifyReporter {
                 if session.is_invalid() {
                     return Err(Failure::transient("Spotify listening session replaced"));
                 }
-                // Session's HTTP client can itself wait on Retry-After; bound that
-                // wait too, rather than allowing a 429 to retry indefinitely.
                 let response = tokio::time::timeout(
                     ATTEMPT_TIMEOUT, request_bounded(session, request, RESPONSE_LIMIT),
                 ).await
@@ -241,32 +208,13 @@ impl SpotifyReporter {
     async fn audio_identity(
         &self, report: &PlaybackReport, authorization: &str, client_token: &str,
     ) -> Result<Vec<u8>, String> {
-        let query = BatchedEntityRequest {
-            entity_request: vec![EntityRequest {
-                entity_uri: report.uri.to_string(),
-                query: vec![ExtensionQuery {
-                    extension_kind: EnumOrUnknown::new(ExtensionKind::AUDIO_FILES),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let body = query.write_to_bytes()
-            .map_err(|_| "Spotify listening audio identity request encoding failed".to_owned())?;
+        let body = build_batched_request(&report.uri.to_string(), ExtensionKind::AUDIO_FILES)?;
         let base_url = self.session.spclient().base_url().await
             .map_err(|error| safe_transport_error("audio identity endpoint", &error).message)?;
         self.check_account()?;
-        // Use the session endpoint, HTTP client and credentials, but collect its
-        // response here: upstream get_metadata collects without a size bound and
-        // pops an entry without checking its entity, extension kind or status.
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri(format!("{base_url}/extended-metadata/v0/extended-metadata"))
-            .header("content-type", "application/x-protobuf")
-            .header("accept", "application/x-protobuf")
-            .header("authorization", authorization)
-            .header("client-token", client_token)
+        let request = protobuf_post(
+            &format!("{base_url}/extended-metadata/v0/extended-metadata"), authorization, client_token,
+        )
             .body(Bytes::from(body))
             .map_err(|_| "Spotify listening audio identity request construction failed".to_owned())?;
         let response = request_bounded(&self.session, request, METADATA_LIMIT).await
@@ -277,6 +225,29 @@ impl SpotifyReporter {
     fn check_account(&self) -> Result<(), String> {
         check_account_binding(&self.session, &self.account)
     }
+}
+
+fn protobuf_post(uri: &str, authorization: &str, client_token: &str) -> http::request::Builder {
+    Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", "application/x-protobuf")
+        .header("accept", "application/x-protobuf")
+        .header("authorization", authorization)
+        .header("client-token", client_token)
+}
+
+fn build_batched_request(entity_uri: &str, kind: ExtensionKind) -> Result<Vec<u8>, String> {
+    BatchedEntityRequest {
+        entity_request: vec![EntityRequest {
+            entity_uri: entity_uri.to_owned(),
+            query: vec![ExtensionQuery { extension_kind: EnumOrUnknown::new(kind), ..Default::default() }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+        .write_to_bytes()
+        .map_err(|_| "Spotify listening audio identity request encoding failed".to_owned())
 }
 
 fn check_account_binding(session: &Session, account: &str) -> Result<(), String> {
@@ -318,7 +289,6 @@ fn validate_report(report: &PlaybackReport) -> Result<(), String> {
     Ok(())
 }
 
-/// Small schema-specific encoders follow collection.rs's wire-stream convention.
 fn wire(encode: impl FnOnce(&mut CodedOutputStream<'_>) -> protobuf::Result<()>) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     {
@@ -330,10 +300,7 @@ fn wire(encode: impl FnOnce(&mut CodedOutputStream<'_>) -> protobuf::Result<()>)
 }
 
 fn stream_message(
-    report: &PlaybackReport,
-    audio_id: &[u8],
-    app_session_id: &[u8; 16],
-    is_premium: bool,
+    report: &PlaybackReport, audio_id: &[u8], app_session_id: &[u8; 16], is_premium: bool,
 ) -> Result<Vec<u8>, String> {
     let start = timestamp(report.started_at)?;
     let end = timestamp(report.ended_at)?;
@@ -342,8 +309,6 @@ fn stream_message(
     let content_uri = report.uri.to_string();
     wire(|out| {
         out.write_bytes(1, Uuid::new_v4().as_bytes())?;
-        // Each report is an independent, locally controlled audio playback.
-        // Reference no-parent/no-video sentinels are explicit, not invented IDs.
         out.write_bytes(2, &[0; 16])?;
         out.write_string(3, "")?;
         out.write_bytes(4, &report.file_id.0)?;
@@ -355,33 +320,21 @@ fn stream_message(
         out.write_int64(13, start)?;
         out.write_int32(14, played)?;
         out.write_int32(15, nominal)?;
-        // One file feeds native output; WSOLA's internal sample overlap is not
-        // overlapping media, video, fullscreen video or external playback.
         out.write_int32(16, 0)?;
         out.write_int32(17, 0)?;
         out.write_int32(19, 0)?;
         out.write_bool(20, false)?;
         out.write_bool(21, report.shuffle)?;
         out.write_string(22, audio_format_name(report.audio_format))?;
-        // Local/search queues have no authoritative Spotify container. Do not
-        // attribute their plays to an invented playlist, album, or track context.
-        if let Some(context) = &report.context_uri {
-            out.write_string(23, context)?;
-        }
+        if let Some(context) = &report.context_uri { out.write_string(23, context)?; }
         out.write_string(28, if report.context_uri.is_some() { "context" } else { "unknown" })?;
         out.write_string(24, &content_uri)?;
         out.write_string(25, "")?;
-        // These describe this client, not an account-wide Spotify setting:
-        // it has no offline-download/private-session mode. Opt-out suppresses
-        // the whole event; transient audio cache hits are not offline downloads.
         out.write_bool(26, false)?;
         out.write_bool(27, false)?;
         out.write_string(29, "unknown")?;
-        // This renderer applies no streaming-rule policy and has no social or
-        // remote Connect playback. Reports originate in an authenticated session.
         out.write_string(32, "none")?;
         out.write_int64(37, REPORTING_CORE_VERSION)?;
-        // Receiver compatibility labels; source_start/end still identify us.
         out.write_string(38, "full")?;
         out.write_bool(39, is_premium)?;
         out.write_int32(40, 0)?;
@@ -390,8 +343,6 @@ fn stream_message(
         out.write_string(44, "local")?;
         out.write_string(45, "boombox")?;
         out.write_int32(46, 0)?;
-        // The counters already exclude discarded/cut samples. No further
-        // trimming may be subtracted from this measured listening time.
         out.write_int32(50, 0)?;
         out.write_int32(51, 0)?;
         out.write_bytes(53, Uuid::new_v4().as_bytes())?;
@@ -399,7 +350,7 @@ fn stream_message(
         out.write_bool(55, report.repeat_context)?;
         out.write_int64(56, end)?;
         out.write_string(59, &hex::encode(app_session_id))?;
-        // RawCoreStream's bytes field carries ASCII hex, unlike media_id.
+        // RawCoreStream field 63 carries ASCII hex (unlike raw bytes in field 4).
         out.write_bytes(63, hex::encode(audio_id).as_bytes())?;
         out.write_int32(67, 0)?;
         out.write_string(69, "boombox")?;
@@ -419,9 +370,8 @@ fn audio_format_name(format: AudioFileFormat) -> &'static str {
         OGG_VORBIS_320 => "Vorbis 320 kbps",
         MP3_256 => "MP3 256 kbps",
         MP3_320 => "MP3 320 kbps",
-        MP3_160 => "MP3 160 kbps",
+        MP3_160 | MP3_160_ENC => "MP3 160 kbps",
         MP3_96 => "MP3 96 kbps",
-        MP3_160_ENC => "MP3 160 kbps",
         AAC_24 => "AAC 24 kbps",
         AAC_48 => "AAC 48 kbps",
         AAC_160 => "AAC 160 kbps",
@@ -517,8 +467,6 @@ fn parse_metadata<M: Message>(payload: &[u8]) -> Result<M, String> {
     }
     let parse = || -> protobuf::Result<M> {
         let mut input = CodedInputStream::from_bytes(payload);
-        // from_bytes alone has no logical limit. Enforce the actual slice size
-        // before a malicious length prefix can trigger a larger allocation.
         input.push_limit(payload.len() as u64)?;
         M::parse_from(&mut input)
     };
@@ -530,16 +478,12 @@ fn parse_audio_identity_response(payload: &[u8], report: &PlaybackReport) -> Res
     let uri = report.uri.to_string();
     let mut matching = None;
     for array in &response.extended_metadata {
-        if array.extension_kind.enum_value() != Ok(ExtensionKind::AUDIO_FILES) {
-            continue;
-        }
+        if array.extension_kind.enum_value() != Ok(ExtensionKind::AUDIO_FILES) { continue; }
         if !matches!(array.header.provider_error_status, 0 | 200) {
             return Err("Spotify audio identity provider rejected lookup".to_owned());
         }
         for entry in &array.extension_data {
-            if entry.entity_uri != uri {
-                continue;
-            }
+            if entry.entity_uri != uri { continue; }
             if matching.is_some() {
                 return Err("Spotify audio identity response contains duplicate entities".to_owned());
             }
@@ -565,9 +509,7 @@ fn parse_audio_id(payload: &[u8], report: &PlaybackReport) -> Result<Vec<u8>, St
         let mut matches = false;
         while let Some(tag) = input.read_raw_tag_or_eof()? {
             match tag {
-                // AUDIO_FILES entries wrap metadata.AudioFile in field one;
-                // sibling fields include bitrate. The pinned protocol crate
-                // provides the inner message, but not this extension wrapper.
+                // AUDIO_FILES entries wrap metadata.AudioFile in field 1.
                 10 => {
                     let length = input.read_raw_varint64()?;
                     let previous_limit = input.push_limit(length)?;
@@ -595,8 +537,6 @@ fn parse_audio_id(payload: &[u8], report: &PlaybackReport) -> Result<Vec<u8>, St
     if audio_id.is_empty() {
         return Err("Spotify audio metadata has no audio identity".to_owned());
     }
-    // audio_id belongs to the entity, not an arbitrary format in its file list.
-    // Confirm that this entity actually owns the file/format rendered natively.
     if !matches {
         return Err("Spotify audio identity metadata does not match the rendered file".to_owned());
     }
@@ -641,21 +581,12 @@ struct Failure {
 }
 
 impl Failure {
-    fn permanent(message: impl Into<String>) -> Self {
-        Self { message: message.into(), transient: false }
-    }
-
-    fn transient(message: impl Into<String>) -> Self {
-        Self { message: message.into(), transient: true }
-    }
+    fn permanent(message: impl Into<String>) -> Self { Self { message: message.into(), transient: false } }
+    fn transient(message: impl Into<String>) -> Self { Self { message: message.into(), transient: true } }
 }
 
 fn safe_transport_error(operation: &str, error: &librespot_core::Error) -> Failure {
-    use librespot_core::http_client::HttpClientError;
-    let status = match error.error.downcast_ref::<HttpClientError>() {
-        Some(HttpClientError::StatusCode(status)) => Some(status.as_u16()),
-        _ => None,
-    };
+    let status = crate::browse::http_status_of(error);
     let transient = match status {
         Some(status) => status == 408 || status == 429 || (500..=599).contains(&status),
         None => matches!(error.kind, ErrorKind::Unavailable | ErrorKind::DeadlineExceeded | ErrorKind::Aborted | ErrorKind::DataLoss),
@@ -669,8 +600,7 @@ fn safe_transport_error(operation: &str, error: &librespot_core::Error) -> Failu
     }
 }
 
-/// HTTP 200 can contain multiple event errors. Any permanent error wins over
-/// transient ones, and malformed/out-of-batch errors must never count as success.
+/// Checks a receiver HTTP 200 body for per-event errors; permanent errors win over transient ones.
 fn check_response(payload: &[u8]) -> Result<(), Failure> {
     if payload.len() > RESPONSE_LIMIT {
         return Err(Failure::permanent("Spotify listening response exceeds size limit"));
@@ -697,8 +627,6 @@ fn check_response(payload: &[u8]) -> Result<(), Failure> {
             }
             input.pop_limit(limit);
             let retryable = index == 0 && transient;
-            // Keep a representative permanent error over a transient one.
-            // Never allocate one diagnostic per server-supplied error.
             if rejection.is_none() || !retryable {
                 rejection = Some((index, retryable, reason));
             }
@@ -744,6 +672,20 @@ where
 mod tests {
     use super::*;
 
+    fn session(user: &str) -> Session {
+        let s = Session::new(Default::default(), None);
+        if !user.is_empty() { s.set_username(user); }
+        s
+    }
+
+    async fn assert_pending<F: Future + Unpin>(fut: &mut F, msg: &str) {
+        tokio::select! {
+            biased;
+            _ = fut => panic!("{msg}"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+
     fn report() -> PlaybackReport {
         PlaybackReport {
             uri: SpotifyUri::from_uri("spotify:track:72AZ3V52rs9NfgMNhALxln").unwrap(),
@@ -760,45 +702,6 @@ mod tests {
             repeat_track: false,
             repeat_context: true,
         }
-    }
-
-
-    #[test]
-    fn invalid_media_reasons_timestamps_and_duration_overflow_are_rejected() {
-        let mut value = report();
-        value.uri = SpotifyUri::from_uri("spotify:album:72AZ3V52rs9NfgMNhALxln").unwrap();
-        assert!(validate_report(&value).is_err());
-        let mut value = report();
-        value.file_id = FileId([0; 20]);
-        assert!(validate_report(&value).is_err());
-        let mut value = report();
-        value.reason_start = "unknown";
-        assert!(validate_report(&value).is_err());
-        let mut value = report();
-        value.ended_at = value.started_at - Duration::from_millis(1);
-        assert!(validate_report(&value).is_err());
-        let mut value = report();
-        value.started_at = UNIX_EPOCH - Duration::from_millis(1);
-        assert!(validate_report(&value).is_err());
-        for nominal in [false, true] {
-            let mut value = report();
-            let duration = Duration::from_millis(i32::MAX as u64 + 1);
-            if nominal { value.nominal_played = duration; } else { value.played = duration; }
-            assert!(validate_report(&value).is_err());
-        }
-        assert_eq!(milliseconds(Duration::from_millis(i32::MAX as u64)).unwrap(), i32::MAX);
-    }
-
-    #[test]
-    fn audio_identity_requires_well_formed_nonempty_extension_field_four() {
-        let value = report();
-        assert!(parse_audio_id(&[], &value).is_err());
-        assert!(parse_audio_id(&[34, 0], &value).is_err());
-        assert!(parse_audio_id(&[34, 16, 1], &value).is_err());
-        // An unrelated file message must not become an audio identity.
-        assert!(parse_audio_id(&[10, 2, 8, 1], &value).is_err());
-        let bytes = audio_metadata(&[(value.file_id, 2)]);
-        assert_eq!(parse_audio_id(&bytes, &value).unwrap(), vec![0xab; 16]);
     }
 
     fn audio_metadata(files: &[(FileId, i32)]) -> Vec<u8> {
@@ -832,47 +735,68 @@ mod tests {
     }
 
     #[test]
-    fn audio_identity_requires_the_actual_file_and_format_not_just_an_entity_audio_id() {
+    fn invalid_media_reasons_timestamps_and_duration_overflow_are_rejected() {
+        let mut value = report();
+        value.uri = SpotifyUri::from_uri("spotify:album:72AZ3V52rs9NfgMNhALxln").unwrap();
+        assert!(validate_report(&value).is_err());
+        let mut value = report();
+        value.file_id = FileId([0; 20]);
+        assert!(validate_report(&value).is_err());
+        let mut value = report();
+        value.reason_start = "unknown";
+        assert!(validate_report(&value).is_err());
+        let mut value = report();
+        value.ended_at = value.started_at - Duration::from_millis(1);
+        assert!(validate_report(&value).is_err());
+        let mut value = report();
+        value.started_at = UNIX_EPOCH - Duration::from_millis(1);
+        assert!(validate_report(&value).is_err());
+        for nominal in [false, true] {
+            let mut value = report();
+            let duration = Duration::from_millis(i32::MAX as u64 + 1);
+            if nominal { value.nominal_played = duration; } else { value.played = duration; }
+            assert!(validate_report(&value).is_err());
+        }
+        assert_eq!(milliseconds(Duration::from_millis(i32::MAX as u64)).unwrap(), i32::MAX);
+    }
+
+    #[test]
+    fn audio_identity_validation_matching_and_bounds() {
         let value = report();
+        for bad in [&[][..], &[34, 0], &[34, 16, 1], &[10, 2, 8, 1]] {
+            assert!(parse_audio_id(bad, &value).is_err());
+        }
+        assert_eq!(parse_audio_id(&audio_metadata(&[(value.file_id, 2)]), &value).unwrap(), vec![0xab; 16]);
         assert!(parse_audio_id(&audio_metadata(&[(FileId([0x18; 20]), 2)]), &value).is_err());
         assert!(parse_audio_id(&audio_metadata(&[(value.file_id, 1)]), &value).is_err());
         assert!(parse_audio_id(&audio_metadata(&[(value.file_id, 999)]), &value).is_err());
-        // Several formats are normal; the selected file need not be first.
+
         let bytes = audio_metadata(&[(FileId([0x18; 20]), 1), (value.file_id, 2)]);
         assert_eq!(parse_audio_id(&bytes, &value).unwrap(), vec![0xab; 16]);
         let mut episode = report();
         episode.uri = SpotifyUri::from_uri("spotify:episode:72AZ3V52rs9NfgMNhALxln").unwrap();
         assert_eq!(parse_audio_id(&bytes, &episode).unwrap(), vec![0xab; 16]);
-        // Unknown numeric enum values used by metadata still map through the
-        // existing format conversion, rather than being mislabeled as Vorbis.
         episode.audio_format = AudioFileFormat::AAC_160;
         assert_eq!(parse_audio_id(&audio_metadata(&[(episode.file_id, 10)]), &episode).unwrap(), vec![0xab; 16]);
-    }
 
-    #[test]
-    fn metadata_must_identify_the_requested_entity_and_successful_extension() {
-        let value = report();
         let original = metadata_response(&value);
         let parse = |response: &BatchedExtensionResponse| {
             parse_audio_identity_response(&response.write_to_bytes().unwrap(), &value)
         };
         assert_eq!(parse(&original).unwrap(), vec![0xab; 16]);
         let mut wrong_entity = original.clone();
-        wrong_entity.extended_metadata[0].extension_data[0].entity_uri =
-            "spotify:track:0000000000000000000000".to_owned();
+        wrong_entity.extended_metadata[0].extension_data[0].entity_uri = "spotify:track:0000000000000000000000".to_owned();
         assert!(parse(&wrong_entity).is_err());
         let mut wrong_kind = original.clone();
         wrong_kind.extended_metadata[0].extension_kind = EnumOrUnknown::new(ExtensionKind::TRACK_V4);
         assert!(parse(&wrong_kind).is_err());
         for status in [0, 401, 403, 404, 429, 500] {
             let mut response = original.clone();
-            response.extended_metadata[0].extension_data[0].header
-                .mut_or_insert_default().status_code = status;
-            assert!(parse(&response).is_err(), "metadata status {status} is not success");
+            response.extended_metadata[0].extension_data[0].header.mut_or_insert_default().status_code = status;
+            assert!(parse(&response).is_err());
         }
         let mut provider_error = original.clone();
-        provider_error.extended_metadata[0].header
-            .mut_or_insert_default().provider_error_status = 500;
+        provider_error.extended_metadata[0].header.mut_or_insert_default().provider_error_status = 500;
         assert!(parse(&provider_error).is_err());
         let mut duplicate = original.clone();
         duplicate.extended_metadata.push(original.extended_metadata[0].clone());
@@ -880,25 +804,15 @@ mod tests {
         let mut missing = original.clone();
         missing.extended_metadata[0].extension_data[0].extension_data.clear();
         assert!(parse(&missing).is_err());
-        // Unrelated trailing entries must not replace the requested entity.
         let mut response = original;
         response.extended_metadata.extend(wrong_entity.extended_metadata);
         assert_eq!(parse(&response).unwrap(), vec![0xab; 16]);
-    }
 
-    #[test]
-    fn oversized_and_truncated_metadata_fail_without_exposing_remote_contents() {
-        let value = report();
-        for payload in [
-            vec![0; METADATA_LIMIT + 1],
-            vec![34, 0xff, 0xff, 0xff, 0xff, 0x0f],
-            vec![34, 1],
-        ] {
+        for payload in [vec![0; METADATA_LIMIT + 1], vec![34, 0xff, 0xff, 0xff, 0xff, 0x0f], vec![34, 1]] {
             assert!(parse_audio_id(&payload, &value).is_err());
             assert!(parse_audio_identity_response(&payload, &value).is_err());
         }
-        let error = parse_audio_id(b"private server body", &value).unwrap_err();
-        assert!(!error.contains("private server body"));
+        assert!(!parse_audio_id(b"private server body", &value).unwrap_err().contains("private server body"));
     }
 
     #[tokio::test]
@@ -906,55 +820,51 @@ mod tests {
         use http_body_util::Full;
         let bytes = Bytes::from(vec![0; RESPONSE_LIMIT]);
         assert_eq!(collect_bounded(Full::new(bytes.clone()), RESPONSE_LIMIT).await.unwrap(), bytes);
-        let error = collect_bounded(Full::new(Bytes::from(vec![0; RESPONSE_LIMIT + 1])), RESPONSE_LIMIT)
-            .await.unwrap_err();
-        assert!(!error.transient);
+        assert!(!collect_bounded(Full::new(Bytes::from(vec![0; RESPONSE_LIMIT + 1])), RESPONSE_LIMIT).await.unwrap_err().transient);
         assert!(collect_bounded(Full::new(Bytes::from_static(b"metadata")), 0).await.is_err());
     }
 
     #[test]
-    fn rejection_diagnostics_stay_bounded_and_permanent_errors_win_in_either_order() {
-        let transient = [10, 4, 16, 1, 24, 2];
-        let permanent = [10, 2, 24, 3];
-        for errors in [
-            [transient.as_slice(), permanent.as_slice()].concat(),
-            [permanent.as_slice(), transient.as_slice()].concat(),
-        ] {
-            let error = check_response(&errors).unwrap_err();
-            assert!(!error.transient);
-            assert!(error.message.contains("reason 3"));
-        }
-        let errors = transient.repeat(RESPONSE_LIMIT / transient.len());
-        let error = check_response(&errors).unwrap_err();
-        assert!(error.transient);
-        assert!(error.message.len() < 128);
-        for errors in [
-            vec![0; RESPONSE_LIMIT + 1],
-            vec![10, 0xff, 0xff, 0xff, 0xff, 0x0f],
-            vec![10, 3, 16, 1],
-        ] {
-            assert!(!check_response(&errors).unwrap_err().transient);
-        }
-    }
-
-
-    #[test]
-    fn http_success_does_not_hide_event_errors_or_malformed_responses() {
+    fn response_checking_and_transport_error_classification() {
         assert!(check_response(&[]).is_ok());
         let error = check_response(&[10, 2, 24, 2]).unwrap_err();
-        assert!(!error.transient);
-        assert!(error.message.contains("index 0, reason 2"));
+        assert!(!error.transient && error.message.contains("index 0, reason 2"));
         assert!(check_response(&[10, 4, 16, 1, 24, 2]).unwrap_err().transient);
-        assert!(!check_response(&[10, 1, 24]).unwrap_err().transient);
-        assert!(!check_response(&[10, 4, 8, 1, 16, 1]).unwrap_err().transient);
-        assert!(!check_response(&[10, 2, 16, 1, 10, 2, 24, 2]).unwrap_err().transient);
+        for permanent in [&[10, 1, 24][..], &[10, 4, 8, 1, 16, 1], &[10, 2, 16, 1, 10, 2, 24, 2]] {
+            assert!(!check_response(permanent).unwrap_err().transient);
+        }
+
+        let transient = [10, 4, 16, 1, 24, 2];
+        let permanent = [10, 2, 24, 3];
+        for errors in [[transient.as_slice(), permanent.as_slice()].concat(), [permanent.as_slice(), transient.as_slice()].concat()] {
+            let err = check_response(&errors).unwrap_err();
+            assert!(!err.transient && err.message.contains("reason 3"));
+        }
+        let repeated = check_response(&transient.repeat(RESPONSE_LIMIT / transient.len())).unwrap_err();
+        assert!(repeated.transient && repeated.message.len() < 128);
+        for malformed in [vec![0; RESPONSE_LIMIT + 1], vec![10, 0xff, 0xff, 0xff, 0xff, 0x0f], vec![10, 3, 16, 1]] {
+            assert!(!check_response(&malformed).unwrap_err().transient);
+        }
+
+        use librespot_core::http_client::HttpClientError;
+        for (status, is_transient) in [(400, false), (401, false), (403, false), (408, true), (429, true), (500, true), (502, true), (503, true)] {
+            let error = HttpClientError::StatusCode(http::StatusCode::from_u16(status).unwrap()).into();
+            assert_eq!(safe_transport_error("HTTP", &error).transient, is_transient);
+        }
+        for error in [
+            librespot_core::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            librespot_core::Error::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+        ] {
+            assert!(safe_transport_error("HTTP", &error).transient);
+        }
+        let failure = safe_transport_error("HTTP", &librespot_core::Error::unavailable("private token must not appear"));
+        assert!(failure.transient && !failure.message.contains("private token"));
     }
 
     #[tokio::test]
-    async fn transient_network_and_event_errors_retry_identical_compressed_bytes() {
+    async fn retries_preserve_bytes_and_stop_on_permanent_or_exhausted_errors() {
         let body = gzip(b"one immutable serialized event").unwrap();
-        let mut attempts = 0;
-        let mut retry_attempts = 0;
+        let (mut attempts, mut retry_attempts) = (0, 0);
         publish_with_retry(body.clone(), Duration::ZERO, &mut retry_attempts, |sent| {
             attempts += 1;
             assert_eq!(sent, body);
@@ -965,13 +875,9 @@ mod tests {
             })
         }).await.unwrap();
         assert_eq!(attempts, 3);
-    }
 
-    #[tokio::test]
-    async fn retries_are_bounded_and_permanent_errors_stop_immediately() {
         for transient in [false, true] {
-            let mut attempts = 0;
-            let mut retry_attempts = 0;
+            let (mut attempts, mut retry_attempts) = (0, 0);
             let result = publish_with_retry(Bytes::from_static(b"event"), Duration::ZERO, &mut retry_attempts, |_| {
                 attempts += 1;
                 std::future::ready(Err(Failure { message: "rejected".into(), transient }))
@@ -979,73 +885,33 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(attempts, if transient { ATTEMPTS } else { 1 });
         }
-        let mut attempts = 0;
-        let mut retry_attempts = 0;
+        let (mut attempts, mut retry_attempts) = (0, 0);
         let result = publish_with_retry(Bytes::from_static(b"event"), Duration::ZERO, &mut retry_attempts, |_| {
             attempts += 1;
             std::future::ready(Ok(Bytes::from_static(&[10, 2, 24, 2])))
         }).await;
-        assert!(result.is_err());
-        assert_eq!(attempts, 1);
+        assert!(result.is_err() && attempts == 1);
     }
 
     #[tokio::test]
-    async fn empty_audio_is_not_sent_and_unauthenticated_audio_fails_before_transport() {
-        let mut reporter = SpotifyReporter::new(Session::new(Default::default(), None));
+    async fn account_binding_and_same_account_ap_handover() {
+        let mut reporter = SpotifyReporter::new(session(""));
         let (_updates, mut sessions) = watch::channel(reporter.session.clone());
         let mut value = report();
         value.played = Duration::ZERO;
         value.nominal_played = Duration::ZERO;
         reporter.report(&value, &mut sessions).await.unwrap();
         value.played = Duration::from_millis(1);
-        let error = reporter.report(&value, &mut sessions).await.unwrap_err();
-        assert!(error.contains("unauthenticated"));
+        assert!(reporter.report(&value, &mut sessions).await.unwrap_err().contains("unauthenticated"));
         assert_eq!(reporter.sequence, 0);
-    }
 
-    #[tokio::test]
-    async fn authentication_refresh_cannot_rebind_an_event_stream_to_another_account() {
-        let original = Session::new(Default::default(), None);
-        original.set_username("listener");
-        let mut reporter = SpotifyReporter::new(original);
-        let replacement = Session::new(Default::default(), None);
-        replacement.set_username("listener");
-        reporter.update_session(replacement).unwrap();
-        let other = Session::new(Default::default(), None);
-        other.set_username("another-listener");
-        assert!(reporter.update_session(other).is_err());
-        assert_eq!(reporter.session.username(), "listener");
-        assert!(reporter.update_session(Session::new(Default::default(), None)).is_err());
-        assert_eq!(reporter.session.username(), "listener");
-    }
-
-    #[test]
-    fn transient_status_classification_does_not_retry_auth_or_leak_nested_errors() {
-        use librespot_core::http_client::HttpClientError;
-        for (status, transient) in [
-            (400, false), (401, false), (403, false), (408, true),
-            (429, true), (500, true), (502, true), (503, true),
-        ] {
-            let error = HttpClientError::StatusCode(http::StatusCode::from_u16(status).unwrap()).into();
-            assert_eq!(safe_transport_error("HTTP", &error).transient, transient);
-        }
-        for error in [
-            librespot_core::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
-            librespot_core::Error::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
-        ] {
-            assert!(safe_transport_error("HTTP", &error).transient);
-        }
-        let error = librespot_core::Error::unavailable("private token must not appear");
-        let failure = safe_transport_error("HTTP", &error);
-        assert!(failure.transient);
-        assert!(!failure.message.contains("private token"));
-    }
-
-    #[tokio::test]
-    async fn same_account_ap_handover_waits_for_replacement_and_preserves_event_identity() {
-        let original = Session::new(Default::default(), None);
-        original.set_username("listener");
+        let original = session("listener");
         let mut reporter = SpotifyReporter::new(original.clone());
+        reporter.update_session(session("listener")).unwrap();
+        assert!(reporter.update_session(session("another-listener")).is_err());
+        assert!(reporter.update_session(session("")).is_err());
+        assert_eq!(reporter.session.username(), "listener");
+
         reporter.sequence = 41;
         let identities = (reporter.app_session_id, reporter.sequence_id);
         let (updates, mut sessions) = watch::channel(original.clone());
@@ -1056,25 +922,66 @@ mod tests {
         original.shutdown();
         let value = report();
         let mut pending = Box::pin(reporter.report(&value, &mut sessions));
-        tokio::select! {
-            biased;
-            _ = pending.as_mut() => panic!("handover must wait for its replacement"),
-            _ = std::future::ready(()) => {}
-        }
-        let replacement = Session::new(Default::default(), None);
-        replacement.set_username("listener");
-        updates.send_replace(replacement);
-        // The replacement has no stored credential. Reaching its auth failure,
-        // rather than losing the report at AP shutdown, proves the handover.
+        assert_pending(&mut pending, "handover must wait for its replacement").await;
+        updates.send_replace(session("listener"));
         assert!(pending.await.unwrap_err().contains("authentication"));
         assert_eq!((reporter.app_session_id, reporter.sequence_id), identities);
         assert_eq!(reporter.sequence, 41);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn cancelling_a_backoff_prevents_later_network_attempts() {
-        let mut attempts = 0;
+    #[tokio::test]
+    async fn cancellation_and_account_change_abort_pending_waits_and_keep_retry_budget() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        struct WaitGuard(Arc<AtomicBool>);
+        impl Drop for WaitGuard {
+            fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
         let mut retry_attempts = 0;
+        let mut pending = Box::pin(publish_with_retry(
+            Bytes::from_static(b"event"), Duration::ZERO, &mut retry_attempts, |_| {
+                let guard = WaitGuard(dropped.clone());
+                async move { let _guard = guard; std::future::pending::<Result<Bytes, Failure>>().await }
+            },
+        ));
+        assert_pending(&mut pending, "publish should wait").await;
+        assert!(!dropped.load(Ordering::Relaxed));
+        drop(pending);
+        assert!(dropped.load(Ordering::Relaxed));
+
+        let s = session("listener");
+        s.shutdown();
+        let (updates, mut sessions) = watch::channel(s.clone());
+        let mut reporter = SpotifyReporter::new(s);
+        let value = report();
+        let mut pending = Box::pin(reporter.report(&value, &mut sessions));
+        assert_pending(&mut pending, "handover must wait").await;
+        updates.send_replace(session("another-listener"));
+        assert!(pending.await.unwrap_err().contains("account"));
+        assert_eq!((reporter.account.as_str(), reporter.sequence), ("listener", 0));
+
+        let body = gzip(b"immutable event across authentication handover").unwrap();
+        let mut attempts = 0;
+        let mut pending = Box::pin(publish_with_retry(body.clone(), Duration::ZERO, &mut attempts, |sent| {
+            assert_eq!(sent, body);
+            std::future::pending::<Result<Bytes, Failure>>()
+        }));
+        assert_pending(&mut pending, "HTTP attempt must wait").await;
+        drop(pending);
+        assert_eq!(attempts, 1);
+        let mut resumed = 0;
+        let error = publish_with_retry(body.clone(), Duration::ZERO, &mut attempts, |sent| {
+            resumed += 1;
+            assert_eq!(sent, body);
+            std::future::ready(Err(Failure::transient("temporary")))
+        }).await.unwrap_err();
+        assert_eq!((resumed, attempts), (ATTEMPTS - 1, ATTEMPTS));
+        assert!(error.contains("3 attempt(s)"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backoff_cancel_and_missing_replacement_respect_deadlines() {
+        let (mut attempts, mut retry_attempts) = (0, 0);
         let result = tokio::time::timeout(
             Duration::from_secs(1),
             publish_with_retry(Bytes::from_static(b"event"), Duration::from_secs(60), &mut retry_attempts, |_| {
@@ -1085,98 +992,13 @@ mod tests {
         assert!(result.is_err());
         tokio::time::sleep(Duration::from_secs(120)).await;
         assert_eq!(attempts, 1);
-    }
 
-    #[tokio::test]
-    async fn cancelling_an_inflight_publish_drops_its_wait_without_detached_work() {
-        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
-        struct WaitGuard(Arc<AtomicBool>);
-        impl Drop for WaitGuard {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
-            }
-        }
-        let dropped = Arc::new(AtomicBool::new(false));
-        let mut retry_attempts = 0;
-        let mut pending = Box::pin(publish_with_retry(
-            Bytes::from_static(b"event"), Duration::ZERO, &mut retry_attempts, |_| {
-                let guard = WaitGuard(dropped.clone());
-                async move {
-                    let _guard = guard;
-                    std::future::pending::<Result<Bytes, Failure>>().await
-                }
-            },
-        ));
-        tokio::select! {
-            biased;
-            _ = pending.as_mut() => panic!("publish should wait"),
-            _ = std::future::ready(()) => {}
-        }
-        assert!(!dropped.load(Ordering::Relaxed));
-        drop(pending);
-        assert!(dropped.load(Ordering::Relaxed));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn missing_ap_replacement_is_bounded_by_the_original_report_deadline() {
-        let session = Session::new(Default::default(), None);
-        session.set_username("listener");
-        session.shutdown();
-        let (_updates, mut sessions) = watch::channel(session.clone());
-        let mut reporter = SpotifyReporter::new(session);
+        let s = session("listener");
+        s.shutdown();
+        let (_updates, mut sessions) = watch::channel(s.clone());
+        let mut reporter = SpotifyReporter::new(s);
         let started = tokio::time::Instant::now();
         assert!(reporter.report(&report(), &mut sessions).await.unwrap_err().contains("deadline"));
-        assert_eq!(started.elapsed(), REPORT_TIMEOUT);
-        assert_eq!(reporter.sequence, 0);
-    }
-
-    #[tokio::test]
-    async fn changed_account_interrupts_a_pending_handover_without_rebinding() {
-        let session = Session::new(Default::default(), None);
-        session.set_username("listener");
-        session.shutdown();
-        let (updates, mut sessions) = watch::channel(session.clone());
-        let mut reporter = SpotifyReporter::new(session);
-        let value = report();
-        let mut pending = Box::pin(reporter.report(&value, &mut sessions));
-        tokio::select! {
-            biased;
-            _ = pending.as_mut() => panic!("handover must wait"),
-            _ = std::future::ready(()) => {}
-        }
-        let other = Session::new(Default::default(), None);
-        other.set_username("another-listener");
-        updates.send_replace(other);
-        assert!(pending.await.unwrap_err().contains("account"));
-        assert_eq!(reporter.account, "listener");
-        assert_eq!(reporter.sequence, 0);
-    }
-
-    #[tokio::test]
-    async fn interrupted_http_attempt_keeps_immutable_bytes_and_the_total_retry_budget() {
-        let body = gzip(b"immutable event across authentication handover").unwrap();
-        let mut attempts = 0;
-        let mut pending = Box::pin(publish_with_retry(
-            body.clone(), Duration::ZERO, &mut attempts, |sent| {
-                assert_eq!(sent, body);
-                std::future::pending::<Result<Bytes, Failure>>()
-            },
-        ));
-        tokio::select! {
-            biased;
-            _ = pending.as_mut() => panic!("HTTP attempt must wait"),
-            _ = std::future::ready(()) => {}
-        }
-        drop(pending);
-        assert_eq!(attempts, 1);
-        let mut resumed = 0;
-        let error = publish_with_retry(body.clone(), Duration::ZERO, &mut attempts, |sent| {
-            resumed += 1;
-            assert_eq!(sent, body);
-            std::future::ready(Err(Failure::transient("temporary")))
-        }).await.unwrap_err();
-        assert_eq!(resumed, ATTEMPTS - 1);
-        assert_eq!(attempts, ATTEMPTS);
-        assert!(error.contains("3 attempt(s)"));
+        assert_eq!((started.elapsed(), reporter.sequence), (REPORT_TIMEOUT, 0));
     }
 }

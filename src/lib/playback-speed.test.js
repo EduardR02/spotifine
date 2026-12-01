@@ -1,18 +1,18 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { installStateStub, installTauriMock } from "./test-tauri-mock.js";
 
-globalThis.$state = Object.assign((value) => value, { raw: (value) => value });
-const requests = [];
-globalThis.window = {
-  __TAURI_INTERNALS__: {
-    invoke: (command, args) => new Promise((resolve, reject) => requests.push({ command, args, resolve, reject })),
-  },
-};
+installStateStub();
 const { api, applyPlayback, playback, positionMs } = await import("./state.svelte.js");
+let mock, requests;
 
+beforeEach(() => {
+  mock = installTauriMock();
+  requests = mock.requests;
+});
 afterEach(() => {
-  requests.length = 0;
   playback.playback_speed = 1;
   applyPlayback({ playing: false, audible_playback_speed: 1 });
+  mock.restore();
 });
 
 test("the supported speed endpoints and exact normal speed reach playback", async () => {

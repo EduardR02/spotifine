@@ -53,24 +53,6 @@ test("scrolling retains overlapping rows and requests only missing positions fro
   expect(view().rows.get(7)).toBe(retained);
 });
 
-test("live cache marks survive late rows, evictions and cache resets", async () => {
-  const { owner, arrive, view } = fixture();
-  owner.show([0, 2]);
-  owner.mark(new Set(["2"]), true);
-  await arrive(0);
-  expect(view().rows.get(2).track.cached).toBe(true);
-  owner.mark(null, false);
-  expect(view().rows.get(2).track.cached).toBe(false);
-  owner.show([80]);
-  owner.mark(new Set(["0", "80"]), true);
-  owner.mark(new Set(["0"]), false);
-  await arrive(1);
-  expect(view().rows.get(80).track.cached).toBe(true);
-  owner.show([0, 2]);
-  await arrive(2, true);
-  expect([...view().rows.values()].map((e) => e.track.cached)).toEqual([false, false]);
-});
-
 test("a stale failure does not poison the new viewport; retry keeps successful overlap", async () => {
   const { owner, requests, arrive, view } = fixture();
   owner.show([0]);

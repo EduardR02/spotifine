@@ -14,7 +14,7 @@ use souvlaki::{
     SeekDirection,
 };
 
-use crate::engine_client::EngineClient;
+use crate::engine_host::EngineHost;
 use crate::log;
 use crate::types::PlaybackState;
 use crate::playback_router::{Action, PlaybackRouter};
@@ -187,12 +187,12 @@ fn publish_windows_metadata(
 
 /// Attaches system media controls. Failures are warnings, never fatal: a
 /// player without media keys still plays.
-pub fn init(app: AppHandle, client: Arc<EngineClient>, hwnd: Option<usize>) {
+pub fn init(app: AppHandle, host: Arc<EngineHost>, hwnd: Option<usize>) {
     let (sender, receiver) = channel::<Update>();
 
     let result = std::thread::Builder::new()
         .name("media-controls".to_owned())
-        .spawn(move || run_controls(app, client, hwnd, sender, receiver));
+        .spawn(move || run_controls(app, host, hwnd, sender, receiver));
     if let Err(error) = result {
         log::warn(&format!("could not start the media-key thread: {error}"));
     }
@@ -200,7 +200,7 @@ pub fn init(app: AppHandle, client: Arc<EngineClient>, hwnd: Option<usize>) {
 
 fn run_controls(
     app: AppHandle,
-    client: Arc<EngineClient>,
+    host: Arc<EngineHost>,
     hwnd: Option<usize>,
     sender: Sender<Update>,
     receiver: std::sync::mpsc::Receiver<Update>,
@@ -242,7 +242,7 @@ fn run_controls(
     log::info("media keys registered (SMTC)");
     let current = app.try_state::<Arc<PlaybackRouter>>()
         .and_then(|router| router.snapshot())
-        .or_else(|| client.current_state())
+        .or_else(|| host.current_state())
         .map(|state| update_for(&state));
 
     // Deduplicate the actual OS metadata tuple, not the URI: preview edits,
@@ -421,16 +421,7 @@ fn clear_windows_metadata(hwnd: usize) -> windows::core::Result<()> {
     let updater = windows_controls(hwnd)?.DisplayUpdater()?;
     updater.ClearAll()?;
     updater.Update()?;
-    // `ClearAll` also resets the playback type to `Unknown`, and an untyped
-    // updater refuses to hand out `MusicProperties` at all — every later track
-    // would fail to publish with ERROR_NOT_SUPPORTED, which is exactly what
-    // happened: the first engine state arrives before authentication finishes,
-    // carries no track, and poisoned the updater for the rest of the session.
-    // Souvlaki types the updater once when it attaches, so restoring the type
-    // it chose is what puts the updater back where the rest of this file
-    // assumes it is. Retyping after `Update` rather than before it keeps the
-    // published card empty; setting the type first would push a blank music
-    // item to Windows on the way past.
+    // `ClearAll` resets type to `Unknown` (breaking future `MusicProperties` calls); retype after `Update` so the card stays empty.
     updater.SetType(MediaPlaybackType::Music)?;
     Ok(())
 }
@@ -470,15 +461,6 @@ fn update_for(state: &PlaybackState) -> Update {
 /// change (play, pause, seek, skip, rate) arrives as a full state.
 pub fn update_position(position_ms: u32) {
     POSITION_MS.store(position_ms as u64, Ordering::Relaxed);
-}
-
-/// Clears transport and metadata immediately while the engine is unavailable.
-pub fn update_disconnected() {
-    POSITION_MS.store(0, Ordering::Relaxed);
-    DURATION_MS.store(0, Ordering::Relaxed);
-    if let Some(sender) = UPDATES.get() {
-        let _ = sender.send(Update::Stopped);
-    }
 }
 
 fn track_duration(compiled_ms: u32, source_ms: u32) -> u32 {

@@ -1,7 +1,10 @@
 const WAVEFORM_IPC_MAGIC = 0x46574653; // "SFWF" little-endian
 const utf8Decoder = new TextDecoder();
 
-function decodeBinaryWaveform(input) {
+export function decodeTrackWaveform(input) {
+  if (!(input instanceof ArrayBuffer) && !ArrayBuffer.isView(input)) {
+    throw new Error("The waveform response was invalid.");
+  }
   const bytes = input instanceof ArrayBuffer
     ? new Uint8Array(input)
     : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
@@ -18,8 +21,7 @@ function decodeBinaryWaveform(input) {
   if (interval !== 1 || peaksOffset > bytes.byteLength) {
     throw new Error("The waveform response was invalid.");
   }
-  const expectedBytes = binCount * 4;
-  if (bytes.byteLength - peaksOffset !== expectedBytes) {
+  if (bytes.byteLength - peaksOffset !== binCount * 4) {
     throw new Error("The waveform payload was truncated.");
   }
   const trackId = utf8Decoder.decode(bytes.subarray(16, 16 + trackIdLen));
@@ -27,52 +29,10 @@ function decodeBinaryWaveform(input) {
   const peaks = (absoluteOffset & 1) === 0
     ? new Int16Array(bytes.buffer, absoluteOffset, binCount * 2)
     : new Int16Array(bytes.slice(peaksOffset).buffer);
-  return {
-    track_id: trackId,
-    duration_ms: duration,
-    interval_ms: interval,
-    bin_count: binCount,
-    peaks,
-  };
+  return { track_id: trackId, duration_ms: duration, interval_ms: interval, bin_count: binCount, peaks };
 }
 
-function decodePeaks(base64, binCount) {
-  // Older macOS WebViews have atob but not the native typed-array decoder.
-  const bytes = Uint8Array.fromBase64 ? Uint8Array.fromBase64(base64) : atob(base64);
-  if (bytes.length !== binCount * 4) throw new Error("The waveform payload was truncated.");
-  if (typeof bytes !== "string") {
-    // Both supported targets (Windows x64 and Apple Silicon) are little-endian.
-    return new Int16Array(bytes.buffer, bytes.byteOffset, binCount * 2);
-  }
-  const peaks = new Int16Array(binCount * 2);
-  for (let i = 0; i < peaks.length; i++) {
-    peaks[i] = bytes.charCodeAt(i * 2) | (bytes.charCodeAt(i * 2 + 1) << 8);
-  }
-  return peaks;
-}
-
-export function decodeTrackWaveform(payload) {
-  if (payload instanceof ArrayBuffer || ArrayBuffer.isView(payload)) {
-    return decodeBinaryWaveform(payload);
-  }
-  if (!payload || typeof payload !== "object") throw new Error("The waveform response was empty.");
-  const binCount = Number(payload.bin_count);
-  const interval = Number(payload.interval_ms);
-  const duration = Number(payload.duration_ms);
-  if (!Number.isInteger(binCount) || binCount < 0 || interval !== 1 ||
-      !Number.isInteger(duration) || duration < 0 || typeof payload.peaks_base64 !== "string") {
-    throw new Error("The waveform response was invalid.");
-  }
-  return {
-    track_id: payload.track_id,
-    duration_ms: duration,
-    interval_ms: interval,
-    bin_count: binCount,
-    peaks: decodePeaks(payload.peaks_base64, binCount),
-  };
-}
-
-// Index only complete blocks. The next finer level always has the exact tail.
+// Index only complete blocks; the next finer level always has the exact tail.
 function summarize16(pairs, count) {
   const blocks = new Int16Array(Math.floor(count / 16) * 2);
   for (let dst = 0; dst < blocks.length; dst += 2) {
@@ -106,8 +66,6 @@ export function traceWaveform(context, index, width, center, start, end) {
     const to = Math.min(count, Math.max(from + 1, Math.ceil((start + ((x + 1) / width) * span) / interval)));
     let low = 32767, high = -32768, bin = from;
     if (to - from >= 16) {
-      // Enter each coarser level only at an aligned boundary. Only consume
-      // whole blocks inside this pixel's [from, to), never a neighbor's spike.
       for (; bin & 15; bin++) {
         low = Math.min(low, peaks[bin * 2]);
         high = Math.max(high, peaks[bin * 2 + 1]);
@@ -128,7 +86,6 @@ export function traceWaveform(context, index, width, center, start, end) {
         high = Math.max(high, blocks16[i + 1]);
       }
     }
-    // At fine zoom this is the entire query; no summary reads or allocations.
     for (; bin < to; bin++) {
       low = Math.min(low, peaks[bin * 2]);
       high = Math.max(high, peaks[bin * 2 + 1]);

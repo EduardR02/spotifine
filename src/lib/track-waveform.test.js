@@ -1,37 +1,7 @@
 import { expect, test } from "bun:test";
 import { decodeTrackWaveform, indexWaveform, traceWaveform } from "./track-waveform.js";
 
-function payload(count, base64) {
-  return { track_id: "track", duration_ms: count, interval_ms: 1, bin_count: count, peaks_base64: base64 };
-}
-
-test("decoded peaks preserve little-endian signed pairs and forgiving base64 padding", () => {
-  const bytes = [0x00, 0x80, 0xff, 0x7f, 0x34, 0x92, 0xfe, 0xff];
-  for (const count of [0, 1, 2]) {
-    const encoded = btoa(String.fromCharCode(...bytes.slice(0, count * 4)));
-    const unpadded = encoded.replace(/=+$/, "");
-    for (const text of [encoded, unpadded, `\t${unpadded.slice(0, 2)}\n${unpadded.slice(2)} `]) {
-      const result = decodeTrackWaveform(payload(count, text));
-      expect(result.peaks).toEqual(new Int16Array([-32768, 32767, -28108, -2].slice(0, count * 2)));
-      expect(result.bin_count).toBe(count);
-    }
-  }
-});
-
-test("malformed base64, invalid metadata and wrong payload sizes are rejected", () => {
-  for (const text of ["AAAA?A==", "AAAAAA=", "AAAAAA===", "AAAA=A==", "AAAAAA==A"]) {
-    expect(() => decodeTrackWaveform(payload(1, text))).toThrow();
-  }
-  for (const text of ["", "AAAA", "AAAAAAA="]) {
-    expect(() => decodeTrackWaveform(payload(1, text))).toThrow("truncated");
-  }
-  for (const input of [null, payload(-1, ""), payload(1.5, ""), payload(0, null),
-    { ...payload(0, ""), interval_ms: 2 }, { ...payload(0, ""), duration_ms: -1 }]) {
-    expect(() => decodeTrackWaveform(input)).toThrow();
-  }
-});
-
-test("binary SFWF waveform frames decode zero-copy into Int16Array peaks", () => {
+test("binary SFWF waveform frames decode zero-copy into Int16Array peaks and reject invalid inputs", () => {
   const trackId = "track123";
   const trackIdBytes = new TextEncoder().encode(trackId);
   const peaksOffset = (16 + trackIdBytes.length + 3) & ~3;
@@ -58,6 +28,10 @@ test("binary SFWF waveform frames decode zero-copy into Int16Array peaks", () =>
   expect(decoded.peaks.buffer).toBe(buf);
   expect(decoded.peaks).toEqual(new Int16Array([-32768, 32767, -28108, -2]));
   expect(() => decodeTrackWaveform(buf.slice(0, buf.byteLength - 2))).toThrow("truncated");
+  expect(() => decodeTrackWaveform(null)).toThrow("invalid");
+  const badHeader = buf.slice(0);
+  new Uint8Array(badHeader)[0] = 0;
+  expect(() => decodeTrackWaveform(badHeader)).toThrow("header");
 });
 
 function recordPath(width) {
@@ -67,8 +41,6 @@ function recordPath(width) {
   return { coordinates, moveTo: point, lineTo: point };
 }
 
-// The original renderer scans every raw bin overlapped by a pixel. Comparing
-// canvas coordinates checks fractional boundary rounding as well as the extrema.
 function checkPath(waveform, index, width, center, start, end) {
   const actual = recordPath(width), expected = recordPath(width);
   traceWaveform(actual, index, width, center, start, end);
@@ -93,8 +65,6 @@ test("intervals crossing 16/256 boundaries never borrow extrema from neighboring
   const count = 1043;
   const peaks = new Int16Array(count * 2);
   for (let bin = 0; bin < count; bin++) {
-    // Both extrema move on every bin, so omitting or including just one edge
-    // changes the result, even on intervals hundreds of bins wide.
     peaks[bin * 2] = -30000 + 23 * bin;
     peaks[bin * 2 + 1] = 500 + 17 * bin;
   }
@@ -129,11 +99,11 @@ test("overview and panned fractional zooms match raw paths on a four-minute enve
   expect(index.peaks).toBe(peaks);
   expect(index.blocks16.length).toBe(2 * Math.floor(count / 16));
   expect(index.blocks256.length).toBe(2 * Math.floor(count / 256));
-  checkPath(waveform, index, 641, 18, 0, count);                  // overview
-  checkPath(waveform, index, 965, 117.5, 0, count);               // main at fit
-  checkPath(waveform, index, 731, 117.5, 137.875, 125678.125);    // medium zoom
-  checkPath(waveform, index, 731, 117.5, 14327.25, 25906.625);    // ~16 bins / pixel
-  checkPath(waveform, index, 965, 117.5, count - 250, count);     // sub-bin columns
+  checkPath(waveform, index, 641, 18, 0, count);
+  checkPath(waveform, index, 965, 117.5, 0, count);
+  checkPath(waveform, index, 731, 117.5, 137.875, 125678.125);
+  checkPath(waveform, index, 731, 117.5, 14327.25, 25906.625);
+  checkPath(waveform, index, 965, 117.5, count - 250, count);
 });
 
 test("empty input has no index; partial last blocks and shorter buffers are not zero padded", () => {

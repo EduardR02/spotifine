@@ -1,16 +1,17 @@
-import { beforeEach, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { installStateStub, installTauriMock } from "./test-tauri-mock.js";
 
-globalThis.$state = Object.assign((value) => value, { raw: (value) => value });
+installStateStub();
 const calls = [];
 let answer = () => Promise.resolve(null);
-globalThis.window = {
-  __TAURI_INTERNALS__: {
-    invoke: (command, args) => {
-      calls.push([command, args]);
-      return answer(command, args);
-    },
-  },
-};
+let mock;
+beforeAll(() => {
+  mock = installTauriMock((command, args) => {
+    calls.push([command, args]);
+    return answer(command, args);
+  });
+});
+afterAll(() => mock.restore());
 const {
   library, libraryState, setLibrary, ui,
   createLibraryFolder, renameLibraryFolder, deleteLibraryFolder, moveLibraryItem, removeFromLibrary,

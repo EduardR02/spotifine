@@ -6,19 +6,7 @@
   } from "../lib/personal.svelte.js";
   import Icon from "./Icon.svelte";
 
-  /**
-   * Follow, for an artist or a user: the one pill a header row may carry,
-   * because it holds a state rather than performing an act.
-   *
-   * An artist's state is the engine's followed list — the one the rail's
-   * Artists tab shows — read once a session and kept current by our own
-   * writes, so opening an artist costs no check. A user's is the one follow
-   * nothing local knows; it is asked once, when the profile opens.
-   *
-   * Writing needs the personal app. Without one there is no control at all,
-   * no pill that sends you to Settings: only the state, when the app already
-   * knows it (an artist in a list the rail has loaded), as a quiet mark.
-   */
+  // Artist or user follow toggle (read-only badge for followed artists when personal auth is disconnected).
   let { artist = null, username = "" } = $props();
 
   $effect(() => watchPersonal());

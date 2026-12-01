@@ -1,50 +1,17 @@
-/* =====================================================================
-   THE HAZE — the GPU's renderer
-
-   renderHaze (haze.js) as WebGL2 passes, on the worker's OffscreenCanvas:
-   the same pipeline stage for stage, with what both need worked out once
-   by haze.js (prepare) and every calibrated number handed to the shaders
-   from there (TUNING) — the shaders carry no numbers of their own. The
-   CPU's renderer is the reference this one is checked against, and the
-   fallback when a context cannot be had or is lost for good.
-
-   The passes, each a full-screen triangle into a float texture:
-     grade    the source over the picture's rect, graded (Oklab), with its
-              own lightness kept for the local contrast
-     blur ×6  three box passes each way (radiusOf), as the CPU blurs
-     detail   the local contrast laid back, capped, as linear colour
-     layout   laid out over the window: per column (cols) or, closed, whole
-     blur ×6  the lens; and the softer lens under a cover
-     mix      the lenses mixed at the panel's corners, the chroma given
-              back, the fall-off (a cover's pool, a Canvas's columns, the
-              bar's glow): Oklab
-     measure  the mean chroma, then the means of luminance and perceived
-              lightness, summed 8×8 at a time down to one texel, which the
-              next pass reads — no round trip to the CPU
-     haze     the ceilings, the gain, the seam, dithered: the picture
-     half, frost  its frosted twin at half size, and the seam-lit frost
-              at the glass's edge
-   Over a cover the type's light is measured on the haze itself, so that
-   pass reads back the part under the panel. Only columns reached by a
-   visible softer lens or seam-lit frost sample need blurring. Scratch is
-   reused after its last reader, briefly across nearby renders, never at rest.
-   ===================================================================== */
+/* WebGL2 haze renderer running on the worker's OffscreenCanvas.
+   All calibrated constants come from haze.js (TUNING) and layout/sizing from prepare(). */
 
 import { prepare, radiusOf, noiseKeys, saturateMatrix, lightOf, toneOf, TONE_COLUMNS, TUNING } from "./haze.js";
 
-/** The measure passes sum this many texels each way at a time. */
 const BLOCK = 8;
-/* Span a debounced layout change (250 ms), not the time between tracks. */
 const BURST_MS = 500;
 const BURST_BYTES = 8 * 1024 * 1024;
 
-/** A number as a GLSL float literal. */
 const glFloat = (v) => {
   const s = String(v);
   return /[.e]/.test(s) ? s : `${s}.0`;
 };
 
-/** TUNING as #defines; matrices by columns, as GLSL reads them. */
 function defines() {
   const lines = [];
   for (const [k, v] of Object.entries(TUNING.floats)) lines.push(`#define ${k} ${glFloat(v)}`);
@@ -495,17 +462,12 @@ void main() {
   outColor = vec4(floor(v.r * 255.0 + noiseAt(i, uKey)), floor(v.g * 255.0 + noiseAt(i + 1, uKey)), floor(v.b * 255.0 + noiseAt(i + 2, uKey)), 255.0) / 255.0;
 }`;
 
-/** Complete fragment shaders with the shared TUNING definitions. */
 function shaderSources() {
   const head = `#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n${defines()}\n${COMMON}`;
   return Object.fromEntries(Object.entries(PASSES).map(([name, body]) => [name, head + body]));
 }
 
-/**
- * The GPU's renderer, or null where WebGL2 (with float render targets)
- * cannot be had. `render` answers null while the context is lost; the
- * caller renders on the CPU then.
- */
+/** WebGL2 haze renderer, or null if WebGL2/float targets are unavailable. */
 export function createGlHaze() {
   if (typeof OffscreenCanvas !== "function") return null;
   const canvas = new OffscreenCanvas(1, 1);

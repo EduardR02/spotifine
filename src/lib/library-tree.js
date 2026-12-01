@@ -1,16 +1,4 @@
-/**
- * Edits to the library's folder tree — `libraryState.tree`, the one model of
- * it — made the way the rootlist edits land, so the rail can show an edit
- * the moment it is asked for and the shell's own copy (which applies the
- * same edit when the write succeeds) agrees with it.
- *
- * Nodes are `{ kind: "folder", id, name, children, last_activity? }` and
- * `{ kind: "playlist", id }`; an item names a node as `{ kind, id }`. A
- * playlist the tree does not name sits at the top level. Every function
- * returns a new tree and leaves the one it was given untouched — so a write
- * that fails can put the old one back — and reuses every node off the edited
- * path.
- */
+/* Immutable edits to `libraryState.tree` (folder and playlist nodes). */
 
 const is = (node, item) => node?.kind === item?.kind && node?.id === item?.id;
 
@@ -87,13 +75,7 @@ export function insertFirst(tree, parent, node) {
   return [node, ...nodes];
 }
 
-/**
- * Moves a playlist or a folder to the top of `folder`, or — null — out of
- * every folder, to just after the top-level folder it was in: the place the
- * engine's rootlist MOV puts it, so the tree reads the same before and after
- * the account answers. Null when there is nothing to do (already there) or
- * it cannot be done: a folder into itself or into a folder of its own.
- */
+/** Moves item to the top of `folder`, or out of all folders just after its former top-level folder. */
 export function moveItem(tree, item, folder) {
   const nodes = tree ?? [];
   const target = folder ?? null;
@@ -148,11 +130,7 @@ export function removePlaylist(tree, id) {
   return take(tree ?? [], { kind: "playlist", id })[0];
 }
 
-/**
- * The folders `item` can move into, in tree order with their depth: every
- * folder but the one it is in, and — for a folder — never itself or any
- * folder inside it.
- */
+/** Folders `item` can move into (excluding its current parent and, for folders, itself/descendants). */
 export function folderTargets(tree, item) {
   const parent = parentOf(tree, item);
   const out = [];

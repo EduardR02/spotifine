@@ -1,47 +1,5 @@
-//! Session-backed Spotify browsing. Private metadata, playlist, Liked Songs,
-//! and search requests use librespot's authenticated spclient/login5 clients.
-//!
-//! Response-mapping notes:
-//! - Rootlist: `/playlist/v2/user/{user}/rootlist` answered as
-//!   protobuf-JSON with `contents.items`/`contents.metaItems` parallel
-//!   arrays (shape cross-checked against other spclient clients, including
-//!   mirrorfm's `spotify-private-api` which treats `attributes.picture` as a
-//!   raw base64 string). The rootlist carries owner usernames but no owner
-//!   display names, so `owner_name` is empty there. Playlist covers come
-//!   from the raw `attributes.picture` file id (base64 bytes ->
-//!   `https://i.scdn.co/image/{hex}`), with ready-made `pictureSize` URLs as
-//!   fallback.
-//! - Track/album resolution: the extended-metadata endpoint
-//!   (`POST /extended-metadata/v0/extended-metadata`, librespot's
-//!   `SpClient::get_extended_metadata(BatchedEntityRequest)`) resolves many
-//!   entity URIs per request. Playlist/album/artist contents arrive as bare
-//!   URIs and are fetched in ~40-URI batches — never one request per track
-//!   (per-URI `Track::get` bursts trip the endpoint's per-request rate
-//!   limiter and log hundreds of 'Resource has been exhausted' errors).
-//! - Search: the searchview service (Mercury `hm://searchview/km/v4/search`
-//!   or HTTP spclient `/searchview/km/v4/search`) is retired — it answers
-//!   404 over Mercury and 400 INVALID_ARGUMENT over HTTP (verified live
-//!   2026-08-18, both with the session's real country/locale). The official
-//!   web/desktop client searches through the pathfinder GraphQL API
-//!   (`POST https://api-partner.spotify.com/pathfinder/v2/query`,
-//!   `operationName=searchDesktop`, persisted-query `sha256Hash`), which
-//!   accepts the same first-party session bearer + client token the engine
-//!   already holds (no developer app). The hash rotates; the newest known
-//!   hash is tried first and the previous one is the fallback (verified
-//!   live: both return results). Parsing stays tolerant: unknown/missing
-//!   fields degrade to empty strings, zeros, and empty lists instead of
-//!   failing the whole browse.
-//! - Artist artwork: the search response carries artist avatars in
-//!   `artists.items[].data.visuals.avatarImage.sources` (three sizes,
-//!   unsorted) and the artist metadata carries them in `portrait_group`
-//!   rather than `portrait`. Both were previously left unread, which is why
-//!   every artist rendered as a monogram tile. See [`hit_image`] and
-//!   [`artist_portrait`].
-//! - Play counts: the dead extended-metadata `STREAM_COUNT` enum entry is not
-//!   used by Spotify's client. Album rows come from the persisted pathfinder
-//!   `queryAlbumTracks` document. Artist Popular counts travel in the same
-//!   `queryArtistOverview` response as the page facts, with `getTrack` retained
-//!   only as the graceful fallback when every overview hash has rotated.
+//! Session-backed Spotify browsing via librespot's authenticated spclient/login5
+//! clients and Spotify's Pathfinder GraphQL API.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
@@ -61,38 +19,171 @@ use librespot_protocol::extended_metadata::{
     BatchedEntityRequest, BatchedExtensionResponse, EntityRequest, ExtensionQuery,
 };
 use librespot_protocol::extension_kind::ExtensionKind;
-use protobuf::{EnumOrUnknown, Message};
+use protobuf::{CodedInputStream, CodedOutputStream, EnumOrUnknown, Message};
 use serde::Deserialize;
 
-use spotifine_common::protocol::{
-    AlbumRef, ArtistImage, ArtistOverview, ArtistPick, ArtistPickItem, ArtistRef, ArtistTopCity,
-    Canvas, CreditArtist, CreditRole, EpisodeRef, LibraryNode, PlaylistRead, PlaylistRecommendations, PlaylistRef, PlaylistUnchanged,
-    RadioBrowse, ShowBrowse, ShowRef, SongwriterPlaylist, TrackCredits, TrackRef,
-    UserProfile, sanitize_playlist_description, METADATA_BATCH_SIZE,
+use crate::types::{
+    Album as AlbumRef, AlbumDetail as AlbumBrowse, Artist as ArtistRef,
+    ArtistCataloguePage, ArtistDetail as ArtistBrowse, ArtistImage, ArtistOverview,
+    ArtistPick, ArtistPickItem, ArtistReleaseCounts, ArtistReleasePage, ArtistReleases,
+    ArtistTopCity, Canvas, Contributor as CreditArtist, CreditGroup as CreditRole,
+    EpisodeDetail as EpisodeRef, LikedSongsPage, LikedUrisPage, Playlist as PlaylistRef,
+    PlaylistDetail as PlaylistBrowse, PlaylistMembership, PlaylistRead,
+    PlaylistRecommendations, PlaylistUnchanged, RadioDetail as RadioBrowse,
+    RootlistNode as LibraryNode, SearchResult as SearchBrowse, SearchTop as SearchTopRef,
+    Show as ShowRef, ShowBrowse, SongwriterPlaylist, Track as TrackRef, TrackCredits,
+    UserProfile, cover_urls_from_tracks, sanitize_playlist_description, METADATA_BATCH_SIZE,
 };
 
 /// Public artwork base; every cover URL is `{COVER_BASE}{40-hex-file-id}`.
 const COVER_BASE: &str = "https://i.scdn.co/image/";
 
-/// Mercury metadata requests do not have spclient's transport recovery.
-/// Keep their bounded retry schedule separate from spclient operations.
 const BROWSE_RETRY_ATTEMPTS: usize = 5;
 const BROWSE_BACKOFF_BASE_MS: u64 = 500;
 const BROWSE_BACKOFF_MAX_MS: u64 = 4_000;
 
-/// Upper bounds mirroring the endpoints' practical limits; larger requests
-/// are clamped instead of refused.
 const MAX_PLAYLISTS: usize = 1000;
 const MAX_SEARCH_LIMIT: usize = 50;
 const SONGWRITER_TRACK_LIMIT: usize = 10;
 const SONGWRITER_QUERY_PREFIX: &str = "Written by ";
 
 // ---------------------------------------------------------------------------
+// bounded TTL cache and request singleflight
+// ---------------------------------------------------------------------------
+
+/// Stalest-first eviction shared across browse caches. Only an absent key can
+/// evict; refreshing an existing key never evicts another resident.
+fn evict_oldest_for_fresh_key<K, V>(
+    entries: &mut HashMap<K, V>,
+    capacity: usize,
+    batch: usize,
+    key_is_absent: bool,
+    fetched_at_of: impl Fn(&V) -> Instant,
+) where
+    K: Clone + Eq + std::hash::Hash,
+{
+    if !key_is_absent || entries.len() < capacity {
+        return;
+    }
+    let batch = batch.max(1).min(entries.len());
+    let mut stalest: Vec<(Instant, &K)> = entries
+        .iter()
+        .map(|(key, entry)| (fetched_at_of(entry), key))
+        .collect();
+    stalest.select_nth_unstable_by_key(batch - 1, |(stamp, _)| *stamp);
+    stalest.truncate(batch);
+    let doomed: Vec<K> = stalest.into_iter().map(|(_, key)| key.clone()).collect();
+    for key in doomed {
+        entries.remove(&key);
+    }
+}
+
+/// Process-memory cache bounded by capacity with optional per-value TTL.
+struct BoundedCache<K, V> {
+    entries: HashMap<K, (Instant, V)>,
+    capacity: usize,
+    ttl: fn(&V) -> Option<Duration>,
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V> BoundedCache<K, V> {
+    fn new(capacity: usize, ttl: fn(&V) -> Option<Duration>) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity,
+            ttl,
+        }
+    }
+
+    fn is_fresh(&self, fetched_at: Instant, value: &V, now: Instant) -> bool {
+        (self.ttl)(value).is_none_or(|ttl| now.saturating_duration_since(fetched_at) < ttl)
+    }
+
+    fn get_ref(&self, key: &K, now: Instant) -> Option<&V> {
+        let (fetched_at, value) = self.entries.get(key)?;
+        self.is_fresh(*fetched_at, value, now).then_some(value)
+    }
+
+    fn get_at(&mut self, key: &K, now: Instant) -> Option<V>
+    where
+        V: Clone,
+    {
+        if let Some((fetched_at, value)) = self.entries.get(key) {
+            if self.is_fresh(*fetched_at, value, now) {
+                return Some(value.clone());
+            }
+            self.entries.remove(key);
+        }
+        None
+    }
+
+    fn get(&mut self, key: &K) -> Option<V>
+    where
+        V: Clone,
+    {
+        self.get_at(key, Instant::now())
+    }
+
+    fn insert_at(&mut self, key: K, value: V, now: Instant) {
+        let ttl_fn = self.ttl;
+        self.entries.retain(|_, (fetched_at, entry)| {
+            ttl_fn(entry).is_none_or(|ttl| now.saturating_duration_since(*fetched_at) < ttl)
+        });
+        let fresh = !self.entries.contains_key(&key);
+        evict_oldest_for_fresh_key(&mut self.entries, self.capacity, 1, fresh, |(stamp, _)| *stamp);
+        self.entries.insert(key, (now, value));
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        self.insert_at(key, value, Instant::now());
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn no_ttl<V>(_: &V) -> Option<Duration> {
+    None
+}
+
+fn option_ttl<T>(value: &Option<T>) -> Option<Duration> {
+    Some(if value.is_some() {
+        ARTIST_OVERVIEW_SUCCESS_TTL
+    } else {
+        ARTIST_OVERVIEW_FAILURE_TTL
+    })
+}
+
+/// Coalesces concurrent async fetches for the same key without holding the map
+/// lock across network I/O.
+struct Singleflight<K> {
+    inflight: Mutex<HashMap<K, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl<K: Clone + Eq + std::hash::Hash> Singleflight<K> {
+    fn new() -> Self {
+        Self {
+            inflight: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn acquire(&self, key: &K, unavailable: &str) -> Result<Arc<tokio::sync::Mutex<()>>, String> {
+        let mut inflight = self.inflight.lock().map_err(|_| unavailable.to_owned())?;
+        inflight.retain(|_, entry| entry.strong_count() != 0);
+        if let Some(lock) = inflight.get(key).and_then(std::sync::Weak::upgrade) {
+            return Ok(lock);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        inflight.insert(key.clone(), Arc::downgrade(&lock));
+        Ok(lock)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // metadata conversions
 // ---------------------------------------------------------------------------
 
-/// Picks the artwork URL for a metadata image group: the DEFAULT-size image
-/// when present, otherwise the first image.
+/// Picks the DEFAULT-size artwork URL when present, otherwise the first image.
 pub fn cover_url(images: &Images) -> Option<String> {
     images
         .iter()
@@ -102,9 +193,7 @@ pub fn cover_url(images: &Images) -> Option<String> {
         .map(|hex| format!("{COVER_BASE}{hex}"))
 }
 
-/// The largest of a metadata4 image set, with its dimensions. Metadata4 states
-/// both axes on every image, so the biography portrait it yields is measured
-/// even when the overview document is unavailable entirely.
+/// Largest metadata4 image with its positive pixel dimensions.
 fn largest_cover_image<'a>(
     images: impl IntoIterator<Item = &'a librespot_metadata::image::Image>,
 ) -> Option<ArtistImage> {
@@ -126,62 +215,25 @@ fn uri_of(uri: &SpotifyUri) -> String {
     uri.to_uri().unwrap_or_default()
 }
 
+fn is_base62_id(id: &str) -> bool {
+    id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn spotify_uri(kind: &str, id: &str) -> Result<SpotifyUri, String> {
+    if !is_base62_id(id) {
+        return Err(format!("invalid Spotify {kind} id"));
+    }
+    SpotifyUri::from_uri(&format!("spotify:{kind}:{id}"))
+        .map_err(|error| format!("invalid Spotify {kind} id: {error}"))
+}
+
 fn playlist_description(value: &str) -> Option<String> {
     let description = sanitize_playlist_description(value);
     (!description.is_empty()).then_some(description)
 }
 
-/// Logs, once per run, which audio formats Spotify actually offers this
-/// account for a real track.
-///
-/// This is the only way to answer "can we play lossless" with evidence rather
-/// than inference. librespot 0.8.0 cannot *select* FLAC — `Bitrate` is only
-/// 96/160/320 and none of `player.rs`'s three preference lists mentions
-/// `FLAC_FLAC`, so the selector can never match it — but whether the server
-/// offers a FLAC file at all is a separate, account- and client-gated
-/// question, and it decides whether patching that selection would achieve
-/// anything.
-///
-/// Answered for *this* client, and the answer is no: every track logged so far
-/// comes back with `AAC_24, OGG_VORBIS_96, OGG_VORBIS_160, OGG_VORBIS_320` and
-/// no FLAC entry. The file plainly exists — the official app plays lossless —
-/// but it is not withheld from the selector so much as absent from the metadata
-/// we are served, so patching librespot's preference lists would achieve
-/// nothing. Reaching it means presenting as a client Spotify serves it to,
-/// which is a far deeper impersonation than this does anywhere else, and may
-/// not be reachable at all.
-///
-/// One line, first resolved track, no per-track cost.
-fn log_available_formats_once(track: &Track) {
-    static LOGGED: std::sync::Once = std::sync::Once::new();
-    LOGGED.call_once(|| {
-        let mut formats: Vec<String> = track
-            .files
-            .0
-            .keys()
-            .map(|format| format!("{format:?}"))
-            .collect();
-        formats.sort();
-        eprintln!(
-            "audio formats offered for <{}>: {}",
-            track.name,
-            if formats.is_empty() {
-                "none".to_owned()
-            } else {
-                formats.join(", ")
-            }
-        );
-    });
-}
-
-/// The session state availability verdicts are decided from.
-///
-/// Every field is mutable underneath the engine: librespot updates `country`
-/// and the user's `catalogue` attribute on a reconnect, and the explicit
-/// filter is an account setting. That is why this is part of
-/// [`PlaylistTracksKey`] and not read once and trusted — the same username can
-/// answer differently for the same track without the playlist's revision
-/// moving.
+/// Session state that availability verdicts depend on; included in
+/// [`PlaylistTracksKey`] because reconnects and account settings can change it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct AvailabilityPolicy {
     country: String,
@@ -202,13 +254,11 @@ impl AvailabilityPolicy {
     }
 }
 
-/// The one unavailability verdict that time alone overturns. A list holding a
-/// row that is not out yet has to be resolved again rather than memoized, so
-/// the verdict and that check share this constant instead of a literal.
+/// The one unavailability verdict that time alone overturns; lists containing
+/// it are never memoized.
 const RELEASE_EMBARGO_REASON: &str = "not available until its release date";
 
-/// Computes only stable metadata/account restrictions. Loader, key, format,
-/// and network errors deliberately do not enter this path.
+/// Computes only stable metadata/account restrictions.
 fn permanent_unavailability(track: &Track, policy: &AvailabilityPolicy) -> Option<String> {
     if track.duration <= 0 {
         return Some("invalid track duration".to_owned());
@@ -229,9 +279,6 @@ fn permanent_unavailability(track: &Track, policy: &AvailabilityPolicy) -> Optio
     if let Some(reason) = country_unavailability(&track.restrictions, policy) {
         return Some(reason);
     }
-    // Librespot resolves an alternative lazily and chooses the first one that
-    // is playable. No base file is therefore permanent only when there is no
-    // alternative to try.
     if track.files.is_empty() && track.alternatives.is_empty() {
         return Some("no playable audio file".to_owned());
     }
@@ -266,10 +313,8 @@ fn country_unavailability(
     None
 }
 
-/// Converts resolved track metadata into the protocol's `TrackRef` shape
-/// (identical to the one `play_queue` receives from the UI).
+/// Converts resolved track metadata into the protocol's `TrackRef` shape.
 pub fn track_ref(track: &Track) -> TrackRef {
-    log_available_formats_once(track);
     TrackRef {
         id: id_of(&track.id),
         uri: uri_of(&track.id),
@@ -279,9 +324,6 @@ pub fn track_ref(track: &Track) -> TrackRef {
             .iter()
             .map(|artist| artist.name.clone())
             .collect(),
-        // Same list, same order, same pass: the ids were already parsed here
-        // and simply discarded, so every credited artist becomes linkable for
-        // no extra request.
         artist_ids: track
             .artists
             .iter()
@@ -306,29 +348,8 @@ pub fn track_ref(track: &Track) -> TrackRef {
     }
 }
 
-/// Whether this track's audio is already sitting in the app-owned cache.
-///
-/// THE COST, because this runs per track on every browse: `file_path` is pure
-/// string work (librespot hashes the file id into `audio/<xx>/<rest>`), and
-/// `fs::exists` is one `GetFileAttributesW` — not an open, which is what
-/// `Path::exists` would have been. A track exposes a handful of formats and the
-/// scan short-circuits on the first hit, so a fully cached 200-track playlist
-/// costs 200 attribute lookups and an uncached one about four times that. On
-/// the order of a millisecond, once, on a code path that has just finished a
-/// network round trip — against the alternative the brief warned about, which
-/// was 200 IPC calls from the UI.
-///
-/// It is deliberately NOT a directory index with a TTL. An index is faster in
-/// the abstract and wrong in practice: it goes stale the moment playback
-/// caches something, and the staleness window is exactly when someone is
-/// looking at the mark.
-///
-/// Region-locked tracks carry no files of their own. Their alternative ids are
-/// retained in the session index, but ordinary browse never fetches substitute
-/// metadata merely to improve a cache badge.
-///
-/// A hit also tells the persistent cache index which track that file holds,
-/// so a file cached before the index existed stops being unaccounted for.
+/// Probes the app-owned audio cache via `fs::exists` (single `GetFileAttributesW`)
+/// and records hits into the persistent cache index.
 fn track_is_cached(id: &str, track: &Track, cache: Option<&Cache>) -> bool {
     let Some(cache) = cache else {
         return false;
@@ -342,9 +363,6 @@ fn track_is_cached(id: &str, track: &Track, cache: Option<&Cache>) -> bool {
     true
 }
 
-/// `std::fs::exists`, not `Path::exists`: the former is one `GetFileAttributesW`,
-/// the latter opens a handle. At a few hundred rows the difference is the whole
-/// budget.
 fn any_file_on_disk(files: impl IntoIterator<Item = FileId>, cache: &Cache) -> bool {
     files.into_iter().any(|file_id| {
         cache
@@ -353,63 +371,19 @@ fn any_file_on_disk(files: impl IntoIterator<Item = FileId>, cache: &Cache) -> b
     })
 }
 
-/// Audio file ids learned from metadata or playback during this session.
-///
-/// `TrackRef` and persisted queues carry UI metadata, not file ids. Retaining
-/// metadata formats and playback's actual selected file lets restored queues,
-/// substitute recordings and later cache commits use pure filesystem probes,
-/// without fetching Spotify metadata just to update a badge.
-///
-/// The index is memory-only and bounded by [`FILE_IDS_CAPACITY`]. Both metadata
-/// parses and playback events refresh an entry's age; fresh ids age out the
-/// stalest entries instead of growing a long session without limit.
+/// Session-memory index of audio file ids and substitute track ids, bounded by
+/// [`FILE_IDS_CAPACITY`].
 static FILE_IDS: LazyLock<RwLock<HashMap<String, TrackFiles>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
-/// The id index is process-lifetime state with no explicit retirement, so its
-/// worst case is declared here rather than trusted.
 pub(crate) const FILE_IDS_CAPACITY: usize = 10_000;
+const FILE_IDS_EVICTION_BATCH: usize = FILE_IDS_CAPACITY / 8;
 
-/// Canvas answers are intentionally process-memory only. A panel opening can
-/// revisit one track several times, but Canvas is not part of ordinary browse
-/// payloads and must never become a background scan or disk cache.
+/// Process-memory-only Canvas lookup cache; never persisted across sessions.
 const CANVAS_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const CANVAS_CACHE_MAX: usize = 256;
 
-#[derive(Clone)]
-struct CanvasCacheEntry {
-    fetched_at: Instant,
-    value: Option<Canvas>,
-}
-
-static CANVAS_CACHE: LazyLock<Mutex<HashMap<String, CanvasCacheEntry>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn cached_canvas(uri: &str) -> Option<Option<Canvas>> {
-    let mut cache = CANVAS_CACHE.lock().ok()?;
-    let entry = cache.get(uri)?;
-    if entry.fetched_at.elapsed() > CANVAS_CACHE_TTL {
-        cache.remove(uri);
-        return None;
-    }
-    Some(entry.value.clone())
-}
-
-fn remember_canvas(uri: &str, value: Option<Canvas>) {
-    let Ok(mut cache) = CANVAS_CACHE.lock() else {
-        return;
-    };
-    let key_is_absent = !cache.contains_key(uri);
-    evict_oldest_for_fresh_key(&mut cache, CANVAS_CACHE_MAX, 1, key_is_absent, |entry| {
-        entry.fetched_at
-    });
-    cache.insert(
-        uri.to_owned(),
-        CanvasCacheEntry {
-            fetched_at: Instant::now(),
-            value,
-        },
-    );
-}
+static CANVAS_CACHE: LazyLock<Mutex<BoundedCache<String, Option<Canvas>>>> =
+    LazyLock::new(|| Mutex::new(BoundedCache::new(CANVAS_CACHE_MAX, |_| Some(CANVAS_CACHE_TTL))));
 
 /// Explicit logout/session reset hook. Canvas is not persisted across users.
 pub fn clear_canvas_cache() {
@@ -418,64 +392,10 @@ pub fn clear_canvas_cache() {
     }
 }
 
-/// How many entries [`FILE_IDS`] gives up when it is full.
-///
-/// That index is filled once per parsed track, and finding the stalest entries
-/// means walking all of them, so making room one entry at a time would pay a
-/// ten-thousand-entry walk — under the write lock — for every row of a large
-/// playlist. An eighth of the capacity at a time carries the same
-/// stalest-first choice further per scan, which spreads that walk over the
-/// inserts that follow.
-///
-/// The request-scoped caches deliberately do not do this: they are filled once
-/// per request rather than once per row, so a walk per eviction costs nothing
-/// and the tighter occupancy is worth keeping.
-const FILE_IDS_EVICTION_BATCH: usize = FILE_IDS_CAPACITY / 8;
-
-/// The one bounded-growth rule every browse cache shares: when a fresh key
-/// joins a map already at capacity, the stalest residents make room. Only a
-/// genuinely new key can evict — refreshing an existing entry never touches
-/// anyone else — so the caller reports whether the key was absent.
-///
-/// `batch` is how many entries one scan may remove, and callers that fill
-/// their cache from a per-row loop ask for more than one (see
-/// [`FILE_IDS_EVICTION_BATCH`]); everyone else passes `1` and keeps the
-/// tightest occupancy. Either way what leaves is chosen from the stale end.
-fn evict_oldest_for_fresh_key<K, V>(
-    entries: &mut HashMap<K, V>,
-    capacity: usize,
-    batch: usize,
-    key_is_absent: bool,
-    fetched_at_of: impl Fn(&V) -> Instant,
-) where
-    K: Clone + Eq + std::hash::Hash,
-{
-    if !key_is_absent || entries.len() < capacity {
-        return;
-    }
-    let batch = batch.max(1).min(entries.len());
-    let mut stalest: Vec<(Instant, &K)> = entries
-        .iter()
-        .map(|(key, entry)| (fetched_at_of(entry), key))
-        .collect();
-    // Linear partition rather than a sort: nothing here reads the order within
-    // the batch, only which entries are in it.
-    stalest.select_nth_unstable_by_key(batch - 1, |(stamp, _)| *stamp);
-    stalest.truncate(batch);
-    let doomed: Vec<K> = stalest.into_iter().map(|(_, key)| key.clone()).collect();
-    for key in doomed {
-        entries.remove(&key);
-    }
-}
-
 struct TrackFiles {
-    /// When metadata or playback last supplied these ids. This is the stamp
-    /// [`FILE_IDS`] ages entries by, not a freshness signal.
     fetched_at: Instant,
     files: Vec<FileId>,
-    /// The recordings librespot may substitute for this one. A region-replaced
-    /// track carries no files of its own and plays from one of these, so a
-    /// lookup that stops at `files` calls it uncached forever.
+    /// Substitute recording ids librespot may play for region-replaced tracks.
     alternatives: Vec<String>,
 }
 
@@ -491,7 +411,9 @@ fn remember_track_files(id: &str, track: &Track) {
     if let Ok(mut index) = FILE_IDS.write() {
         if let Some(previous) = index.get(id) {
             for file_id in &previous.files {
-                if !entry.files.contains(file_id) { entry.files.push(*file_id); }
+                if !entry.files.contains(file_id) {
+                    entry.files.push(*file_id);
+                }
             }
         }
         let key_is_absent = !index.contains_key(id);
@@ -506,9 +428,8 @@ fn remember_track_files(id: &str, track: &Track) {
     }
 }
 
-/// Remember playback's actual selected file, including substitute recordings
-/// and tracks restored without a metadata browse. Keep the other formats and
-/// alternatives so later filesystem probes still see every known source.
+/// Remember playback's selected file while preserving previously learned
+/// formats and alternatives.
 pub fn remember_cached_file(id: &str, file_id: FileId) {
     if id.is_empty() {
         return;
@@ -528,23 +449,26 @@ pub fn remember_cached_file(id: &str, file_id: FileId) {
             true,
             |entry| entry.fetched_at,
         );
-        index.insert(id.to_owned(), TrackFiles {
-            fetched_at: Instant::now(),
-            files: vec![file_id],
-            alternatives: Vec::new(),
-        });
+        index.insert(
+            id.to_owned(),
+            TrackFiles {
+                fetched_at: Instant::now(),
+                files: vec![file_id],
+                alternatives: Vec::new(),
+            },
+        );
     }
 }
 
 pub fn cached_file_ids(id: &str) -> Vec<FileId> {
-    FILE_IDS.read().ok().and_then(|index| index.get(id).map(|entry| entry.files.clone()))
+    FILE_IDS
+        .read()
+        .ok()
+        .and_then(|index| index.get(id).map(|entry| entry.files.clone()))
         .unwrap_or_default()
 }
 
-
-/// One level of alternative-chasing, and one only: substitutes do not chain in
-/// practice, and an unbounded walk over attacker-shaped data is not worth the
-/// two lines it would save.
+/// One level of alternative-chasing at most.
 fn resolve_cached(
     id: &str,
     index: &HashMap<String, TrackFiles>,
@@ -566,13 +490,7 @@ fn resolve_cached(
     Some(false)
 }
 
-/// The subset of `ids` whose audio is already on disk.
-///
-/// Pure filesystem — one path join and one attribute lookup per file, short
-/// circuiting on the first format that hits — so a screenful of rows costs
-/// microseconds and a whole playlist costs about a millisecond. Ids the engine
-/// has never parsed are simply absent from the result rather than reported as
-/// uncached, because "I do not know" and "no" are different answers.
+/// Subset of `ids` whose audio is on disk; unknown ids are omitted.
 pub fn cached_track_ids(ids: &[String], cache: Option<&Cache>) -> Vec<String> {
     let Some(cache) = cache else {
         return Vec::new();
@@ -586,8 +504,7 @@ pub fn cached_track_ids(ids: &[String], cache: Option<&Cache>) -> Vec<String> {
         .collect()
 }
 
-/// Which of `ids` count `file_id` among their known files. Memory only: this
-/// is how a removed file finds the marks it could have carried.
+/// Which of `ids` count `file_id` among their known files.
 pub fn ids_holding_file<'a>(ids: impl IntoIterator<Item = &'a String>, file_id: FileId) -> Vec<String> {
     let Ok(index) = FILE_IDS.read() else { return Vec::new(); };
     ids.into_iter()
@@ -602,46 +519,13 @@ pub fn missing_cached_track_ids(ids: &[String], cache: &Cache) -> Vec<String> {
     ids.iter().filter(|id| resolve_cached(id, &index, cache, true) == Some(false)).cloned().collect()
 }
 
-
-/// Resolved playlist track lists, keyed by the playlist's revision.
-///
-/// Opening a playlist re-resolved every row. The header fetch is unavoidable
-/// — it is what carries the revision — but the header's contents are bare URIs,
-/// so the tracks behind them came from extended-metadata batches: for a
-/// thousand-track playlist, 25 POSTs, a thousand payload parses and a thousand
-/// file probes, and then the revision was read out one line later and dropped.
-/// The revision is the playlist's own version stamp (the shell keeps it as
-/// `snapshot_id` and invalidates its own cache on it), so a list resolved for
-/// it is still current: same items, same order, same added timestamps.
-///
-/// Keyed by revision rather than by time: a TTL would decide an unchanged
-/// playlist had expired and re-fetch it, while a revision that has moved is
-/// itself the invalidation, immediately. Nothing here is served as-is except
-/// the list — the download marks are re-derived on every hit, because they are
-/// the one field that changes while the playlist does not.
-///
-/// The session is the other half of the key, because what is stored is not
-/// only the playlist: its availability verdicts are decided by a policy the
-/// session can change underneath the engine — a logout hands it a different
-/// account, and a reconnect can move the country or the user's catalogue
-/// attribute under the same one. A revision says nothing about any of that.
-/// Time is deliberately *not* in the key; the one verdict time alone overturns
-/// keeps its list out of the memo entirely, see [`remember_playlist_tracks`].
-static PLAYLIST_TRACKS_CACHE: LazyLock<Mutex<HashMap<PlaylistTracksKey, PlaylistTracksEntry>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Four playlists is what flipping between a few of them needs. This is a
-/// shortcut across a network round trip, not an archive of the library, and a
-/// large playlist's resolved list is a real amount of memory to hold.
+/// Revision- and policy-keyed memo of resolved playlist track lists. Download
+/// marks are always re-derived on hit.
 const PLAYLIST_TRACKS_CACHE_CAPACITY: usize = 4;
 
-/// What a memoized list is an answer for: one playlist's revision, resolved
-/// for one session.
-///
-/// The revision covers membership and order. The policy underneath it covers
-/// the availability verdicts the list carries, because those follow the
-/// session rather than the playlist and the revision cannot see a change to
-/// them.
+static PLAYLIST_TRACKS_CACHE: LazyLock<Mutex<BoundedCache<PlaylistTracksKey, Vec<TrackRef>>>> =
+    LazyLock::new(|| Mutex::new(BoundedCache::new(PLAYLIST_TRACKS_CACHE_CAPACITY, no_ttl)));
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PlaylistTracksKey {
     user: String,
@@ -650,8 +534,6 @@ struct PlaylistTracksKey {
     policy: AvailabilityPolicy,
 }
 
-/// Builds the key for a lookup or a store. The caller must pass the policy it
-/// resolved with, or the entry it just wrote is not the one it reads back.
 fn playlist_tracks_key(
     policy: &AvailabilityPolicy,
     user: &str,
@@ -666,62 +548,31 @@ fn playlist_tracks_key(
     }
 }
 
-struct PlaylistTracksEntry {
-    /// When these tracks were resolved. The stamp the shared eviction rule
-    /// ages entries by, not a freshness signal — the revision is the freshness
-    /// signal, and it is in the key.
-    fetched_at: Instant,
-    tracks: Vec<TrackRef>,
-}
-
 fn memo_playlist_tracks(
     policy: &AvailabilityPolicy,
     user: &str,
     id: &str,
     revision: &str,
 ) -> Option<Vec<TrackRef>> {
-    // An empty revision is not a version, so it can never key a hit: serving a
-    // list nothing has vouched for is worse than resolving it again.
     if revision.is_empty() {
         return None;
     }
-    let cache = PLAYLIST_TRACKS_CACHE.lock().ok()?;
-    cache
-        .get(&playlist_tracks_key(policy, user, id, revision))
-        .map(|entry| entry.tracks.clone())
+    let mut cache = PLAYLIST_TRACKS_CACHE.lock().ok()?;
+    cache.get(&playlist_tracks_key(policy, user, id, revision))
 }
 
-/// Whether a resolve may stand in for every later open of its revision.
-///
-/// A revision proves which items the playlist holds. It does not prove that
-/// this resolve saw all of them, and it says nothing about time:
-///
-/// - A resolve that dropped a source item — a metadata batch that exhausted
-///   its retries, an id the endpoint never answered for — is a *partial* list.
-///   Storing it would hide the missing rows for as long as the revision stands,
-///   because the hit path can only re-check the rows it has.
-/// - A row that is not out yet carries [`RELEASE_EMBARGO_REASON`], the one
-///   verdict that flips with nothing but the clock. Every other verdict is a
-///   property of the metadata and the policy, and the policy is in the key, so
-///   a list without an embargoed row can be kept.
+/// Partial resolves and lists containing time-dependent release embargoes are
+/// served to the caller but never memoized.
 fn playlist_resolve_is_memoizable(
     items: &[(SpotifyUri, Option<i64>)],
     tracks: &[TrackRef],
 ) -> bool {
-    // [`playlist_tracks_from_resolved`] restores exactly one row per source
-    // item it could place, so a short list is a resolve that lost rows.
     tracks.len() == items.len()
         && !tracks
             .iter()
             .any(|track| track.unavailable_reason.as_deref() == Some(RELEASE_EMBARGO_REASON))
 }
 
-/// Stores a resolved list for the revision it was resolved against, when that
-/// list can stand in for every later open of it ([`playlist_resolve_is_memoizable`]).
-///
-/// A partial resolve is served to the caller that made it — that is what a
-/// resolve returning what it could place has always done — it is simply never
-/// remembered as the revision's list.
 fn remember_playlist_tracks(
     policy: &AvailabilityPolicy,
     user: &str,
@@ -733,31 +584,11 @@ fn remember_playlist_tracks(
     if revision.is_empty() || !playlist_resolve_is_memoizable(items, tracks) {
         return;
     }
-    let Ok(mut cache) = PLAYLIST_TRACKS_CACHE.lock() else {
-        return;
-    };
-    let key = playlist_tracks_key(policy, user, id, revision);
-    let key_is_absent = !cache.contains_key(&key);
-    evict_oldest_for_fresh_key(
-        &mut cache,
-        PLAYLIST_TRACKS_CACHE_CAPACITY,
-        1,
-        key_is_absent,
-        |entry| entry.fetched_at,
-    );
-    cache.insert(
-        key,
-        PlaylistTracksEntry {
-            fetched_at: Instant::now(),
-            tracks: tracks.to_vec(),
-        },
-    );
+    if let Ok(mut cache) = PLAYLIST_TRACKS_CACHE.lock() {
+        cache.insert(playlist_tracks_key(policy, user, id, revision), tracks.to_vec());
+    }
 }
 
-/// A memoized list for this revision, this session's policy, with its download
-/// marks re-derived; or `None` when nothing is memoized for it — or the session
-/// index can no longer answer for one of its rows, since an id the engine has
-/// never parsed has no answer here and only a real resolve can supply one.
 #[cfg(test)]
 fn fresh_playlist_tracks(
     policy: &AvailabilityPolicy,
@@ -770,9 +601,8 @@ fn fresh_playlist_tracks(
     recompute_cached_marks(&mut tracks, cache).then_some(tracks)
 }
 
-/// Async counterpart of [`fresh_playlist_tracks`] that offloads bulk disk
-/// `stat()` checks in [`recompute_cached_marks`] onto `spawn_blocking` so large
-/// playlists never stall the 2-thread Tokio runtime.
+/// Offloads bulk disk `stat()` checks onto `spawn_blocking` so large playlists
+/// never stall the Tokio runtime.
 async fn fresh_playlist_tracks_async(
     policy: &AvailabilityPolicy,
     user: &str,
@@ -795,19 +625,10 @@ async fn fresh_playlist_tracks_async(
     .flatten()
 }
 
-/// Re-derives a memoized list's download marks, in place, the way a fresh
-/// parse derives them: a track is cached when one of *its own* files is on
-/// disk, with no alternative consulted. That is the question [`track_is_cached`]
-/// answers for a row in a list, and not the one [`cached_track_ids`] answers
-/// for a row about to play, which follows the substitute recording a
-/// region-locked track actually plays from.
-///
-/// `false` when the index has aged out one of these rows, so the caller falls
-/// back to a full resolve rather than reporting a mark it cannot support.
+/// Re-derives download marks in place; returns `false` if any track aged out of
+/// `FILE_IDS` so the caller falls back to a full resolve.
 fn recompute_cached_marks(tracks: &mut [TrackRef], cache: Option<&Cache>) -> bool {
     let Some(cache) = cache else {
-        // Without a cache directory nothing can be on disk, which is what a
-        // fresh parse concludes too.
         for track in tracks.iter_mut() {
             track.cached = false;
         }
@@ -835,14 +656,7 @@ fn recompute_cached_marks(tracks: &mut [TrackRef], cache: Option<&Cache>) -> boo
     true
 }
 
-/// Release year of an album, or `None` when the metadata carries no date.
-///
-/// The date protobuf is optional and librespot maps a missing one to year 0
-/// via `get_or_default`, so the zero has to be filtered out here: rendering
-/// "0" under a cover is worse than rendering nothing. Only the year is
-/// surfaced because librespot substitutes 1 January for an absent month and
-/// day, which would make a year-only release indistinguishable from a real
-/// New Year's Day one.
+/// Release year of an album; filters librespot's year-0 default for absent dates.
 fn album_year(album: &Album) -> Option<u32> {
     u32::try_from(album.date.as_utc().year())
         .ok()
@@ -865,7 +679,7 @@ pub fn album_ref(album: &Album) -> AlbumRef {
             .iter()
             .map(|artist| id_of(&artist.id))
             .collect(),
-        cover_url: cover_url(&album.covers),
+        cover_url: cover_url(&album.covers).unwrap_or_default(),
         year: album_year(album),
     }
 }
@@ -1105,20 +919,17 @@ fn parse_track_payload(
     Some(reference)
 }
 
-/// Parses one extended-metadata album payload into the protocol's `AlbumRef`
-/// shape. Returns `None` for unparseable or non-album payloads.
-fn parse_album_payload(entity_uri: &str, payload: &[u8]) -> Option<AlbumRef> {
+fn parse_album(entity_uri: &str, payload: &[u8]) -> Option<Album> {
     let message = librespot_protocol::metadata::Album::parse_from_bytes(payload).ok()?;
     let uri = SpotifyUri::from_uri(entity_uri).ok()?;
-    let album = Album::parse(&message, &uri).ok()?;
-    Some(album_ref(&album))
+    Album::parse(&message, &uri).ok()
 }
 
-/// Resolves a batch of track URIs into `TrackRef`s via the extended-metadata
-/// endpoint: URIs are deduplicated by id (playlists repeat tracks), fetched
-/// in ~40-URI batches in first-appearance order, and items that fail to
-/// resolve (episodes, local files, removed tracks) are skipped. No per-item or
-/// substitute follow-up requests are made from this response-critical path.
+fn parse_album_payload(entity_uri: &str, payload: &[u8]) -> Option<AlbumRef> {
+    parse_album(entity_uri, payload).map(|album| album_ref(&album))
+}
+
+/// Resolves deduplicated track URIs in first-appearance order via extended-metadata.
 pub async fn fetch_tracks<'a>(
     session: &Session,
     uris: impl IntoIterator<Item = &'a SpotifyUri>,
@@ -1127,9 +938,6 @@ pub async fn fetch_tracks<'a>(
     fetch_tracks_with_policy(session, uris, &policy).await
 }
 
-/// [`fetch_tracks`] for a caller that keys what it stores by the policy it
-/// resolved with: the verdicts and the key then come from one read of the
-/// session, rather than two that could disagree if the policy moved in between.
 async fn fetch_tracks_with_policy<'a>(
     session: &Session,
     uris: impl IntoIterator<Item = &'a SpotifyUri>,
@@ -1147,24 +955,12 @@ async fn fetch_tracks_with_policy<'a>(
 
 /// Resolves an explicitly opened song without fetching recommendations.
 pub async fn track_browse(session: &Session, id: &str) -> Result<TrackRef, String> {
-    if id.len() != 22 || !id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-        return Err("invalid Spotify track id".to_owned());
-    }
-    let uri = SpotifyUri::from_uri(&format!("spotify:track:{id}"))
-        .map_err(|error| format!("invalid Spotify track id: {error}"))?;
+    let uri = spotify_uri("track", id)?;
     fetch_tracks(session, [&uri])
         .await?
         .into_iter()
         .find(|track| track.id == id)
         .ok_or_else(|| "This song is no longer available on Spotify.".to_owned())
-}
-
-fn podcast_uri(kind: &str, id: &str) -> Result<SpotifyUri, String> {
-    if id.len() != 22 || !id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-        return Err(format!("invalid Spotify {kind} id"));
-    }
-    SpotifyUri::from_uri(&format!("spotify:{kind}:{id}"))
-        .map_err(|error| format!("invalid Spotify {kind} id: {error}"))
 }
 
 fn show_ref(show: &Show) -> ShowRef {
@@ -1174,7 +970,7 @@ fn show_ref(show: &Show) -> ShowRef {
         name: show.name.clone(),
         publisher: show.publisher.clone(),
         description: show.description.clone(),
-        cover_url: cover_url(&show.covers),
+        cover_url: cover_url(&show.covers).unwrap_or_default(),
     }
 }
 
@@ -1248,7 +1044,7 @@ fn parse_episode_payload(entity_uri: &str, payload: &[u8], policy: &Availability
 }
 
 pub async fn episode_browse(session: &Session, id: &str) -> Result<EpisodeRef, String> {
-    let uri = podcast_uri("episode", id)?;
+    let uri = spotify_uri("episode", id)?;
     let policy = AvailabilityPolicy::for_session(session);
     fetch_extended(
         session,
@@ -1262,10 +1058,7 @@ pub async fn episode_browse(session: &Session, id: &str) -> Result<EpisodeRef, S
     .ok_or_else(|| "This podcast episode is not available on Spotify.".to_owned())
 }
 
-/// Library rows for saved podcasts: name, publisher and a rail-sized cover,
-/// resolved in extended-metadata batches in the given order. Descriptions are
-/// left out — the rail never shows one and the show page fetches its own —
-/// and audiobooks are not podcasts.
+/// Library rows for saved podcasts (audiobooks excluded).
 pub(crate) async fn library_shows(session: &Session, uris: &[String]) -> Result<Vec<ShowRef>, String> {
     let parsed: Vec<SpotifyUri> = uris.iter().filter_map(|uri| SpotifyUri::from_uri(uri).ok()).collect();
     fetch_extended(session, parsed.iter(), ExtensionKind::SHOW_V4, |uri, payload| {
@@ -1284,14 +1077,14 @@ pub(crate) async fn library_shows(session: &Session, uris: &[String]) -> Result<
             name: show.name,
             publisher: show.publisher,
             description: String::new(),
-            cover_url: small.or_else(|| cover_url(&show.covers)),
+            cover_url: small.or_else(|| cover_url(&show.covers)).unwrap_or_default(),
         })
     })
     .await
 }
 
 pub async fn show_browse(session: &Session, id: &str) -> Result<ShowBrowse, String> {
-    let uri = podcast_uri("show", id)?;
+    let uri = spotify_uri("show", id)?;
     let show: Show = spclient_read(|| Show::get(session, &uri))
         .await
         .map_err(|error| format!("show fetch of {uri} failed: {error}"))?;
@@ -1306,7 +1099,7 @@ pub async fn show_browse(session: &Session, id: &str) -> Result<ShowBrowse, Stri
 }
 
 pub async fn show_episodes(session: &Session, id: &str, ids: &[String]) -> Result<Vec<EpisodeRef>, String> {
-    let uris: Vec<_> = ids.iter().map(|id| podcast_uri("episode", id)).collect::<Result<_, _>>()?;
+    let uris: Vec<_> = ids.iter().map(|id| spotify_uri("episode", id)).collect::<Result<_, _>>()?;
     let policy = AvailabilityPolicy::for_session(session);
     let mut episodes = fetch_extended(
         session,
@@ -1315,14 +1108,12 @@ pub async fn show_episodes(session: &Session, id: &str, ids: &[String]) -> Resul
         |uri, payload| parse_episode_payload(uri, payload, &policy),
     )
     .await?;
-    // fetch_extended already emits each resolved URI once, in source order.
     for episode in &mut episodes {
         episode.show_id = id.to_owned();
         episode.track.album_id = id.to_owned();
     }
     Ok(episodes)
 }
-
 
 #[derive(Deserialize)]
 struct PrivateProfileJson {
@@ -1399,19 +1190,16 @@ fn parse_profile_playlists(payload: &[u8], username: &str, name: &str) -> Result
             .and_then(|uri| uri.strip_prefix("spotify:user:"))
             .filter(|user| !user.is_empty())
             .unwrap_or(username).to_owned();
-        let owner_name = item.owner_name.filter(|owner| !owner.trim().is_empty())
-            .unwrap_or_else(|| if owner_id == username { name.to_owned() } else { String::new() });
+        let owner = item.owner_name.filter(|owner| !owner.trim().is_empty())
+            .unwrap_or_else(|| if owner_id == username && !name.is_empty() { name.to_owned() } else { owner_id.clone() });
         (!item.name.trim().is_empty()).then_some(PlaylistRef {
             id: id.to_base62().ok()?,
             uri: item.uri,
             name: item.name,
-            revision: None,
+            owner,
             owner_id,
-            owner_name,
-            description: None,
-            cover_url: item.image_url.as_deref().and_then(profile_artwork_url),
-            cover_urls: Vec::new(),
-            track_count: None,
+            cover_url: item.image_url.as_deref().and_then(profile_artwork_url).unwrap_or_default(),
+            ..PlaylistRef::default()
         })
     }).collect();
     Ok((playlists, row_count))
@@ -1429,14 +1217,7 @@ pub(crate) fn profile_username_path(username: &str) -> Result<String, String> {
         .collect())
 }
 
-#[derive(Clone)]
-struct ProfileHeaderEntry {
-    fetched_at: Instant,
-    profile: UserProfile,
-}
-
-/// Artwork/header facts shared with rootlist and full playlist browsing. No
-/// tracks are retained here, and one account cannot consume another's facts.
+/// Artwork/header facts shared with rootlist and playlist browsing, scoped per account.
 const PROFILE_PLAYLIST_METADATA_TTL: Duration = Duration::from_secs(300);
 const PROFILE_PLAYLIST_HEADER_CONCURRENCY: usize = 4;
 const PROFILE_PLAYLIST_COVER_TRACKS: usize = 4;
@@ -1445,39 +1226,30 @@ static PROFILE_PLAYLIST_REQUESTS: LazyLock<tokio::sync::Semaphore> =
 
 #[derive(Clone)]
 struct PlaylistMetadataEntry {
-    fetched_at: Instant,
     header: bool,
     playlist: PlaylistRef,
 }
 
-static PLAYLIST_METADATA: LazyLock<Mutex<HashMap<(String, String), PlaylistMetadataEntry>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static PLAYLIST_METADATA: LazyLock<Mutex<BoundedCache<(String, String), PlaylistMetadataEntry>>> =
+    LazyLock::new(|| {
+        Mutex::new(BoundedCache::new(MAX_PLAYLISTS, |_| {
+            Some(PROFILE_PLAYLIST_METADATA_TTL)
+        }))
+    });
 
-// Only active requests live here; facts remain in PLAYLIST_METADATA. A profile
-// and the visible library can ask for the same header without duplicating IO.
-static PLAYLIST_METADATA_PENDING: LazyLock<Mutex<HashMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static PLAYLIST_METADATA_PENDING: LazyLock<Singleflight<(String, String)>> =
+    LazyLock::new(Singleflight::new);
 
 async fn resolve_playlist_metadata(session: &Session, playlist: &PlaylistRef) -> Result<PlaylistRef, String> {
     let user = session.username();
     let key = (user.clone(), playlist.id.clone());
-    let pending = {
-        let mut pending = PLAYLIST_METADATA_PENDING.lock()
-            .map_err(|_| "playlist artwork requests are unavailable")?;
-        pending.retain(|_, entry| entry.strong_count() != 0);
-        if let Some(lock) = pending.get(&key).and_then(std::sync::Weak::upgrade) {
-            lock
-        } else {
-            let lock = Arc::new(tokio::sync::Mutex::new(()));
-            pending.insert(key.clone(), Arc::downgrade(&lock));
-            lock
-        }
-    };
+    let pending = PLAYLIST_METADATA_PENDING.acquire(&key, "playlist artwork requests are unavailable")?;
     let _request = pending.lock().await;
-    if let Some(metadata) = PLAYLIST_METADATA.lock()
+    if let Some(metadata) = PLAYLIST_METADATA
+        .lock()
         .map_err(|_| "playlist artwork metadata cache is unavailable")?
-        .get(&key)
-        .filter(|entry| entry.header && entry.fetched_at.elapsed() < PROFILE_PLAYLIST_METADATA_TTL)
+        .get_ref(&key, Instant::now())
+        .filter(|entry| entry.header)
         .map(|entry| entry.playlist.clone())
     {
         return Ok(metadata);
@@ -1488,7 +1260,7 @@ async fn resolve_playlist_metadata(session: &Session, playlist: &PlaylistRef) ->
     let body = spclient_read(|| async { session.spclient().request_as_json(&Method::GET, &endpoint, None, None).await }).await
         .map_err(|error| format!("playlist artwork GET {endpoint} failed: {error}"))?;
     let mut metadata = parse_profile_playlist_header(&body, playlist)?;
-    if metadata.cover_url.is_none() && metadata.track_count != Some(0) {
+    if metadata.cover_url.is_empty() && metadata.tracks_total != 0 {
         let uris = profile_cover_track_uris(&body)?;
         let tracks = fetch_tracks(session, uris.iter()).await?;
         let expected = uris.iter().enumerate()
@@ -1511,39 +1283,35 @@ pub async fn playlist_covers_browse(session: &Session, mut playlists: Vec<Playli
 }
 
 fn remember_playlist_metadata(user: &str, playlist: PlaylistRef, header: bool) {
-    let Ok(mut entries) = PLAYLIST_METADATA.lock() else { return };
+    let Ok(mut cache) = PLAYLIST_METADATA.lock() else { return };
     let key = (user.to_owned(), playlist.id.clone());
+    let now = Instant::now();
     // Undecorated rootlist rows must not erase recently resolved header facts.
-    if !header && entries.get(&key).is_some_and(|entry|
-        entry.header && entry.fetched_at.elapsed() < PROFILE_PLAYLIST_METADATA_TTL)
-    {
+    if !header && cache.get_ref(&key, now).is_some_and(|entry| entry.header) {
         return;
     }
-    let fresh = !entries.contains_key(&key);
-    evict_oldest_for_fresh_key(&mut entries, MAX_PLAYLISTS, 1, fresh, |entry| entry.fetched_at);
-    entries.insert(key, PlaylistMetadataEntry { fetched_at: Instant::now(), header, playlist });
+    cache.insert_at(key, PlaylistMetadataEntry { header, playlist }, now);
 }
 
 fn enrich_profile_playlist(playlist: &mut PlaylistRef, metadata: &PlaylistRef) {
-    // The public-list identity, title and ranking remain the source of truth.
-    if playlist.cover_url.is_none() {
+    if playlist.cover_url.is_empty() {
         playlist.cover_url.clone_from(&metadata.cover_url);
     }
     if playlist.cover_urls.is_empty() {
         playlist.cover_urls.clone_from(&metadata.cover_urls);
     }
-    if playlist.description.is_none() {
+    if playlist.description.is_empty() {
         playlist.description.clone_from(&metadata.description);
     }
-    if playlist.track_count.is_none() {
-        playlist.track_count = metadata.track_count;
+    if playlist.tracks_total == 0 {
+        playlist.tracks_total = metadata.tracks_total;
     }
     if !metadata.owner_id.is_empty() {
         if playlist.owner_id != metadata.owner_id {
             playlist.owner_id.clone_from(&metadata.owner_id);
-            playlist.owner_name.clone_from(&metadata.owner_name);
-        } else if playlist.owner_name.is_empty() {
-            playlist.owner_name.clone_from(&metadata.owner_name);
+            playlist.owner.clone_from(&metadata.owner);
+        } else if playlist.owner.is_empty() || playlist.owner == playlist.owner_id {
+            playlist.owner.clone_from(&metadata.owner);
         }
     }
 }
@@ -1570,22 +1338,28 @@ struct PlaylistHeaderAttributesJson {
 fn parse_profile_playlist_header(payload: &[u8], reference: &PlaylistRef) -> Result<PlaylistRef, String> {
     let header: PlaylistHeaderJson = serde_json::from_slice(payload)
         .map_err(|error| format!("unparseable playlist artwork header for {}: {error}", reference.id))?;
+    let owner_id = if header.owner_username.is_empty() {
+        reference.owner_id.clone()
+    } else {
+        header.owner_username.clone()
+    };
+    let owner = if header.owner_username.is_empty() || header.owner_username == reference.owner_id {
+        reference.owner.clone()
+    } else {
+        owner_id.clone()
+    };
     Ok(PlaylistRef {
         id: reference.id.clone(),
         uri: reference.uri.clone(),
         name: reference.name.clone(),
-        revision: header.revision.as_deref().and_then(protobuf_revision),
-        owner_name: if header.owner_username.is_empty() || header.owner_username == reference.owner_id {
-            reference.owner_name.clone()
-        } else { String::new() },
-        owner_id: if header.owner_username.is_empty() {
-            reference.owner_id.clone()
-        } else { header.owner_username },
-        description: header.attributes.description.as_deref().and_then(playlist_description),
+        snapshot_id: header.revision.as_deref().and_then(protobuf_revision).unwrap_or_default(),
+        owner,
+        owner_id,
+        description: header.attributes.description.as_deref().and_then(playlist_description).unwrap_or_default(),
         cover_url: rootlist_cover(&header.attributes.artwork)
-            .as_deref().and_then(profile_artwork_url),
-        cover_urls: Vec::new(),
-        track_count: header.length,
+            .as_deref().and_then(profile_artwork_url).unwrap_or_default(),
+        tracks_total: header.length.unwrap_or(0),
+        ..PlaylistRef::default()
     })
 }
 
@@ -1593,24 +1367,21 @@ async fn enrich_profile_playlists(session: &Session, playlists: &mut [PlaylistRe
     let user = session.username();
     let mut unresolved = Vec::new();
     {
-        let entries = PLAYLIST_METADATA.lock()
+        let cache = PLAYLIST_METADATA.lock()
             .map_err(|_| "playlist artwork metadata cache is unavailable")?;
+        let now = Instant::now();
         for (index, playlist) in playlists.iter_mut().enumerate() {
-            let cached = entries.get(&(user.clone(), playlist.id.clone()))
-                .filter(|entry| entry.fetched_at.elapsed() < PROFILE_PLAYLIST_METADATA_TTL);
+            let cached = cache.get_ref(&(user.clone(), playlist.id.clone()), now);
             if let Some(entry) = cached {
                 enrich_profile_playlist(playlist, &entry.playlist);
             }
-            if playlist.cover_url.is_none() && playlist.cover_urls.is_empty()
+            if playlist.cover_url.is_empty() && playlist.cover_urls.is_empty()
                 && !cached.is_some_and(|entry| entry.header)
             {
                 unresolved.push((index, playlist.clone()));
             }
         }
     }
-    // Header and up to four source URIs share one playlist request. Only
-    // playlists without artwork resolve those URIs in a metadata batch.
-    // Results are placed back by index: concurrent completion cannot re-rank.
     let resolved: Vec<(usize, PlaylistRef)> = stream::iter(unresolved)
         .map(|(index, playlist)| {
             async move {
@@ -1629,12 +1400,7 @@ async fn enrich_profile_playlists(session: &Session, playlists: &mut [PlaylistRe
 fn profile_cover_track_uris(payload: &[u8]) -> Result<Vec<SpotifyUri>, String> {
     #[derive(Deserialize)]
     struct Sample {
-        contents: SampleContents,
-    }
-    #[derive(Deserialize)]
-    struct SampleContents {
-        #[serde(default)]
-        items: Vec<RootlistItemJson>,
+        contents: Items<RootlistItemJson>,
     }
     let sample: Sample = serde_json::from_slice(payload)
         .map_err(|error| format!("unparseable profile playlist cover sample: {error}"))?;
@@ -1659,48 +1425,32 @@ fn playlist_track_cover_urls(tracks: &[TrackRef]) -> Vec<String> {
     urls
 }
 
-// Header-only, on demand. Per-key coalescing deduplicates concurrent opens of
-// the same profile without holding the cache map lock across network I/O.
-static PROFILE_HEADERS: LazyLock<Mutex<HashMap<(String, String), ProfileHeaderEntry>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static PROFILE_HEADERS: LazyLock<Mutex<BoundedCache<(String, String), UserProfile>>> =
+    LazyLock::new(|| {
+        Mutex::new(BoundedCache::new(64, |_| {
+            Some(PROFILE_PLAYLIST_METADATA_TTL)
+        }))
+    });
 
-static PROFILE_HEADERS_PENDING: LazyLock<
-    Mutex<HashMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static PROFILE_HEADERS_PENDING: LazyLock<Singleflight<(String, String)>> =
+    LazyLock::new(Singleflight::new);
 
 async fn user_profile_header(session: &Session, username: &str) -> Result<UserProfile, String> {
-    const TTL: Duration = Duration::from_secs(300);
     let encoded = profile_username_path(username)?;
     let key = (session.username(), username.to_owned());
     if let Some(profile) = PROFILE_HEADERS
         .lock()
         .map_err(|_| "profile header cache is unavailable")?
         .get(&key)
-        .filter(|entry| entry.fetched_at.elapsed() < TTL)
-        .map(|entry| entry.profile.clone())
     {
         return Ok(profile);
     }
-    let pending = {
-        let mut pending = PROFILE_HEADERS_PENDING
-            .lock()
-            .map_err(|_| "profile header requests are unavailable")?;
-        pending.retain(|_, entry| entry.strong_count() != 0);
-        if let Some(lock) = pending.get(&key).and_then(std::sync::Weak::upgrade) {
-            lock
-        } else {
-            let lock = Arc::new(tokio::sync::Mutex::new(()));
-            pending.insert(key.clone(), Arc::downgrade(&lock));
-            lock
-        }
-    };
+    let pending = PROFILE_HEADERS_PENDING.acquire(&key, "profile header requests are unavailable")?;
     let _request = pending.lock().await;
     if let Some(profile) = PROFILE_HEADERS
         .lock()
         .map_err(|_| "profile header cache is unavailable")?
         .get(&key)
-        .filter(|entry| entry.fetched_at.elapsed() < TTL)
-        .map(|entry| entry.profile.clone())
     {
         return Ok(profile);
     }
@@ -1710,17 +1460,8 @@ async fn user_profile_header(session: &Session, username: &str) -> Result<UserPr
     .await
     .map_err(|error| format!("private user profile request failed: {error}"))?;
     let profile = parse_user_profile(&payload, username)?;
-    if let Ok(mut entries) = PROFILE_HEADERS.lock() {
-        entries.retain(|_, entry| entry.fetched_at.elapsed() < TTL);
-        let fresh = !entries.contains_key(&key);
-        evict_oldest_for_fresh_key(&mut entries, 64, 1, fresh, |entry| entry.fetched_at);
-        entries.insert(
-            key,
-            ProfileHeaderEntry {
-                fetched_at: Instant::now(),
-                profile: profile.clone(),
-            },
-        );
+    if let Ok(mut cache) = PROFILE_HEADERS.lock() {
+        cache.insert(key, profile.clone());
     }
     Ok(profile)
 }
@@ -1734,7 +1475,7 @@ pub async fn user_profile_browse(
     let mut profile = user_profile_header(session, username).await?;
     let user = session.username();
     for playlist in known_playlists {
-        if playlist.cover_url.is_some() || !playlist.cover_urls.is_empty() {
+        if !playlist.cover_url.is_empty() || !playlist.cover_urls.is_empty() {
             remember_playlist_metadata(&user, playlist.clone(), false);
         }
     }
@@ -2056,12 +1797,12 @@ async fn artist_radio_browse(
     }
     let seed = resolved.remove(0);
     let tracks = ranked_radio_tracks(seed.clone(), resolved);
-    let portrait_url = artist_portrait(&artist);
+    let cover_url = artist_portrait(&artist).unwrap_or_default();
     let seed_artist = ArtistRef {
         id: artist_id,
         uri: uri_of(&artist.id),
         name: artist.name,
-        portrait_url,
+        cover_url,
     };
     Ok(RadioBrowse {
         seed,
@@ -2121,77 +1862,58 @@ pub async fn playlist_recommendations_browse(
 
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 struct RootlistItemJson {
-    #[serde(default)]
     uri: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 struct RootlistMetaItemJson {
-    /// playlist4_external.proto MetaItem.revision uses protobuf-JSON bytes.
-    #[serde(default)]
     revision: Option<String>,
-    #[serde(default)]
     length: Option<i64>,
-    #[serde(default, rename = "ownerUsername")]
+    #[serde(rename = "ownerUsername")]
     owner_username: Option<String>,
-    #[serde(default)]
     attributes: Option<RootlistAttributesJson>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 struct RootlistAttributesJson {
-    #[serde(default)]
     name: Option<String>,
-    /// Playlist picture file id, base64 (protobuf-JSON bytes mapping).
-    #[serde(default)]
     picture: Option<String>,
-    #[serde(default, rename = "pictureSize")]
-    picture_size: Vec<PictureSizeJson>,
-}
-
-#[derive(Default, Deserialize)]
-struct PictureSizeJson {
-    #[serde(default)]
-    url: Option<String>,
+    #[serde(rename = "pictureSize")]
+    picture_size: Vec<UrlJson>,
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
+    hex::encode(bytes)
+}
+
+fn decode_base64_nonempty(encoded: &str) -> Option<Vec<u8>> {
+    if encoded.is_empty() {
+        return None;
     }
-    out
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(encoded))
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(encoded))
+        .ok()
+        .filter(|bytes| !bytes.is_empty())
 }
 
 fn protobuf_revision(encoded: &str) -> Option<String> {
-    base64::engine::general_purpose::STANDARD.decode(encoded)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(encoded))
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(encoded))
-        .ok().filter(|bytes| !bytes.is_empty()).map(|bytes| hex(&bytes))
+    decode_base64_nonempty(encoded).map(|bytes| hex(&bytes))
 }
 
-/// Cover for a rootlist playlist: the raw `picture` file id (base64 bytes)
-/// maps 1:1 to the canonical `https://i.scdn.co/image/{hex}` URL and wins
-/// over ready-made `pictureSize` URLs (which may be mosaic-style crops).
-/// The protobuf-JSON bytes field is standard padded base64; URL-safe (and
-/// unpadded) spellings are accepted too so a server variant can never drop
-/// every cover.
+/// Raw base64 `picture` file id wins over `pictureSize` fallback URLs.
 fn rootlist_cover(attributes: &RootlistAttributesJson) -> Option<String> {
-    if let Some(picture) = attributes
+    if let Some(bytes) = attributes
         .picture
         .as_deref()
-        .filter(|picture| !picture.is_empty())
+        .and_then(decode_base64_nonempty)
     {
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(picture)
-            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(picture))
-            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(picture))
-            .ok();
-        if let Some(bytes) = decoded.filter(|bytes| !bytes.is_empty()) {
-            return Some(format!("{COVER_BASE}{}", hex(&bytes)));
-        }
+        return Some(format!("{COVER_BASE}{}", hex(&bytes)));
     }
     attributes
         .picture_size
@@ -2214,24 +1936,22 @@ fn playlist_ref_from_rootlist(
         return None;
     };
     let attributes = meta.attributes.as_ref();
+    let owner_id = meta
+        .owner_username
+        .clone()
+        .filter(|owner| !owner.is_empty())
+        .or(user)
+        .unwrap_or_default();
     Some(PlaylistRef {
         id: id.to_base62().unwrap_or_default(),
         uri: raw_uri.to_owned(),
         name: attributes.and_then(|a| a.name.clone()).unwrap_or_default(),
-        revision: meta.revision.as_deref().and_then(protobuf_revision),
-        owner_id: meta
-            .owner_username
-            .clone()
-            .filter(|owner| !owner.is_empty())
-            .or(user)
-            .unwrap_or_default(),
-        // The rootlist carries owner usernames but no display names or
-        // descriptions; descriptions arrive from playlist metadata/search.
-        description: None,
-        owner_name: String::new(),
-        cover_url: attributes.and_then(rootlist_cover),
-        cover_urls: Vec::new(),
-        track_count: meta.length.and_then(|length| u32::try_from(length).ok()),
+        snapshot_id: meta.revision.as_deref().and_then(protobuf_revision).unwrap_or_default(),
+        owner: owner_id.clone(),
+        owner_id,
+        cover_url: attributes.and_then(rootlist_cover).unwrap_or_default(),
+        tracks_total: meta.length.and_then(|length| u32::try_from(length).ok()).unwrap_or(0),
+        ..PlaylistRef::default()
     })
 }
 
@@ -2439,8 +2159,7 @@ pub async fn playlist_tree_browse(
 // ---------------------------------------------------------------------------
 
 fn playlist_uri(id: &str) -> Result<SpotifyUri, String> {
-    SpotifyUri::from_uri(&format!("spotify:playlist:{id}"))
-        .map_err(|error| format!("invalid playlist id: {error}"))
+    spotify_uri("playlist", id)
 }
 
 const PLAYLIST_MEMBERSHIP_PAGE_SIZE: usize = 1_000;
@@ -2449,13 +2168,7 @@ const PLAYLIST_MEMBERSHIP_PAGE_SIZE: usize = 1_000;
 struct PlaylistMembershipPage {
     revision: String,
     length: usize,
-    contents: PlaylistMembershipContents,
-}
-
-#[derive(Deserialize)]
-struct PlaylistMembershipContents {
-    #[serde(default)]
-    items: Vec<RootlistItemJson>,
+    contents: Items<RootlistItemJson>,
 }
 
 fn parse_playlist_membership_page(payload: &[u8]) -> Result<PlaylistMembershipPage, String> {
@@ -2468,7 +2181,7 @@ fn parse_playlist_membership_page(payload: &[u8]) -> Result<PlaylistMembershipPa
 }
 
 fn append_playlist_membership_page(
-    membership: &mut spotifine_common::protocol::PlaylistMembership,
+    membership: &mut PlaylistMembership,
     page: PlaylistMembershipPage,
     offset: usize,
 ) -> Result<(usize, bool), String> {
@@ -2494,9 +2207,9 @@ fn append_playlist_membership_page(
 pub async fn playlist_membership_browse(
     session: &Session,
     id: &str,
-) -> Result<spotifine_common::protocol::PlaylistMembership, String> {
+) -> Result<PlaylistMembership, String> {
     playlist_uri(id)?;
-    let mut membership = spotifine_common::protocol::PlaylistMembership {
+    let mut membership = PlaylistMembership {
         id: id.to_owned(),
         ..Default::default()
     };
@@ -2533,11 +2246,7 @@ fn playlist_items(playlist: &Playlist) -> Vec<(SpotifyUri, Option<i64>)> {
         .collect()
 }
 
-/// What a playlist's resolved rows are an answer for: its revision, for this
-/// account, under this availability policy — the same facts that key
-/// [`PLAYLIST_TRACKS_CACHE`], spelled out so they can cross the process
-/// boundary and come back with the caller's held rows. `None` for a playlist
-/// without a revision, which nothing can vouch for.
+/// Key naming the exact revision, account, and policy a playlist's rows depend on.
 fn playlist_rows_key(user: &str, revision: &str, policy: &AvailabilityPolicy) -> Option<String> {
     (!revision.is_empty()).then(|| format!(
         "{revision}:{user}:{}:{}:{}",
@@ -2545,12 +2254,7 @@ fn playlist_rows_key(user: &str, revision: &str, policy: &AvailabilityPolicy) ->
     ))
 }
 
-/// Download marks for rows the caller already holds, without sending them.
-///
-/// The persistent cache index answers with no metadata at all whenever it
-/// accounts for every cached file. Otherwise the rows are resolved as an open
-/// always resolved them (the memo first) and only their marks are kept; that
-/// resolve also teaches the index the files it finds.
+/// Download marks for rows the caller already holds, preferring `cache_index`.
 async fn held_playlist_marks(
     session: &Session,
     id: &str,
@@ -2581,24 +2285,14 @@ async fn held_playlist_marks(
     cached.dedup();
     Ok(cached)
 }
-/// Positional edits require a row for every source slot, not just every
-/// supported URI. A short source response is not proof either.
+
+/// Positional edits require a row for every source slot.
 fn playlist_rows_complete(source_count: i32, source_rows: usize, resolved_rows: usize) -> bool {
     usize::try_from(source_count).ok() == Some(source_rows) && resolved_rows == source_rows
 }
 
-
-/// Playlist header and tracks via the spclient playlist4 endpoint.
-///
-/// The header is fetched every time — it is where the revision comes from.
-/// When `held_key` names the rows that revision resolves to (see
-/// [`playlist_rows_key`]), the caller already has them: the answer is
-/// [`PlaylistRead::Unchanged`], carrying only the marks that can move under
-/// unchanged rows. Otherwise the track list is served from
-/// [`PLAYLIST_TRACKS_CACHE`] when that revision has already been resolved for
-/// the session's current policy. A resolve that could not place every item is
-/// returned but never remembered, and carries no key, so the next open tries
-/// for the rows it is missing instead of inheriting them.
+/// Playlist header and tracks via spclient playlist4; returns `Unchanged` when
+/// `held_key` matches the current revision and availability policy.
 pub async fn playlist_browse(
     session: &Session,
     id: &str,
@@ -2654,28 +2348,24 @@ pub async fn playlist_browse(
     let rows_complete = playlist_rows_complete(
         playlist.length, playlist.contents.items.len(), tracks.len());
     crate::cache_index::save_if_dirty();
-    remember_playlist_metadata(&user, PlaylistRef {
+    let owner = PlaylistRef::display_owner(&owner_id, &owner_name);
+    let playlist_meta = PlaylistRef {
         id: id_of(&playlist.id),
         uri: uri_of(&playlist.id),
         name: playlist.name().to_owned(),
-        revision: (!revision.is_empty()).then(|| revision.clone()),
-        owner_id: owner_id.clone(),
-        owner_name: owner_name.clone(),
-        description: playlist_description(&playlist.attributes.description),
-        cover_url: playlist_attributes_cover(&playlist.attributes),
-        cover_urls: playlist_track_cover_urls(&tracks),
-        track_count: u32::try_from(playlist.length).ok(),
-    }, true);
-    Ok(PlaylistRead::Changed(spotifine_common::protocol::PlaylistBrowse {
-        id: id_of(&playlist.id),
-        uri: uri_of(&playlist.id),
-        name: playlist.name().to_owned(),
-        revision: (!revision.is_empty()).then_some(revision),
+        snapshot_id: revision.clone(),
+        owner,
         owner_id,
-        description: playlist_description(&playlist.attributes.description),
-        owner_name,
-        cover_url: playlist_attributes_cover(&playlist.attributes),
-        tracks,
+        description: playlist_description(&playlist.attributes.description).unwrap_or_default(),
+        cover_url: playlist_attributes_cover(&playlist.attributes).unwrap_or_default(),
+        cover_urls: cover_urls_from_tracks(&tracks),
+        tracks_total: tracks.len() as u32,
+        ..PlaylistRef::default()
+    };
+    remember_playlist_metadata(&user, playlist_meta.clone(), true);
+    Ok(PlaylistRead::Changed(PlaylistBrowse {
+        playlist: playlist_meta,
+        tracks: tracks.into(),
         rows_complete,
         excluded_track_ids: Vec::new(),
         tracks_key: key.filter(|_| standing && rows_complete),
@@ -2701,14 +2391,12 @@ fn playlist_attributes_cover(
 pub async fn album_browse(
     session: &Session,
     id: &str,
-) -> Result<spotifine_common::protocol::AlbumBrowse, String> {
-    let uri = SpotifyUri::from_uri(&format!("spotify:album:{id}"))
-        .map_err(|error| format!("invalid album id: {error}"))?;
+) -> Result<AlbumBrowse, String> {
+    let uri = spotify_uri("album", id)?;
     let album: Album = spclient_read(|| Album::get(session, &uri))
         .await
         .map_err(|error| format!("album fetch of {uri} failed: {error}"))?;
     let album_uri = uri_of(&album.id);
-    // Both only need the album metadata, so they share one round trip of wait.
     let (tracks, counts) = tokio::join!(
         fetch_tracks(session, album.tracks()),
         album_playcounts(session, &album_uri, album.tracks().count()),
@@ -2718,28 +2406,12 @@ pub async fn album_browse(
         Ok(counts) => apply_playcounts(&mut tracks, &counts),
         Err(error) => eprintln!("album play counts unavailable: {error}"),
     }
-    Ok(spotifine_common::protocol::AlbumBrowse {
-        id: id_of(&album.id),
-        uri: album_uri,
-        name: album.name.clone(),
-        artist_names: album
-            .artists
-            .iter()
-            .map(|artist| artist.name.clone())
-            .collect(),
-        artist_ids: album
-            .artists
-            .iter()
-            .map(|artist| id_of(&artist.id))
-            .collect(),
-        cover_url: cover_url(&album.covers),
-        year: album_year(&album),
+    Ok(AlbumBrowse {
+        album: album_ref(&album),
         tracks,
     })
 }
 
-/// Resolves a batch of album URIs into `AlbumRef`s via the extended-metadata
-/// endpoint, preserving order and skipping albums that fail to resolve.
 async fn fetch_albums<'a>(
     session: &Session,
     uris: impl IntoIterator<Item = &'a SpotifyUri>,
@@ -2747,15 +2419,7 @@ async fn fetch_albums<'a>(
     fetch_extended(session, uris, ExtensionKind::ALBUM_V4, parse_album_payload).await
 }
 
-/// Artist artwork: the bare `portrait` list first, then the `portrait_group`
-/// image group.
-///
-/// The fallback is not defensive, it is the normal path: ARTIST_V4 leaves
-/// `portrait` empty and puts the three sizes (160/320/640) in `portrait_group`
-/// instead — verified live against Taylor Swift, The Weeknd and Drake
-/// (2026-08-19), all three of which report `portraits=0, portrait_group=3`.
-/// Reading only `portraits`, as this did, meant every artist page rendered a
-/// monogram tile.
+/// ARTIST_V4 usually populates `portrait_group` rather than `portraits`.
 fn artist_portrait(artist: &Artist) -> Option<String> {
     cover_url(&artist.portraits).or_else(|| cover_url(&artist.portrait_group))
 }
@@ -2783,133 +2447,69 @@ impl ArtistVisualIdentity {
     }
 }
 
-struct WireReader<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-
-impl<'a> WireReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
+fn wire(encode: impl FnOnce(&mut CodedOutputStream<'_>) -> protobuf::Result<()>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut out = CodedOutputStream::vec(&mut bytes);
+        let _ = encode(&mut out);
+        let _ = out.flush();
     }
-
-    fn varint(&mut self) -> Option<u64> {
-        let mut value = 0u64;
-        for shift in (0..70).step_by(7) {
-            let byte = *self.bytes.get(self.position)?;
-            self.position += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Some(value);
-            }
-        }
-        None
-    }
-
-    fn field(&mut self) -> Option<(u32, u8)> {
-        let tag = self.varint()?;
-        Some((u32::try_from(tag >> 3).ok()?, u8::try_from(tag & 7).ok()?))
-    }
-
-    fn bytes(&mut self) -> Option<&'a [u8]> {
-        let length = usize::try_from(self.varint()?).ok()?;
-        let end = self.position.checked_add(length)?;
-        let value = self.bytes.get(self.position..end)?;
-        self.position = end;
-        Some(value)
-    }
-
-    fn skip(&mut self, wire_type: u8) -> bool {
-        match wire_type {
-            0 => self.varint().is_some(),
-            1 => {
-                self.position = self.position.saturating_add(8);
-                self.position <= self.bytes.len()
-            }
-            2 => self.bytes().is_some(),
-            5 => {
-                self.position = self.position.saturating_add(4);
-                self.position <= self.bytes.len()
-            }
-            _ => false,
-        }
-    }
-
-    fn done(&self) -> bool {
-        self.position >= self.bytes.len()
-    }
+    bytes
 }
 
 fn visual_flat_file_url(payload: &[u8]) -> Option<String> {
-    let mut reader = WireReader::new(payload);
-    while !reader.done() {
-        let (field, wire_type) = reader.field()?;
-        if field == 1 && wire_type == 2 {
-            return std::str::from_utf8(reader.bytes()?)
-                .ok()
-                .filter(|url| !url.is_empty())
-                .map(str::to_owned);
-        }
-        if !reader.skip(wire_type) {
-            return None;
+    let mut input = CodedInputStream::from_bytes(payload);
+    while let Some(tag) = input.read_raw_tag_or_eof().ok()? {
+        match tag {
+            10 => return Some(input.read_string().ok()?).filter(|url| !url.is_empty()),
+            other => protobuf::rt::skip_field_for_tag(other, &mut input).ok()?,
         }
     }
     None
 }
 
 fn visual_instance(payload: &[u8]) -> Option<(u64, String)> {
-    let mut reader = WireReader::new(payload);
+    let mut input = CodedInputStream::from_bytes(payload);
     let mut url = None;
     let mut size = 0;
-    while !reader.done() {
-        let (field, wire_type) = reader.field()?;
-        match (field, wire_type) {
-            (1, 2) => url = visual_flat_file_url(reader.bytes()?),
-            (2, 0) => size = reader.varint()?,
-            _ if !reader.skip(wire_type) => return None,
-            _ => {}
+    while let Some(tag) = input.read_raw_tag_or_eof().ok()? {
+        match tag {
+            10 => url = visual_flat_file_url(&input.read_bytes().ok()?),
+            16 => size = input.read_uint64().ok()?,
+            other => protobuf::rt::skip_field_for_tag(other, &mut input).ok()?,
         }
     }
     Some((size, url?))
 }
 
 fn visual_group_url(payload: &[u8]) -> Option<String> {
-    let mut reader = WireReader::new(payload);
-    let mut best = None;
-    while !reader.done() {
-        let (field, wire_type) = reader.field()?;
-        if field == 1 && wire_type == 2 {
-            if let Some(candidate) = visual_instance(reader.bytes()?) {
-                if best
-                    .as_ref()
-                    .is_none_or(|current: &(u64, String)| candidate.0 >= current.0)
-                {
-                    best = Some(candidate);
+    let mut input = CodedInputStream::from_bytes(payload);
+    let mut best: Option<(u64, String)> = None;
+    while let Some(tag) = input.read_raw_tag_or_eof().ok()? {
+        match tag {
+            10 => {
+                if let Some(candidate) = visual_instance(&input.read_bytes().ok()?) {
+                    if best.as_ref().is_none_or(|current| candidate.0 >= current.0) {
+                        best = Some(candidate);
+                    }
                 }
             }
-        } else if !reader.skip(wire_type) {
-            return None;
+            other => protobuf::rt::skip_field_for_tag(other, &mut input).ok()?,
         }
     }
     best.map(|(_, url)| url)
 }
 
 fn parse_artist_visual_identity(payload: &[u8]) -> Option<ArtistVisualIdentity> {
-    let mut reader = WireReader::new(payload);
+    let mut input = CodedInputStream::from_bytes(payload);
     let mut visuals = ArtistVisualIdentity::default();
-    while !reader.done() {
-        let (field, wire_type) = reader.field()?;
-        if wire_type == 2 && matches!(field, 1 | 2 | 5 | 6) {
-            let url = visual_group_url(reader.bytes()?);
-            match field {
-                1 => visuals.square_cover = url,
-                2 => visuals.sixteen_by_nine = url,
-                5 => visuals.square_full_bleed = url,
-                6 => visuals.wide_full_bleed = url,
-                _ => unreachable!(),
-            }
-        } else if !reader.skip(wire_type) {
-            return None;
+    while let Some(tag) = input.read_raw_tag_or_eof().ok()? {
+        match tag {
+            10 => visuals.square_cover = visual_group_url(&input.read_bytes().ok()?),
+            18 => visuals.sixteen_by_nine = visual_group_url(&input.read_bytes().ok()?),
+            42 => visuals.square_full_bleed = visual_group_url(&input.read_bytes().ok()?),
+            50 => visuals.wide_full_bleed = visual_group_url(&input.read_bytes().ok()?),
+            other => protobuf::rt::skip_field_for_tag(other, &mut input).ok()?,
         }
     }
     (visuals.header().is_some() || visuals.biography().is_some()).then_some(visuals)
@@ -2919,15 +2519,12 @@ async fn artist_visual_identity(
     session: &Session,
     artist_uri: &SpotifyUri,
 ) -> Result<Option<ArtistVisualIdentity>, String> {
-    // The entity service only returns visual identity when identity is part of
-    // the same request. Asking for VISUAL_IDENTITY_TRAIT alone succeeds with
-    // an empty response, which previously hid the dedicated wide header.
+    // VISUAL_IDENTITY_TRAIT requires IDENTITY_TRAIT in the same request.
     let mut request = build_batched_request(
         std::slice::from_ref(artist_uri),
         ExtensionKind::VISUAL_IDENTITY_TRAIT,
         &session.country(),
     );
-
     request.entity_request[0].query.insert(
         0,
         ExtensionQuery {
@@ -2944,47 +2541,12 @@ async fn artist_visual_identity(
         .map(|(_, payload)| payload);
     Ok(payload.as_deref().and_then(parse_artist_visual_identity))
 }
-/// The narrow Canvas request schema from Spotify's official protobuf:
-///
-/// ```text
-/// message EntityCanvazRequest {
-///   message Entity { string entityUri = 1; string etag = 2; }
-///   repeated Entity entities = 1;
-/// }
-/// ```
-///
-/// librespot-protocol 0.8 includes only the nested response record, so the
-/// request is encoded here with the same bounded wire reader/writer style as
-/// the artist visual-identity parser below.
+
+/// Encodes `EntityCanvazRequest { repeated Entity entities = 1; }` where
+/// `Entity { string entityUri = 1; }`.
 fn canvas_request(uri: &str) -> Vec<u8> {
-    fn varint_len(mut value: usize) -> usize {
-        let mut length = 1;
-        while value >= 0x80 {
-            value >>= 7;
-            length += 1;
-        }
-        length
-    }
-
-    fn push_varint(output: &mut Vec<u8>, mut value: usize) {
-        while value >= 0x80 {
-            output.push((value as u8) | 0x80);
-            value >>= 7;
-        }
-        output.push(value as u8);
-    }
-
-    let entity_len = 1 + varint_len(uri.len()) + uri.len();
-    let mut entity = Vec::with_capacity(1 + varint_len(uri.len()) + uri.len());
-    entity.push(0x0a);
-    push_varint(&mut entity, uri.len());
-    entity.extend_from_slice(uri.as_bytes());
-
-    let mut request = Vec::with_capacity(1 + varint_len(entity_len) + entity_len);
-    request.push(0x0a);
-    push_varint(&mut request, entity_len);
-    request.extend_from_slice(&entity);
-    request
+    let entity = wire(|out| out.write_string(1, uri));
+    wire(|out| out.write_bytes(1, &entity))
 }
 
 fn normalize_canvas_track_uri(id: &str) -> Result<String, String> {
@@ -3006,25 +2568,20 @@ fn canvas_type_name(kind: canvaz::Type) -> Option<&'static str> {
     }
 }
 
-/// Parses the stale outer response with the generated 0.8 nested message.
-///
-/// The generated `EntityCanvazResponse` is empty because its checked-in
-/// extraction predates the repeated `canvases = 1` field. Its nested `Canvaz`
-/// record is still authoritative for the URL/type field numbers, so only the
-/// one missing outer repeated-message layer is hand-decoded.
+/// Decodes outer `EntityCanvazResponse { repeated Canvaz canvases = 1; }`
+/// using the generated nested `Canvaz` message.
 fn parse_canvas_response(payload: &[u8], track_uri: &str) -> Result<Option<Canvas>, String> {
-    let mut reader = WireReader::new(payload);
-    while !reader.done() {
-        let (field, wire_type) = reader
-            .field()
-            .ok_or_else(|| "invalid Canvas response field".to_owned())?;
-        if field == 1 && wire_type == 2 {
-            let record = canvaz::entity_canvaz_response::Canvaz::parse_from_bytes(
-                reader
-                    .bytes()
-                    .ok_or_else(|| "invalid Canvas response record".to_owned())?,
-            )
-            .map_err(|error| format!("invalid Canvas response record: {error}"))?;
+    let mut input = CodedInputStream::from_bytes(payload);
+    while let Some(tag) = input
+        .read_raw_tag_or_eof()
+        .map_err(|error| format!("invalid Canvas response field: {error}"))?
+    {
+        if tag == 10 {
+            let bytes = input
+                .read_bytes()
+                .map_err(|error| format!("invalid Canvas response record: {error}"))?;
+            let record = canvaz::entity_canvaz_response::Canvaz::parse_from_bytes(&bytes)
+                .map_err(|error| format!("invalid Canvas response record: {error}"))?;
             if !record.entity_uri.is_empty() && record.entity_uri != track_uri {
                 continue;
             }
@@ -3043,22 +2600,18 @@ fn parse_canvas_response(payload: &[u8], track_uri: &str) -> Result<Option<Canva
                     canvas_type: canvas_type.to_owned(),
                 }));
             }
-        } else if !reader.skip(wire_type) {
-            return Err("invalid Canvas response wire type".to_owned());
+        } else {
+            protobuf::rt::skip_field_for_tag(tag, &mut input)
+                .map_err(|error| format!("invalid Canvas response wire type: {error}"))?;
         }
     }
     Ok(None)
 }
 
 /// Authenticated, on-demand Canvas lookup for one current track.
-///
-/// Spotify's official client posts the protobuf request to the spclient
-/// `/canvaz-cache/v0/canvases` endpoint. Only positive/negative answers are
-/// cached; transport/parse failures remain errors so a later panel open may
-/// retry them.
 pub async fn canvas_browse(session: &Session, id: &str) -> Result<Option<Canvas>, String> {
     let track_uri = normalize_canvas_track_uri(id)?;
-    if let Some(value) = cached_canvas(&track_uri) {
+    if let Some(value) = CANVAS_CACHE.lock().ok().and_then(|mut c| c.get(&track_uri)) {
         return Ok(value);
     }
 
@@ -3078,30 +2631,20 @@ pub async fn canvas_browse(session: &Session, id: &str) -> Result<Option<Canvas>
     }).await
         .map_err(|error| format!("Canvas request failed: {error}"))?;
     let result = parse_canvas_response(&payload, &track_uri)?;
-    remember_canvas(&track_uri, result.clone());
+    if let Ok(mut cache) = CANVAS_CACHE.lock() {
+        cache.insert(track_uri, result.clone());
+    }
     Ok(result)
 }
 
-/// The account preference the canvaz backend enforces for every client: the
-/// product-state key `canvas-disabled` ("1" withholds Canvas), which a Family
-/// plan manager can lock (`lock-canvas-disabled`). The official app's "Videos
-/// and Canvas" setting writes it, and this mirrors that write exactly: its
-/// `ProductStateWriter` PUTs the key and its new value to the spclient
-/// `clientsettings/api/v1/` endpoint as a `spotify.settingsapi.v1`
-/// `UpdateSettingRequest` (both read from the official desktop client).
 const CANVAS_DISABLED: &str = "canvas-disabled";
 const CANVAS_LOCKED: &str = "lock-canvas-disabled";
 const CLIENT_SETTINGS_ENDPOINT: &str = "/clientsettings/api/v1/";
 
-/// What turning Canvas on has to do to the account.
 #[derive(Debug, PartialEq, Eq)]
 enum AccountCanvas {
-    /// The session's product state says it is already on: nothing to write.
     On,
-    /// The plan manager controls it; a write would be refused.
     Locked,
-    /// Off, or not in the product state this session was given: write it on,
-    /// which is a no-op for an account that already has it.
     Enable,
 }
 
@@ -3115,34 +2658,17 @@ fn account_canvas(attributes: &HashMap<String, String>) -> AccountCanvas {
     }
 }
 
-/// The official schema, from the descriptor in the desktop client:
-///
-/// ```text
-/// message SettingValue { string string_value = 4; }
-/// message UpdateSettingRequest {
-///   string setting_identifier = 1;
-///   SettingValue new_value = 2;
-/// }
-/// ```
-///
-/// Both strings are short product-state keys and values, so every length is
-/// a single varint byte.
+/// Encodes `UpdateSettingRequest { string setting_identifier = 1; SettingValue new_value = 2; }`
+/// where `SettingValue { string string_value = 4; }`.
 fn update_setting_request(identifier: &str, value: &str) -> Vec<u8> {
-    debug_assert!(identifier.len() < 0x80 && value.len() + 2 < 0x80);
-    let mut request = Vec::with_capacity(identifier.len() + value.len() + 6);
-    request.extend_from_slice(&[0x0a, identifier.len() as u8]);
-    request.extend_from_slice(identifier.as_bytes());
-    request.extend_from_slice(&[0x12, value.len() as u8 + 2, 0x22, value.len() as u8]);
-    request.extend_from_slice(value.as_bytes());
-    request
+    let setting_value = wire(|out| out.write_string(4, value));
+    wire(|out| {
+        out.write_string(1, identifier)?;
+        out.write_bytes(2, &setting_value)
+    })
 }
 
-/// Turns the account's Canvas preference on, when it is off, the way the
-/// official app does. Never turns it off: hiding Canvas is a local choice.
-///
-/// Answers whether anything was written. A landed write updates this
-/// session's copy of the key and drops the cached Canvas answers, which
-/// were empty while the preference was off.
+/// Enables the account's Canvas preference if off; returns whether anything was written.
 pub async fn enable_account_canvas(session: &Session) -> Result<bool, String> {
     match account_canvas(&session.user_data().attributes) {
         AccountCanvas::On => return Ok(false),
@@ -3150,8 +2676,6 @@ pub async fn enable_account_canvas(session: &Session) -> Result<bool, String> {
         AccountCanvas::Enable => {}
     }
     let body = update_setting_request(CANVAS_DISABLED, "0");
-    // Setting a value is idempotent, so the reads' bounded retry of a server
-    // error suits this write too.
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/x-protobuf"));
     spclient_read(|| async {
@@ -3206,13 +2730,13 @@ async fn resolve_artist_release_entries(
     total: usize,
     offset: usize,
     limit: usize,
-) -> Result<spotifine_common::protocol::ArtistReleasePage, String> {
+) -> Result<ArtistReleasePage, String> {
     let resolved = fetch_albums(session, page.iter().map(|(_, uri)| *uri)).await?;
     let by_id: HashMap<&str, &AlbumRef> = resolved
         .iter()
         .map(|album| (album.id.as_str(), album))
         .collect();
-    let mut releases = spotifine_common::protocol::ArtistReleases::default();
+    let mut releases = ArtistReleases::default();
     for (group, uri) in page {
         let Some(album) = by_id.get(id_of(uri).as_str()).map(|album| (*album).clone()) else {
             continue;
@@ -3225,7 +2749,7 @@ async fn resolve_artist_release_entries(
         }
     }
     let end = offset.saturating_add(limit).min(total);
-    Ok(spotifine_common::protocol::ArtistReleasePage {
+    Ok(ArtistReleasePage {
         releases,
         total,
         next_offset: (end < total).then_some(end),
@@ -3264,7 +2788,7 @@ fn balanced_artist_release_page<'a>(
 async fn resolve_initial_artist_release_page(
     session: &Session,
     groups: &[Vec<SpotifyUri>; 4],
-) -> Result<spotifine_common::protocol::ArtistReleasePage, String> {
+) -> Result<ArtistReleasePage, String> {
     let total = groups.iter().map(|group| group.len()).sum::<usize>();
     let limit = INITIAL_ARTIST_RELEASES.min(MAX_ARTIST_RELEASE_PAGE);
     let page = balanced_artist_release_page(groups, limit);
@@ -3308,7 +2832,7 @@ fn metadata_artist_overview(artist: &Artist) -> ArtistOverview {
                 id: id_of(&related.id),
                 uri: uri_of(&related.id),
                 name: related.name.clone(),
-                portrait_url: artist_portrait(related),
+                cover_url: artist_portrait(related).unwrap_or_default(),
             })
             .filter(|related| !related.id.is_empty() && !related.name.is_empty())
             .collect(),
@@ -3476,13 +3000,13 @@ fn official_songwriter_playlist_ref(
         id,
         uri,
         name: playlist.name().to_owned(),
-        revision: (!playlist.revision.is_empty()).then(|| hex(&playlist.revision)),
-        description: playlist_description(&playlist.attributes.description),
+        snapshot_id: (!playlist.revision.is_empty()).then(|| hex(&playlist.revision)).unwrap_or_default(),
+        description: playlist_description(&playlist.attributes.description).unwrap_or_default(),
+        owner: PlaylistRef::display_owner(&owner_id, &search_reference.owner),
         owner_id,
-        owner_name: search_reference.owner_name.clone(),
-        cover_url: playlist_attributes_cover(&playlist.attributes),
-        cover_urls: Vec::new(),
-        track_count: u32::try_from(playlist.length).ok(),
+        cover_url: playlist_attributes_cover(&playlist.attributes).unwrap_or_default(),
+        tracks_total: u32::try_from(playlist.length).unwrap_or(0),
+        ..PlaylistRef::default()
     })
 }
 
@@ -3525,7 +3049,7 @@ async fn cached_songwriter_playlist(
     canonical_artist_name: &str,
 ) -> Option<SongwriterPlaylist> {
     if let Ok(mut cache) = SONGWRITER_PLAYLIST_CACHE.lock() {
-        if let Some(value) = cache.get(artist_id, Instant::now()) {
+        if let Some(value) = cache.get(&artist_id.to_owned()) {
             return value;
         }
     }
@@ -3537,13 +3061,12 @@ async fn cached_songwriter_playlist(
         }
     };
     if let Ok(mut cache) = SONGWRITER_PLAYLIST_CACHE.lock() {
-        cache.insert(artist_id.to_owned(), value.clone(), Instant::now());
+        cache.insert(artist_id.to_owned(), value.clone());
     }
     value
 }
-/// Resolves the optional verified `Written by <artist>` playlist independently
-/// from the artist overview. The canonical identity comes from `artist_browse`,
-/// so this request does not repeat artist metadata work.
+
+/// Resolves the optional verified `Written by <artist>` playlist independently.
 pub async fn artist_songwriter_browse(
     session: &Session,
     artist_id: &str,
@@ -3555,20 +3078,12 @@ pub async fn artist_songwriter_browse(
     Ok(cached_songwriter_playlist(session, artist_id, canonical_artist_name).await)
 }
 
-/// Artist portrait, top tracks, and the grouped release catalogue via the
-/// extended-metadata artist endpoint.
-///
-/// The four groups are resolved in one combined set of batches rather than
-/// four separate ones: batching is per 40 URIs, so four independent fetches
-/// would round up to a partial request each (and re-resolve any album that
-/// appears in two groups), while one combined fetch deduplicates by id and
-/// only ever pays for the last partial batch once.
+/// Artist portrait, top tracks, and grouped release catalogue.
 pub async fn artist_browse(
     session: &Session,
     id: &str,
-) -> Result<spotifine_common::protocol::ArtistBrowse, String> {
-    let uri = SpotifyUri::from_uri(&format!("spotify:artist:{id}"))
-        .map_err(|error| format!("invalid artist id: {error}"))?;
+) -> Result<ArtistBrowse, String> {
+    let uri = spotify_uri("artist", id)?;
     let artist: Artist = spclient_read(|| Artist::get(session, &uri))
         .await
         .map_err(|error| format!("artist fetch of {uri} failed: {error}"))?;
@@ -3587,32 +3102,22 @@ pub async fn artist_browse(
         .flatten();
     let mut top_tracks = top_tracks?;
     if let Some(query) = query_overview.as_ref() {
-        // queryArtistOverview carries the same URI/playcount map as getTrack.
-        // Even a sparse successful overview must not trigger the old extra
-        // request: missing counts stay missing.
         apply_playcounts(&mut top_tracks, &query.top_playcounts);
-    } else if let Some(seed) = top_tracks
-        .iter()
-        .find(|track| track.artist_id == id)
-        .or_else(|| top_tracks.first())
-    {
-        match artist_top_playcounts(session, &seed.uri).await {
-            Ok(counts) => apply_playcounts(&mut top_tracks, &counts),
-            Err(error) => eprintln!("artist play counts unavailable: {error}"),
-        }
     }
 
     let overview =
         merge_artist_overview(&artist, query_overview.as_ref(), visual_identity.as_ref());
     let page = page?;
-    Ok(spotifine_common::protocol::ArtistBrowse {
-        id: id_of(&artist.id),
-        uri: artist_uri,
-        name: artist.name.clone(),
-        portrait_url: artist_portrait(&artist),
+    Ok(ArtistBrowse {
+        artist: ArtistRef {
+            id: id_of(&artist.id),
+            uri: artist_uri,
+            name: artist.name.clone(),
+            cover_url: artist_portrait(&artist).unwrap_or_default(),
+        },
         top_tracks,
         releases: page.releases,
-        release_counts: spotifine_common::protocol::ArtistReleaseCounts {
+        release_counts: ArtistReleaseCounts {
             albums: groups[0].len(),
             singles: groups[1].len(),
             compilations: groups[2].len(),
@@ -3625,7 +3130,7 @@ pub async fn artist_browse(
 
 #[derive(Clone)]
 struct CatalogueReleaseSeed {
-    header: spotifine_common::protocol::AlbumBrowse,
+    header: AlbumBrowse,
     track_uris: Vec<SpotifyUri>,
 }
 
@@ -3633,26 +3138,10 @@ fn parse_catalogue_release_payload(
     entity_uri: &str,
     payload: &[u8],
 ) -> Option<CatalogueReleaseSeed> {
-    let message = librespot_protocol::metadata::Album::parse_from_bytes(payload).ok()?;
-    let uri = SpotifyUri::from_uri(entity_uri).ok()?;
-    let album = Album::parse(&message, &uri).ok()?;
+    let album = parse_album(entity_uri, payload)?;
     Some(CatalogueReleaseSeed {
-        header: spotifine_common::protocol::AlbumBrowse {
-            id: id_of(&album.id),
-            uri: uri_of(&album.id),
-            name: album.name.clone(),
-            artist_names: album
-                .artists
-                .iter()
-                .map(|artist| artist.name.clone())
-                .collect(),
-            artist_ids: album
-                .artists
-                .iter()
-                .map(|artist| id_of(&artist.id))
-                .collect(),
-            cover_url: cover_url(&album.covers),
-            year: album_year(&album),
+        header: AlbumBrowse {
+            album: album_ref(&album),
             tracks: Vec::new(),
         },
         track_uris: album.tracks().cloned().collect(),
@@ -3668,53 +3157,17 @@ struct CatalogueManifestKey {
     country: String,
     selected_groups: Vec<usize>,
 }
-#[derive(Clone)]
-struct CatalogueManifestEntry {
-    fetched_at: Instant,
-    releases: Arc<[SpotifyUri]>,
-}
 
-#[derive(Default)]
-struct CatalogueManifestCache {
-    entries: HashMap<CatalogueManifestKey, CatalogueManifestEntry>,
-}
-impl CatalogueManifestCache {
-    fn get(&mut self, key: &CatalogueManifestKey, now: Instant) -> Option<Arc<[SpotifyUri]>> {
-        let entry = self.entries.get(key)?;
-        if now.duration_since(entry.fetched_at) >= CATALOGUE_MANIFEST_TTL {
-            self.entries.remove(key);
-            return None;
-        }
-        Some(Arc::clone(&entry.releases))
-    }
-    fn insert(&mut self, key: CatalogueManifestKey, releases: Arc<[SpotifyUri]>, now: Instant) {
-        self.entries
-            .retain(|_, entry| now.duration_since(entry.fetched_at) < CATALOGUE_MANIFEST_TTL);
-        let key_is_absent = !self.entries.contains_key(&key);
-        evict_oldest_for_fresh_key(
-            &mut self.entries,
-            CATALOGUE_MANIFEST_CACHE_CAPACITY,
-            1,
-            key_is_absent,
-            |entry| entry.fetched_at,
-        );
-        self.entries.insert(
-            key,
-            CatalogueManifestEntry {
-                fetched_at: now,
-                releases,
-            },
-        );
-    }
-}
+static CATALOGUE_MANIFEST_CACHE: LazyLock<
+    Mutex<BoundedCache<CatalogueManifestKey, Arc<[SpotifyUri]>>>,
+> = LazyLock::new(|| {
+    Mutex::new(BoundedCache::new(CATALOGUE_MANIFEST_CACHE_CAPACITY, |_| {
+        Some(CATALOGUE_MANIFEST_TTL)
+    }))
+});
 
-static CATALOGUE_MANIFEST_CACHE: LazyLock<Mutex<CatalogueManifestCache>> =
-    LazyLock::new(|| Mutex::new(CatalogueManifestCache::default()));
-
-/// Deduplicates the selected release groups in a deterministic order before
-/// their metadata is resolved. Multi-group manifests are sorted globally by
-/// year afterwards; this round-robin order is only the stable tie-breaker.
-/// Single-group manifests retain the artist endpoint's source order.
+/// Deduplicates selected release groups deterministically (round-robin
+/// tie-breaker for multi-group manifests; source order for single groups).
 fn interleaved_catalogue_uris(
     groups: &[Vec<SpotifyUri>; 4],
     selected: &[usize],
@@ -3759,17 +3212,13 @@ fn order_catalogue_manifest(releases: &mut [CatalogueReleaseSeed], selected_grou
     if selected_group_count <= 1 {
         return;
     }
-    // The artist metadata keeps each release type in a separate sequence.
-    // Round-robin pagination therefore places an old album ahead of a recent
-    // single that has not been loaded yet. Sort the complete mixed manifest
-    // before choosing any page boundary. Stable sort preserves source order
-    // for same-year and undated releases.
     releases.sort_by(|left, right| {
         right
             .header
+            .album
             .year
             .unwrap_or(0)
-            .cmp(&left.header.year.unwrap_or(0))
+            .cmp(&left.header.album.year.unwrap_or(0))
     });
 }
 
@@ -3777,71 +3226,46 @@ const ARTIST_DISCOGRAPHY_HASH: &str =
     "5e07d323febb57b4a56a42abbf781490e58764aa45feb6e3dc0591564fc56599";
 
 #[derive(Default, Deserialize)]
-struct ArtistDiscographyResponseJson {
-    #[serde(default)]
-    data: Option<ArtistDiscographyDataJson>,
-    errors: Option<Vec<serde_json::Value>>,
-}
-
-#[derive(Default, Deserialize)]
+#[serde(default)]
 #[allow(non_snake_case)]
-struct ArtistDiscographyDataJson {
-    #[serde(default)]
-    artistUnion: Option<ArtistDiscographyUnionJson>,
+struct ArtistUnionData<T> {
+    artistUnion: Option<T>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 struct ArtistDiscographyUnionJson {
-    #[serde(default)]
     discography: Option<ArtistDiscographyJson>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 struct ArtistDiscographyJson {
-    #[serde(default)]
     albums: Option<ArtistDiscographySectionJson>,
-    #[serde(default)]
     singles: Option<ArtistDiscographySectionJson>,
-    #[serde(default)]
     compilations: Option<ArtistDiscographySectionJson>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 #[allow(non_snake_case)]
 struct ArtistDiscographySectionJson {
-    #[serde(default)]
+    #[serde(deserialize_with = "null_as_default")]
     items: Vec<ArtistDiscographyReleaseGroupJson>,
-    #[serde(default)]
     totalCount: usize,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 struct ArtistDiscographyReleaseGroupJson {
-    #[serde(default)]
-    releases: ArtistDiscographyReleasesJson,
+    releases: Items<ArtistDiscographyReleaseJson>,
 }
 
 #[derive(Default, Deserialize)]
-struct ArtistDiscographyReleasesJson {
-    #[serde(default)]
-    items: Vec<ArtistDiscographyReleaseJson>,
-}
-
-#[derive(Default, Deserialize)]
+#[serde(default)]
 struct ArtistDiscographyReleaseJson {
-    #[serde(default)]
     uri: Option<String>,
-    #[serde(default)]
-    date: Option<ArtistDiscographyDateJson>,
-}
-
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)]
-struct ArtistDiscographyDateJson {
-    #[serde(default)]
-    isoString: Option<String>,
-    #[serde(default)]
-    year: Option<u32>,
+    date: Option<ReleaseDateJson>,
 }
 
 #[derive(Clone)]
@@ -3862,40 +3286,30 @@ fn artist_discography_body(
         2 => "queryArtistDiscographyCompilations",
         _ => return Err("the official discography query has no Appears On group".to_owned()),
     };
-    Ok(serde_json::json!({
-        "operationName": operation,
-        "variables": {
+    Ok(pathfinder_body(
+        operation,
+        ARTIST_DISCOGRAPHY_HASH,
+        serde_json::json!({
             "uri": artist_uri,
             "offset": offset,
             "limit": limit.clamp(1, 300),
             "order": "DATE_DESC",
-        },
-        "extensions": {
-            "persistedQuery": {
-                "version": 1,
-                "sha256Hash": ARTIST_DISCOGRAPHY_HASH,
-            },
-        },
-    })
-    .to_string())
+        }),
+    ))
 }
 
 fn parse_artist_discography_page(
     payload: &[u8],
     group: usize,
 ) -> Result<(Vec<OrderedReleaseUri>, usize, usize), String> {
-    let ArtistDiscographyResponseJson { data, errors } = serde_json::from_slice(payload)
-        .map_err(|error| format!("unparseable artist discography response: {error}"))?;
-    let discography = data
-        .and_then(|data| data.artistUnion)
-        .and_then(|artist| artist.discography)
-        .ok_or_else(|| {
-            if errors.as_deref().unwrap_or_default().is_empty() {
-                "artist discography response contained no catalogue".to_owned()
-            } else {
-                "artist discography document was rejected".to_owned()
-            }
-        })?;
+    let response: GqlResponse<ArtistUnionData<ArtistDiscographyUnionJson>> =
+        serde_json::from_slice(payload)
+            .map_err(|error| format!("unparseable artist discography response: {error}"))?;
+    let discography = response.extract(
+        |data| data.artistUnion?.discography,
+        "artist discography response contained no catalogue",
+        "artist discography document was rejected",
+    )?;
     let section = match group {
         0 => discography.albums,
         1 => discography.singles,
@@ -3908,9 +3322,6 @@ fn parse_artist_discography_page(
         .items
         .into_iter()
         .filter_map(|group| {
-            // Each row is one release family. Spotify orders variants by
-            // market preference; the first valid URI is the one its client
-            // presents for that row.
             let release = group
                 .releases
                 .items
@@ -3970,8 +3381,6 @@ fn merge_official_discography(
         .flatten()
         .filter(|release| seen.insert(uri_of(&release.uri)))
         .collect::<Vec<_>>();
-    // Stable sort: exact server dates decide the global mixed order; equal-date
-    // rows retain each section's server order and the selected section order.
     releases.sort_by(|left, right| right.date.cmp(&left.date));
     releases.into_iter().map(|release| release.uri).collect()
 }
@@ -4019,7 +3428,7 @@ fn cached_catalogue_manifest(
     CATALOGUE_MANIFEST_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&key, Instant::now())
+        .get(&key)
 }
 
 async fn catalogue_manifest(
@@ -4036,7 +3445,7 @@ async fn catalogue_manifest(
     if let Some(cached) = CATALOGUE_MANIFEST_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&key, Instant::now())
+        .get(&key)
     {
         return Ok(cached);
     }
@@ -4045,9 +3454,7 @@ async fn catalogue_manifest(
     let releases = match official_catalogue_manifest(session, &artist_uri, groups, selected).await {
         Ok(releases) if !releases.is_empty() => releases,
         Ok(_) | Err(_) => {
-            // The persisted document can rotate. Retain the metadata4 path as
-            // a correct, slower fallback rather than making the catalogue
-            // unavailable when that optional server ordering disappears.
+            // Fallback to metadata4 ordering if the persisted discography hash rotated.
             let uris = interleaved_catalogue_uris(groups, selected);
             let mut seeds = fetch_extended(
                 session,
@@ -4059,7 +3466,7 @@ async fn catalogue_manifest(
             order_catalogue_manifest(&mut seeds, selected.len());
             seeds
                 .into_iter()
-                .filter_map(|release| SpotifyUri::from_uri(&release.header.uri).ok())
+                .filter_map(|release| SpotifyUri::from_uri(&release.header.album.uri).ok())
                 .collect()
         }
     };
@@ -4068,24 +3475,11 @@ async fn catalogue_manifest(
     CATALOGUE_MANIFEST_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(key, Arc::clone(&releases), Instant::now());
+        .insert(key, Arc::clone(&releases));
     Ok(releases)
 }
 
-/// One page of an artist's releases, resolved from the catalogue manifest.
-///
-/// `refs_only` asks for the page the shelf hydrator needs: the same `AlbumRef`
-/// list, with no track resolution and no play-count request behind it. It is
-/// the artist page's discography row, which fetches whole pages of releases
-/// only to draw six cover tiles and reads none of the tracks — every page paid
-/// a batched metadata resolve for every track of every release plus one
-/// Pathfinder POST per release, all of it discarded on arrival.
-///
-/// A refs-only page is a picture of a release, not a page the reader can use:
-/// its releases carry no tracks, so a caller that wants rows to play, queue,
-/// cache-mark or page through must ask for a normal page. The two paths share
-/// the manifest, the page window and the header mapping, so the only thing
-/// that differs is what is fetched behind them.
+/// One page of an artist's releases; `refs_only` skips track resolution and play counts.
 pub async fn artist_catalogue_browse(
     session: &Session,
     id: &str,
@@ -4093,7 +3487,7 @@ pub async fn artist_catalogue_browse(
     offset: usize,
     limit: usize,
     refs_only: bool,
-) -> Result<spotifine_common::protocol::ArtistCataloguePage, String> {
+) -> Result<ArtistCataloguePage, String> {
     let selected = if release_types.is_empty() {
         vec![0, 1, 2]
     } else {
@@ -4103,8 +3497,7 @@ pub async fn artist_catalogue_browse(
     let manifest = if let Some(cached) = cached_catalogue_manifest(id, &country, &selected) {
         cached
     } else {
-        let uri = SpotifyUri::from_uri(&format!("spotify:artist:{id}"))
-            .map_err(|error| format!("invalid artist id: {error}"))?;
+        let uri = spotify_uri("artist", id)?;
         let artist: Artist = spclient_read(|| Artist::get(session, &uri))
             .await
             .map_err(|error| format!("artist fetch of {uri} failed: {error}"))?;
@@ -4123,7 +3516,7 @@ pub async fn artist_catalogue_browse(
     )
     .await?;
     if refs_only {
-        return Ok(spotifine_common::protocol::ArtistCataloguePage {
+        return Ok(ArtistCataloguePage {
             releases: seeds.into_iter().map(|release| release.header).collect(),
             total,
             next_offset: (end < total).then_some(end),
@@ -4142,7 +3535,7 @@ pub async fn artist_catalogue_browse(
     let seeds_ref = seeds.as_slice();
     let playcounts: Vec<(usize, Result<HashMap<String, u64>, String>)> = stream::iter(0..seeds_ref.len())
         .map(|index| {
-            let uri = seeds_ref[index].header.uri.as_str();
+            let uri = seeds_ref[index].header.album.uri.as_str();
             let track_count = seeds_ref[index].track_uris.len();
             async move { (index, album_playcounts(session, uri, track_count).await) }
         })
@@ -4169,7 +3562,7 @@ pub async fn artist_catalogue_browse(
         }
         complete.push(release.header);
     }
-    Ok(spotifine_common::protocol::ArtistCataloguePage {
+    Ok(ArtistCataloguePage {
         releases: complete,
         total,
         next_offset: (end < total).then_some(end),
@@ -4233,199 +3626,284 @@ async fn liked_song_page_uris(
     }
 }
 
-/// Read-only Saved Tracks browse through librespot's authenticated context
-/// resolver. Pagination remains explicit: opening Liked Songs fetches one
-/// page; following `next_cursor` is the only thing that fetches another.
+/// One explicitly paginated page of Saved Tracks.
 pub async fn liked_songs_browse(
     session: &Session,
     cursor: Option<&str>,
-) -> Result<spotifine_common::protocol::LikedSongsPage, String> {
+) -> Result<LikedSongsPage, String> {
     let (uris, next_cursor) = liked_song_page_uris(session, cursor, "liked songs").await?;
     let tracks = fetch_tracks(session, uris.iter()).await?;
-    Ok(spotifine_common::protocol::LikedSongsPage {
+    Ok(LikedSongsPage {
         tracks,
         next_cursor,
     })
 }
 
-/// The Saved Tracks collection as bare URIs — the same spclient context
-/// resolver [`liked_songs_browse`] walks, minus the per-track metadata
-/// batches. Membership checks need identity, not playable rows, so a whole
-/// collection costs one round trip per page instead of one metadata batch
-/// per hundred tracks. Pagination mirrors the parent: following
-/// `next_cursor` is the only thing that fetches another page.
+/// One page of Saved Tracks as bare URIs (no track metadata resolution).
 pub async fn liked_song_uris_browse(
     session: &Session,
     cursor: Option<&str>,
-) -> Result<spotifine_common::protocol::LikedUrisPage, String> {
+) -> Result<LikedUrisPage, String> {
     let (uris, next_cursor) = liked_song_page_uris(session, cursor, "liked song uris").await?;
-    Ok(spotifine_common::protocol::LikedUrisPage {
+    Ok(LikedUrisPage {
         uris: uris.iter().map(uri_of).collect(),
         next_cursor,
     })
 }
 
 // ---------------------------------------------------------------------------
-// track credits (queryTrackCreditsGroupedModal)
+// shared Pathfinder GraphQL wrappers and helpers
 // ---------------------------------------------------------------------------
 
-/// Spotify ids are opaque 22-character base62 values. Restricting the id to
-/// that alphabet and length keeps a malformed source URI from becoming URL
-/// path data. The original URI is still retained for diagnostics.
-fn credit_artist_id(uri: &str) -> String {
-    let Some(id) = uri.strip_prefix("spotify:artist:") else {
-        return String::new();
-    };
-    if id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-        id.to_owned()
-    } else {
-        String::new()
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn pathfinder_body(operation: &str, hash: &str, variables: serde_json::Value) -> String {
+    serde_json::json!({
+        "operationName": operation,
+        "variables": variables,
+        "extensions": { "persistedQuery": { "version": 1, "sha256Hash": hash } },
+    })
+    .to_string()
+}
+
+fn json_u64(value: Option<&serde_json::Value>) -> Option<u64> {
+    value.and_then(|value| match value {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(text) => text.parse().ok(),
+        _ => None,
+    })
+}
+
+fn json_u32(value: Option<&serde_json::Value>) -> Option<u32> {
+    json_u64(value).and_then(|value| u32::try_from(value).ok())
+}
+
+fn positive_u64(value: Option<&serde_json::Value>) -> Option<u64> {
+    json_u64(value).filter(|&count| count > 0)
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct GqlResponse<T> {
+    data: Option<T>,
+    errors: Option<Vec<serde_json::Value>>,
+}
+
+impl<T> Default for GqlResponse<T> {
+    fn default() -> Self {
+        Self { data: None, errors: None }
     }
 }
 
-/// Songwriter/producer/performer credits for one track.
-///
-/// One GET of roughly a kilobyte, authenticated with the session's own
-/// login5 bearer and client token like every other browse here. Called only
-/// when the user actually asks for credits: nothing else in the app needs
-/// them, and this is the one endpoint whose cost is per track rather than
-/// per page.
-pub async fn track_credits_browse(session: &Session, id: &str) -> Result<TrackCredits, String> {
-    // Validated rather than interpolated blindly: the id lands in a URL path.
-    let uri = SpotifyUri::from_uri(&format!("spotify:track:{id}"))
-        .map_err(|error| format!("invalid track id: {error}"))?;
-    let track_id = id_of(&uri);
-    if track_id.is_empty() {
-        return Err("invalid track id".to_owned());
+impl<T> GqlResponse<T> {
+    fn extract<U>(
+        self,
+        f: impl FnOnce(T) -> Option<U>,
+        missing: &str,
+        rejected: &str,
+    ) -> Result<U, String> {
+        self.data.and_then(f).ok_or_else(|| {
+            if self.errors.as_deref().unwrap_or_default().is_empty() {
+                missing.to_owned()
+            } else {
+                rejected.to_owned()
+            }
+        })
     }
-    let track_uri = format!("spotify:track:{track_id}");
+}
 
-    // The GraphQL operation the official client uses. There is deliberately no
-    // fallback to the older `track-credits-view` REST endpoint: it returns
-    // three fixed role groups instead of the full contributor list, and no
-    // external links at all, so falling back to it would quietly restore both
-    // of the defects this replaced. A rotated persisted-query hash should
-    // surface as "credits unavailable" and get the hash updated, not hide
-    // behind a thinner answer that looks like it worked.
+#[derive(Deserialize)]
+#[serde(default, bound(deserialize = "T: Deserialize<'de>"))]
+struct Items<T> {
+    #[serde(deserialize_with = "null_as_default")]
+    items: Vec<T>,
+}
+
+impl<T> Default for Items<T> {
+    fn default() -> Self {
+        Self { items: Vec::new() }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct Data<T> {
+    data: Option<T>,
+}
+
+impl<T> Default for Data<T> {
+    fn default() -> Self {
+        Self { data: None }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct Item<T> {
+    item: Option<T>,
+}
+
+impl<T> Default for Item<T> {
+    fn default() -> Self {
+        Self { item: None }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct TrackSlot<T> {
+    track: Option<T>,
+}
+
+impl<T> Default for TrackSlot<T> {
+    fn default() -> Self {
+        Self { track: None }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct NamedJson {
+    name: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct UrlJson {
+    url: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ImageSet {
+    #[serde(deserialize_with = "null_as_default")]
+    sources: Vec<ImageSourceJson>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ImageSourceJson {
+    url: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+#[allow(non_snake_case)]
+struct ReleaseDateJson {
+    isoString: Option<String>,
+    year: Option<u32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+#[allow(non_snake_case)]
+struct ArtistVisualsJson {
+    avatarImage: Option<ImageSet>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SearchArtistJson {
+    uri: Option<String>,
+    profile: Option<NamedJson>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct PlaycountTrack {
+    uri: Option<String>,
+    playcount: Option<serde_json::Value>,
+}
+
+// ---------------------------------------------------------------------------
+// track credits (queryTrackCreditsGroupedModal)
+// ---------------------------------------------------------------------------
+
+fn credit_artist_id(uri: &str) -> String {
+    uri.strip_prefix("spotify:artist:")
+        .filter(|id| is_base62_id(id))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Songwriter/producer/performer credits for one track (on-demand only).
+pub async fn track_credits_browse(session: &Session, id: &str) -> Result<TrackCredits, String> {
+    let uri = spotify_uri("track", id)?;
+    let track_uri = uri_of(&uri);
     let payload = pathfinder_post(session, &track_credits_body(&track_uri), "credits").await?;
-    let parsed: CreditsQueryJson = serde_json::from_slice(&payload)
+    let parsed: GqlResponse<CreditsDataJson> = serde_json::from_slice(&payload)
         .map_err(|error| format!("unparseable credits response: {error}"))?;
     let credits = track_credits_from_query(&parsed, &track_uri);
-    if credits.roles.is_empty() {
+    if credits.groups.is_empty() {
         return Err("Spotify returned no credits for this track".to_owned());
     }
     Ok(credits)
 }
 
-/// Persisted-query hash for `queryTrackCreditsGroupedModal`, the operation
-/// behind the official desktop client's Credits dialog (read out of its own
-/// bundle, `xpui-root-dialogs.js`, client 1.2.96.518).
 const TRACK_CREDITS_QUERY_HASH: &str =
     "f135fb9be58a72d041ab5d214d817021a272405d883860468e2627afb01a3ca9";
-
-/// The official client's contributor limit. It pages with an offset, but one
-/// request of 100 covers every track worth showing a dialog for.
 const TRACK_CREDITS_CONTRIBUTOR_LIMIT: u32 = 100;
 
 fn track_credits_body(track_uri: &str) -> String {
-    serde_json::json!({
-        "extensions": {
-            "persistedQuery": { "sha256Hash": TRACK_CREDITS_QUERY_HASH, "version": 1 },
-        },
-        "operationName": "queryTrackCreditsGroupedModal",
-        "variables": {
+    pathfinder_body(
+        "queryTrackCreditsGroupedModal",
+        TRACK_CREDITS_QUERY_HASH,
+        serde_json::json!({
             "trackUri": track_uri,
             "contributorsLimit": TRACK_CREDITS_CONTRIBUTOR_LIMIT,
             "contributorsOffset": 0,
-        },
-    })
-    .to_string()
-}
-
-/// Raw JSON of the credits GraphQL response. Optional throughout so a renamed
-/// or missing field degrades to a thinner dialog rather than an error.
-#[derive(Default, Deserialize)]
-struct CreditsQueryJson {
-    #[serde(default)]
-    data: Option<CreditsDataJson>,
+        }),
+    )
 }
 
 #[derive(Default, Deserialize)]
-#[allow(non_snake_case)] // service field names
+#[serde(default)]
+#[allow(non_snake_case)]
 struct CreditsDataJson {
-    #[serde(default)]
     trackUnion: Option<TrackUnionJson>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 #[allow(non_snake_case)]
 struct TrackUnionJson {
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     creditsTrait: Option<CreditsTraitJson>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 struct CreditsTraitJson {
-    #[serde(default)]
-    contributors: Option<ContributorItemsJson>,
-    #[serde(default)]
-    sources: Option<SourceItemsJson>,
+    contributors: Option<Items<ContributorJson>>,
+    sources: Option<Items<NamedJson>>,
 }
 
 #[derive(Default, Deserialize)]
-struct ContributorItemsJson {
-    #[serde(default)]
-    items: Vec<ContributorJson>,
-}
-
-#[derive(Default, Deserialize)]
-struct SourceItemsJson {
-    #[serde(default)]
-    items: Vec<NamedJson>,
-}
-
-#[derive(Default, Deserialize)]
-struct NamedJson {
-    #[serde(default)]
-    name: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
+#[serde(default)]
 #[allow(non_snake_case)]
 struct ContributorJson {
-    #[serde(default)]
     name: Option<String>,
-    /// Singular here, unlike the REST view's `subroles` array: the flat list
-    /// carries one entry per person *per role*, and grouping merges them.
-    #[serde(default)]
     role: Option<String>,
-    #[serde(default)]
     uri: Option<String>,
-    /// The external link the official client opens — for writers this is the
-    /// `artists.spotify.com/songwriter/<id>` page. The client never builds
-    /// this URL; the server supplies it finished, which is the only reason
-    /// songwriter links are possible at all (that id space is not the artist
-    /// one, and nothing in the payload maps between them).
-    #[serde(default)]
     url: Option<String>,
-    #[serde(default)]
-    reference: Option<ReferenceJson>,
-    #[serde(default)]
+    reference: Option<UrlJson>,
     roleGroup: Option<NamedJson>,
 }
 
-#[derive(Default, Deserialize)]
-struct ReferenceJson {
-    #[serde(default)]
-    url: Option<String>,
-}
-
-/// Groups the flat contributor list the way the official dialog does: bucket
-/// by `roleGroup` name in first-seen order, then merge repeats of the same
-/// person within a bucket, accumulating their roles.
-fn track_credits_from_query(parsed: &CreditsQueryJson, track_uri: &str) -> TrackCredits {
+/// Groups contributors by `roleGroup` in first-seen order and merges duplicate
+/// person entries within each bucket.
+fn track_credits_from_query(
+    parsed: &GqlResponse<CreditsDataJson>,
+    track_uri: &str,
+) -> TrackCredits {
     let track = parsed
         .data
         .as_ref()
@@ -4453,7 +3931,7 @@ fn track_credits_from_query(parsed: &CreditsQueryJson, track_uri: &str) -> Track
             None => {
                 roles.push(CreditRole {
                     title: group_title,
-                    artists: Vec::new(),
+                    contributors: Vec::new(),
                 });
                 roles.last_mut().expect("just pushed")
             }
@@ -4470,7 +3948,7 @@ fn track_credits_from_query(parsed: &CreditsQueryJson, track_uri: &str) -> Track
                     .and_then(|reference| reference.url.clone())
             })
             .unwrap_or_default();
-        if let Some(existing) = group.artists.iter_mut().find(|artist| {
+        if let Some(existing) = group.contributors.iter_mut().find(|artist| {
             (!uri.is_empty() && artist.uri == uri)
                 || (uri.is_empty() && artist.uri.is_empty() && artist.name == name)
         }) {
@@ -4482,7 +3960,7 @@ fn track_credits_from_query(parsed: &CreditsQueryJson, track_uri: &str) -> Track
             }
             continue;
         }
-        group.artists.push(CreditArtist {
+        group.contributors.push(CreditArtist {
             id: credit_artist_id(&uri),
             uri,
             url,
@@ -4500,7 +3978,7 @@ fn track_credits_from_query(parsed: &CreditsQueryJson, track_uri: &str) -> Track
         track_name: track
             .and_then(|track| track.name.clone())
             .unwrap_or_default(),
-        roles,
+        groups: roles,
         source: credits
             .and_then(|credits| credits.sources.as_ref())
             .map(|sources| {
@@ -4520,374 +3998,163 @@ fn track_credits_from_query(parsed: &CreditsQueryJson, track_uri: &str) -> Track
 // search (pathfinder searchDesktop)
 // ---------------------------------------------------------------------------
 
-/// Raw JSON of the pathfinder `searchDesktop` GraphQL response. Field names
-/// follow the persisted-query's schema and stay optional everywhere so a
-/// renamed/missing field degrades to an empty section, never an error.
 #[derive(Default, Deserialize)]
-struct SearchDesktopResponse {
-    #[serde(default)]
-    data: Option<SearchDesktopData>,
-    #[serde(default)]
-    errors: Option<Vec<serde_json::Value>>,
-}
-
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)] // GraphQL schema field names
+#[serde(default)]
+#[allow(non_snake_case)]
 struct SearchDesktopData {
-    #[serde(default)]
     searchV2: Option<SearchV2Json>,
 }
 
 #[derive(Default, Deserialize)]
-#[allow(non_snake_case)] // GraphQL schema field names
+#[serde(default)]
+#[allow(non_snake_case)]
 struct SearchV2Json {
-    /// The aliases are the PREVIOUS persisted query's names for the same two
-    /// sections, verified against a live response from the fallback hash: the
-    /// payloads underneath are byte-for-byte the shapes these structs already
-    /// parse, only the section keys are pre-V2. Without them a hash rotation
-    /// (the reason the fallback exists at all) silently costs search its whole
-    /// Albums row and its Top Result panel, which is a worse failure than the
-    /// rejected request the fallback was added to survive.
-    #[serde(default, alias = "topResults")]
+    /// Aliases match the fallback persisted query's pre-V2 section keys.
+    #[serde(alias = "topResults")]
     topResultsV2: SearchTopSectionJson,
-    #[serde(default)]
-    tracksV2: SearchTrackSectionJson,
-    #[serde(default, alias = "albums")]
-    albumsV2: SearchAlbumSectionJson,
-    #[serde(default)]
-    artists: SearchArtistSectionJson,
-    #[serde(default)]
-    playlists: Option<SearchPlaylistSectionJson>,
-    #[serde(default)]
-    podcasts: Option<SearchPodcastSectionJson>,
-    #[serde(default)]
-    episodes: Option<SearchPodcastSectionJson>,
+    tracksV2: Items<Item<Data<TrackHitJson>>>,
+    #[serde(alias = "albums")]
+    albumsV2: Items<Data<AlbumHitJson>>,
+    artists: Items<Data<ArtistHitJson>>,
+    playlists: Option<Items<Data<PlaylistHitJson>>>,
+    podcasts: Option<Items<SearchPodcastWrapperJson>>,
+    episodes: Option<Items<SearchPodcastWrapperJson>>,
 }
 
-/// The cross-kind ranking. `numberOfTopResults` in the request variables is
-/// what asks for it, so it has been arriving in every response all along.
 #[derive(Default, Deserialize)]
-#[allow(non_snake_case)] // GraphQL schema field names
+#[serde(default)]
+#[allow(non_snake_case)]
 struct SearchTopSectionJson {
-    #[serde(default)]
-    itemsV2: Vec<SearchTopItemJson>,
+    #[serde(deserialize_with = "null_as_default")]
+    itemsV2: Vec<Item<Data<SearchTopDataJson>>>,
 }
 
-#[derive(Default, Deserialize)]
-struct SearchTopItemJson {
-    #[serde(default)]
-    item: Option<SearchTopWrapperJson>,
-}
-
-#[derive(Default, Deserialize)]
-struct SearchTopWrapperJson {
-    #[serde(default)]
-    data: Option<SearchTopDataJson>,
-}
-
-/// One ranked hit, discriminated by its own `__typename`. The payloads are
-/// the same shapes the per-kind sections carry, so they reuse the same
-/// structs and the same `*_ref_from_hit` mappers.
 #[derive(Deserialize)]
 #[serde(tag = "__typename")]
 enum SearchTopDataJson {
-    Track(SearchTrackHitJson),
-    Album(SearchAlbumHitJson),
-    Artist(SearchArtistHitJson),
-    Playlist(SearchPlaylistHitJson),
-    Podcast(SearchPodcastHitJson),
-    Episode(SearchPodcastHitJson),
+    Track(TrackHitJson),
+    Album(AlbumHitJson),
+    Artist(ArtistHitJson),
+    Playlist(PlaylistHitJson),
+    Podcast(PodcastHitJson),
+    Episode(PodcastHitJson),
     #[serde(other)]
     Unsupported,
 }
 
 #[derive(Default, Deserialize)]
-struct SearchPodcastSectionJson {
-    #[serde(default)]
-    items: Vec<SearchPodcastWrapperJson>,
-}
-
-#[derive(Default, Deserialize)]
+#[serde(default)]
 struct SearchPodcastWrapperJson {
-    #[serde(default)]
-    data: Option<SearchPodcastHitJson>,
-    #[serde(default)]
-    item: Option<SearchPodcastItemJson>,
-}
-
-#[derive(Default, Deserialize)]
-struct SearchPodcastItemJson {
-    #[serde(default)]
-    data: Option<SearchPodcastHitJson>,
-}
-
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)] // GraphQL schema field names
-struct SearchPodcastHitJson {
-    #[serde(default)]
-    uri: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    publisher: Option<SearchProfileJson>,
-    #[serde(default)]
-    coverArt: Option<SearchCoverArtJson>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    duration: Option<SearchDurationJson>,
-    #[serde(default)]
-    podcastV2: Option<SearchPodcastParentJson>,
-}
-
-#[derive(Default, Deserialize)]
-struct SearchPodcastParentJson {
-    #[serde(default)]
-    data: Option<SearchPodcastIdentityJson>,
-}
-
-#[derive(Default, Deserialize)]
-struct SearchPodcastIdentityJson {
-    #[serde(default)]
-    uri: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
+    data: Option<PodcastHitJson>,
+    item: Option<Data<PodcastHitJson>>,
 }
 
 impl SearchPodcastWrapperJson {
-    fn hit(&self) -> Option<&SearchPodcastHitJson> {
-        self.data.as_ref().or_else(|| self.item.as_ref().and_then(|item| item.data.as_ref()))
+    fn hit(&self) -> Option<&PodcastHitJson> {
+        self.data
+            .as_ref()
+            .or_else(|| self.item.as_ref().and_then(|item| item.data.as_ref()))
     }
 }
 
 #[derive(Default, Deserialize)]
-struct SearchPlaylistSectionJson {
-    #[serde(default)]
-    items: Option<Vec<SearchPlaylistWrapperJson>>,
-}
-
-#[derive(Default, Deserialize)]
-struct SearchPlaylistWrapperJson {
-    #[serde(default)]
-    data: Option<SearchPlaylistHitJson>,
-}
-
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)] // GraphQL schema field names
-struct SearchPlaylistHitJson {
-    #[serde(default, rename = "__typename")]
-    typename: Option<String>,
-    #[serde(default)]
+#[serde(default)]
+#[allow(non_snake_case)]
+struct PodcastHitJson {
     uri: Option<String>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    publisher: Option<NamedJson>,
+    coverArt: Option<ImageSet>,
     description: Option<String>,
-    #[serde(default)]
-    ownerV2: Option<SearchPlaylistOwnerV2Json>,
-    #[serde(default)]
-    images: Option<SearchPlaylistImagesJson>,
-    #[serde(default)]
-    content: Option<SearchPlaylistContentJson>,
+    duration: Option<DurationJson>,
+    podcastV2: Option<Data<PodcastIdentityJson>>,
 }
 
 #[derive(Default, Deserialize)]
-struct SearchPlaylistOwnerV2Json {
-    #[serde(default)]
-    data: Option<SearchPlaylistOwnerJson>,
-}
-
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)] // GraphQL schema field names
-struct SearchPlaylistOwnerJson {
-    #[serde(default)]
-    username: Option<String>,
-    #[serde(default)]
+#[serde(default)]
+struct PodcastIdentityJson {
+    uri: Option<String>,
     name: Option<String>,
-    #[serde(default)]
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+#[allow(non_snake_case)]
+struct PlaylistHitJson {
+    #[serde(rename = "__typename")]
+    typename: Option<String>,
+    uri: Option<String>,
+    name: Option<String>,
+    description: Option<String>,
+    ownerV2: Option<Data<PlaylistOwnerJson>>,
+    images: Option<Items<ImageSet>>,
+    content: Option<PlaylistContentJson>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct PlaylistOwnerJson {
+    username: Option<String>,
+    name: Option<String>,
     uri: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
-struct SearchPlaylistImagesJson {
-    #[serde(default)]
-    items: Option<Vec<SearchCoverArtJson>>,
-}
-
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)] // GraphQL schema field names
-struct SearchPlaylistContentJson {
-    #[serde(default)]
+#[serde(default)]
+#[allow(non_snake_case)]
+struct PlaylistContentJson {
     totalCount: Option<serde_json::Value>,
 }
 
 #[derive(Default, Deserialize)]
-struct SearchTrackSectionJson {
-    #[serde(default)]
-    items: Vec<SearchTrackWrapperJson>,
-}
-
-#[derive(Default, Deserialize)]
-struct SearchAlbumSectionJson {
-    #[serde(default)]
-    items: Vec<SearchAlbumWrapperJson>,
-}
-
-#[derive(Default, Deserialize)]
-struct SearchArtistSectionJson {
-    #[serde(default)]
-    items: Vec<SearchArtistWrapperJson>,
-}
-
-/// Track hits are wrapped twice: `items[].item.data`.
-#[derive(Default, Deserialize)]
-struct SearchTrackWrapperJson {
-    #[serde(default)]
-    item: SearchTrackItemJson,
-}
-
-#[derive(Default, Deserialize)]
-struct SearchTrackItemJson {
-    #[serde(default)]
-    data: SearchTrackHitJson,
-}
-
-/// Album/artist hits are wrapped once: `items[].data`.
-#[derive(Default, Deserialize)]
-struct SearchAlbumWrapperJson {
-    #[serde(default)]
-    data: SearchAlbumHitJson,
-}
-
-#[derive(Default, Deserialize)]
-struct SearchArtistWrapperJson {
-    #[serde(default)]
-    data: SearchArtistHitJson,
-}
-
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)] // GraphQL schema field names
-struct SearchTrackHitJson {
-    #[serde(default)]
+#[serde(default)]
+#[allow(non_snake_case)]
+struct TrackHitJson {
     uri: Option<String>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
-    artists: SearchArtistListJson,
-    #[serde(default)]
-    albumOfTrack: Option<SearchAlbumOfTrackJson>,
-    #[serde(default)]
-    duration: Option<SearchDurationJson>,
+    #[serde(deserialize_with = "null_as_default")]
+    artists: Items<SearchArtistJson>,
+    albumOfTrack: Option<AlbumOfTrackJson>,
+    duration: Option<DurationJson>,
 }
 
 #[derive(Default, Deserialize)]
-#[allow(non_snake_case)] // GraphQL schema field names
-struct SearchAlbumHitJson {
-    #[serde(default)]
+#[serde(default)]
+#[allow(non_snake_case)]
+struct AlbumHitJson {
     uri: Option<String>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
-    artists: SearchArtistListJson,
-    #[serde(default)]
-    coverArt: Option<SearchCoverArtJson>,
-    #[serde(default)]
-    date: Option<SearchDateJson>,
-}
-
-/// Release date of an album hit. The searchDesktop response carries only the
-/// year here, which is exactly the precision [`AlbumRef::year`] wants.
-#[derive(Default, Deserialize)]
-struct SearchDateJson {
-    #[serde(default)]
-    year: Option<u32>,
+    #[serde(deserialize_with = "null_as_default")]
+    artists: Items<SearchArtistJson>,
+    coverArt: Option<ImageSet>,
+    date: Option<ReleaseDateJson>,
 }
 
 #[derive(Default, Deserialize)]
-struct SearchArtistHitJson {
-    #[serde(default)]
+#[serde(default)]
+struct ArtistHitJson {
     uri: Option<String>,
-    /// Some responses carry a top-level `name`, others only `profile.name`.
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
-    profile: Option<SearchProfileJson>,
-    #[serde(default)]
-    visuals: Option<SearchArtistVisualsJson>,
-}
-
-/// Artist artwork in a search hit. The avatar is the same image group the
-/// artist page shows, in the same `sources` shape as album `coverArt`; an
-/// artist with no picture arrives as an explicit `"avatarImage": null`
-/// (verified live 2026-08-19), which is why it is an `Option` rather than a
-/// defaulted struct.
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)] // GraphQL schema field names
-struct SearchArtistVisualsJson {
-    #[serde(default)]
-    avatarImage: Option<SearchCoverArtJson>,
+    profile: Option<NamedJson>,
+    visuals: Option<ArtistVisualsJson>,
 }
 
 #[derive(Default, Deserialize)]
-struct SearchArtistListJson {
-    #[serde(default)]
-    items: Vec<SearchArtistJson>,
-}
-
-#[derive(Default, Deserialize)]
-struct SearchArtistJson {
-    #[serde(default)]
+#[serde(default)]
+#[allow(non_snake_case)]
+struct AlbumOfTrackJson {
     uri: Option<String>,
-    #[serde(default)]
-    profile: Option<SearchProfileJson>,
-}
-
-#[derive(Default, Deserialize)]
-struct SearchProfileJson {
-    #[serde(default)]
     name: Option<String>,
+    coverArt: Option<ImageSet>,
 }
 
 #[derive(Default, Deserialize)]
-#[allow(non_snake_case)] // GraphQL schema field names
-struct SearchAlbumOfTrackJson {
-    #[serde(default)]
-    uri: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    coverArt: Option<SearchCoverArtJson>,
-}
-
-#[derive(Default, Deserialize)]
-struct SearchCoverArtJson {
-    #[serde(default)]
-    sources: Vec<SearchImageSourceJson>,
-}
-
-#[derive(Default, Deserialize)]
-struct SearchImageSourceJson {
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    width: Option<u32>,
-    /// The schema's `ImageSource` carries both axes. Only the gallery reads
-    /// the height — it is what lets the About frame be shaped before the
-    /// pictures load — but it is parsed here because this is the one type
-    /// every image source in this file is deserialized through.
-    #[serde(default)]
-    height: Option<u32>,
-}
-
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)] // GraphQL schema field names
-struct SearchDurationJson {
-    /// The schema types this as an Int; accept strings too for tolerance.
-    #[serde(default)]
+#[serde(default)]
+#[allow(non_snake_case)]
+struct DurationJson {
     totalMilliseconds: Option<serde_json::Value>,
 }
 
-/// Extracts the 22-char id from a `spotify:{type}:{id}` uri.
 fn hit_id(raw_uri: Option<&str>) -> String {
     raw_uri
         .and_then(|uri| uri.rsplit(':').next())
@@ -4895,24 +4162,13 @@ fn hit_id(raw_uri: Option<&str>) -> String {
         .to_owned()
 }
 
-/// Smallest image a search hit may be painted from: covers and avatars are
-/// rendered at up to ~200 CSS px, so anything at least this wide is sharp on
-/// a 1.5x display.
 const HIT_IMAGE_MIN_WIDTH: u32 = 300;
 
-/// Picks an artwork URL from a hit's image sources: the *smallest* source at
-/// least [`HIT_IMAGE_MIN_WIDTH`] wide, falling back to the widest one when
-/// every source is smaller than that.
-///
-/// Smallest-that-is-big-enough rather than first-that-is-big-enough because
-/// the `sources` array is not sorted, and not even consistently ordered
-/// between entity types: album covers arrive 300 px first, artist avatars
-/// arrive 640/160/320 (verified live 2026-08-19). Taking the first match
-/// would download and cache a 640 px portrait to paint a tile that is never
-/// larger than 200, doubling the bytes on disk for no visible difference.
-fn hit_image(cover: Option<&SearchCoverArtJson>) -> Option<String> {
+/// Smallest image source at least [`HIT_IMAGE_MIN_WIDTH`] px wide, or the
+/// widest available when all sources are smaller (sources arrive unsorted).
+fn hit_image(cover: Option<&ImageSet>) -> Option<String> {
     let sources = &cover?.sources;
-    let width = |source: &&SearchImageSourceJson| source.width.unwrap_or(0);
+    let width = |source: &&ImageSourceJson| source.width.unwrap_or(0);
     sources
         .iter()
         .filter(|source| width(source) >= HIT_IMAGE_MIN_WIDTH)
@@ -4920,15 +4176,6 @@ fn hit_image(cover: Option<&SearchCoverArtJson>) -> Option<String> {
         .or_else(|| sources.iter().max_by_key(width))
         .and_then(|source| source.url.clone())
         .filter(|url| !url.is_empty())
-}
-
-fn parse_millis(value: Option<&serde_json::Value>) -> u32 {
-    let millis = value.and_then(|value| match value {
-        serde_json::Value::Number(number) => number.as_u64(),
-        serde_json::Value::String(text) => text.parse().ok(),
-        _ => None,
-    });
-    millis.and_then(|ms| u32::try_from(ms).ok()).unwrap_or(0)
 }
 
 fn artist_name(artist: &SearchArtistJson) -> String {
@@ -4939,13 +4186,15 @@ fn artist_name(artist: &SearchArtistJson) -> String {
         .unwrap_or_default()
 }
 
-fn track_ref_from_hit(hit: &SearchTrackHitJson) -> TrackRef {
+fn track_ref_from_hit(hit: &TrackHitJson) -> TrackRef {
+    let raw_duration = hit.duration.as_ref().and_then(|d| d.totalMilliseconds.as_ref());
+    let duration_ms = json_u32(raw_duration).unwrap_or(0);
+    let invalid_duration = raw_duration.is_some() && duration_ms == 0;
     TrackRef {
         id: hit_id(hit.uri.as_deref()),
         uri: hit.uri.clone().unwrap_or_default(),
         name: hit.name.clone().unwrap_or_default(),
         artist_names: hit.artists.items.iter().map(artist_name).collect(),
-        // The search hit already carries a uri per artist alongside the name.
         artist_ids: hit
             .artists
             .items
@@ -4973,34 +4222,14 @@ fn track_ref_from_hit(hit: &SearchTrackHitJson) -> TrackRef {
             .as_ref()
             .and_then(|album| hit_image(album.coverArt.as_ref()))
             .unwrap_or_default(),
-        duration_ms: parse_millis(
-            hit.duration
-                .as_ref()
-                .and_then(|duration| duration.totalMilliseconds.as_ref()),
-        ),
-        play_count: None,
-        added_at: None,
-        unavailable: hit
-            .duration
-            .as_ref()
-            .and_then(|duration| duration.totalMilliseconds.as_ref())
-            .is_some_and(|value| parse_millis(Some(value)) == 0),
-        unavailable_reason: hit
-            .duration
-            .as_ref()
-            .and_then(|duration| duration.totalMilliseconds.as_ref())
-            .filter(|value| parse_millis(Some(value)) == 0)
-            .map(|_| "invalid track duration".to_owned()),
-        // A pathfinder search hit carries no file ids, so cache state is not
-        // knowable here. It is answered only where real track metadata is
-        // parsed; see `track_is_cached`.
-        cached: false,
-        context: String::new(),
-        effective_edit: None,
+        duration_ms,
+        unavailable: invalid_duration,
+        unavailable_reason: invalid_duration.then(|| "invalid track duration".to_owned()),
+        ..TrackRef::default()
     }
 }
 
-fn album_ref_from_hit(hit: &SearchAlbumHitJson) -> AlbumRef {
+fn album_ref_from_hit(hit: &AlbumHitJson) -> AlbumRef {
     AlbumRef {
         id: hit_id(hit.uri.as_deref()),
         uri: hit.uri.clone().unwrap_or_default(),
@@ -5012,7 +4241,7 @@ fn album_ref_from_hit(hit: &SearchAlbumHitJson) -> AlbumRef {
             .iter()
             .map(|artist| hit_id(artist.uri.as_deref()))
             .collect(),
-        cover_url: hit_image(hit.coverArt.as_ref()),
+        cover_url: hit_image(hit.coverArt.as_ref()).unwrap_or_default(),
         year: hit
             .date
             .as_ref()
@@ -5021,7 +4250,7 @@ fn album_ref_from_hit(hit: &SearchAlbumHitJson) -> AlbumRef {
     }
 }
 
-fn artist_ref_from_hit(hit: &SearchArtistHitJson) -> ArtistRef {
+fn artist_ref_from_hit(hit: &ArtistHitJson) -> ArtistRef {
     ArtistRef {
         id: hit_id(hit.uri.as_deref()),
         uri: hit.uri.clone().unwrap_or_default(),
@@ -5034,75 +4263,51 @@ fn artist_ref_from_hit(hit: &SearchArtistHitJson) -> ArtistRef {
                     .and_then(|profile| profile.name.clone())
             })
             .unwrap_or_default(),
-        // Free: the avatar travels in the same searchDesktop response as the
-        // name, so a portrait costs no extra round-trip.
-        portrait_url: hit_image(
+        cover_url: hit_image(
             hit.visuals
                 .as_ref()
                 .and_then(|visuals| visuals.avatarImage.as_ref()),
-        ),
+        )
+        .unwrap_or_default(),
     }
 }
 
-fn parse_count(value: Option<&serde_json::Value>) -> Option<u32> {
-    let count = value.and_then(|value| match value {
-        serde_json::Value::Number(number) => number.as_u64(),
-        serde_json::Value::String(text) => text.parse().ok(),
-        _ => None,
-    });
-    count.and_then(|count| u32::try_from(count).ok())
-}
-
-fn playlist_ref_from_hit(hit: &SearchPlaylistHitJson) -> PlaylistRef {
+fn playlist_ref_from_hit(hit: &PlaylistHitJson) -> PlaylistRef {
     let owner = hit.ownerV2.as_ref().and_then(|owner| owner.data.as_ref());
     let owner_id = owner
         .and_then(|owner| owner.username.clone())
         .filter(|username| !username.is_empty())
         .or_else(|| owner.map(|owner| hit_id(owner.uri.as_deref())))
         .unwrap_or_default();
+    let owner_name = owner
+        .and_then(|owner| owner.name.clone())
+        .unwrap_or_default();
     PlaylistRef {
         id: hit_id(hit.uri.as_deref()),
         uri: hit.uri.clone().unwrap_or_default(),
         name: hit.name.clone().unwrap_or_default(),
-        revision: None,
-        description: hit.description.as_deref().and_then(playlist_description),
-        owner_id,
-        owner_name: owner
-            .and_then(|owner| owner.name.clone())
+        description: hit
+            .description
+            .as_deref()
+            .and_then(playlist_description)
             .unwrap_or_default(),
+        owner: PlaylistRef::display_owner(&owner_id, &owner_name),
+        owner_id,
         cover_url: hit
             .images
             .as_ref()
-            .and_then(|images| images.items.as_deref())
-            .and_then(|images| hit_image(images.first())),
-        cover_urls: Vec::new(),
-        track_count: hit
+            .and_then(|images| hit_image(images.items.first()))
+            .unwrap_or_default(),
+        tracks_total: hit
             .content
             .as_ref()
-            .and_then(|content| parse_count(content.totalCount.as_ref())),
+            .and_then(|content| json_u32(content.totalCount.as_ref()))
+            .unwrap_or(0),
+        ..PlaylistRef::default()
     }
 }
-/// Keeps the entities a card could actually be made of, in the service's own
-/// order: those with both an id and a name, each id only once.
-///
-/// Two failures with one cause, and they compound. A hit whose id or name did
-/// not map is not a result — a card's whole job is to be clicked, and there is
-/// nothing to open and nothing to read on it, so it draws as a blank tile with
-/// a placeholder cover. Worse, every unmapped hit in a section carries the
-/// SAME empty id, so deduping folds all of them onto one: a playlists section
-/// whose hits all failed to map arrived as exactly one nameless "?" card
-/// rather than as none, and the row rendered around it. That is the empty
-/// playlist that turned up in search results. `openable_playlist_ref` has
-/// always applied this rule to the artist page's shelves; the search sections
-/// never did.
-///
-/// The dedupe is the older half. The per-kind sections can carry one entity
-/// twice: a live `OK Computer` search returns the same album id in two album
-/// slots. A grid that draws the same record twice is wrong on its own terms,
-/// and it also throws in the view — the card grids are keyed by id, and Svelte
-/// refuses a duplicate key — so the whole results page fails to render on
-/// nothing worse than a repeated row. Both belong here, where the id is the
-/// identity, rather than in each view.
+
+/// Drops hits missing an id or name and deduplicates by id in service order.
 fn openable_by_id<T>(items: Vec<T>, identity: impl Fn(&T) -> (&str, &str)) -> Vec<T> {
     let mut seen = HashSet::new();
     items
@@ -5114,21 +4319,6 @@ fn openable_by_id<T>(items: Vec<T>, identity: impl Fn(&T) -> (&str, &str)) -> Ve
         .collect()
 }
 
-/// The highest-ranked hit this app can actually open.
-///
-/// Walks the ranking in order rather than taking `[0]`, so a query whose best
-/// answer is a podcast still yields the best *playable* answer underneath it
-/// instead of nothing. A hit missing an id or a name is skipped for the same
-/// reason: a top result that cannot be opened or named is not a result.
-/// How well a candidate's name answers what was typed.
-///
-/// `topResultsV2` is a ranked list, not a chosen answer: nothing in the
-/// response says "this is the top result" — its `featured` sibling is an
-/// editorial playlist, not a pick — and the ranking itself is weighted by
-/// popularity. Searching "taylor" therefore ranks the track "Style" above the
-/// artist Taylor Swift, which is not what someone typing an artist's name is
-/// asking for, while "kygo" ranks the artist first because the name matches
-/// exactly. So the query has to break the tie.
 fn top_match_rank(query: &str, name: &str) -> u8 {
     let query = query.trim().to_lowercase();
     let name = name.trim().to_lowercase();
@@ -5141,15 +4331,13 @@ fn top_match_rank(query: &str, name: &str) -> u8 {
     if name.starts_with(&query) {
         return 2;
     }
-    // "rhapsody" should still find "Bohemian Rhapsody"; a bare substring would
-    // also match the middle of a word, which is noise rather than an answer.
     if name.split_whitespace().any(|word| word.starts_with(&query)) {
         return 1;
     }
     0
 }
 
-fn podcast_show_hit(hit: &SearchPodcastHitJson) -> Option<ShowRef> {
+fn podcast_show_hit(hit: &PodcastHitJson) -> Option<ShowRef> {
     let uri = hit.uri.as_deref()?;
     let SpotifyUri::Show { id } = SpotifyUri::from_uri(uri).ok()? else {
         return None;
@@ -5162,13 +4350,17 @@ fn podcast_show_hit(hit: &SearchPodcastHitJson) -> Option<ShowRef> {
         id: id.to_base62().ok()?,
         uri: uri.to_owned(),
         name: name.to_owned(),
-        publisher: hit.publisher.as_ref().and_then(|publisher| publisher.name.clone()).unwrap_or_default(),
+        publisher: hit
+            .publisher
+            .as_ref()
+            .and_then(|publisher| publisher.name.clone())
+            .unwrap_or_default(),
         description: hit.description.clone().unwrap_or_default(),
-        cover_url: hit_image(hit.coverArt.as_ref()),
+        cover_url: hit_image(hit.coverArt.as_ref()).unwrap_or_default(),
     })
 }
 
-fn podcast_episode_hit(hit: &SearchPodcastHitJson) -> Option<EpisodeRef> {
+fn podcast_episode_hit(hit: &PodcastHitJson) -> Option<EpisodeRef> {
     let uri = hit.uri.as_deref()?;
     let SpotifyUri::Episode { id } = SpotifyUri::from_uri(uri).ok()? else {
         return None;
@@ -5179,15 +4371,20 @@ fn podcast_episode_hit(hit: &SearchPodcastHitJson) -> Option<EpisodeRef> {
     }
     let id = id.to_base62().ok()?;
     let show = hit.podcastV2.as_ref().and_then(|podcast| podcast.data.as_ref());
-    let show_id = show.and_then(|show| show.uri.as_deref())
+    let show_id = show
+        .and_then(|show| show.uri.as_deref())
         .and_then(|uri| match SpotifyUri::from_uri(uri).ok()? {
             SpotifyUri::Show { id } => id.to_base62().ok(),
             _ => None,
-        }).unwrap_or_default();
+        })
+        .unwrap_or_default();
     let show_name = show.and_then(|show| show.name.clone()).unwrap_or_default();
     let cover_url = hit_image(hit.coverArt.as_ref());
-    let duration_ms = hit.duration.as_ref()
-        .and_then(|duration| parse_count(duration.totalMilliseconds.as_ref())).unwrap_or_default();
+    let duration_ms = hit
+        .duration
+        .as_ref()
+        .and_then(|duration| json_u32(duration.totalMilliseconds.as_ref()))
+        .unwrap_or_default();
     Some(EpisodeRef {
         show_id: show_id.clone(),
         show_name: show_name.clone(),
@@ -5196,7 +4393,10 @@ fn podcast_episode_hit(hit: &SearchPodcastHitJson) -> Option<EpisodeRef> {
             id,
             uri: uri.to_owned(),
             name: name.to_owned(),
-            artist_names: (!show_name.is_empty()).then(|| show_name.clone()).into_iter().collect(),
+            artist_names: (!show_name.is_empty())
+                .then(|| show_name.clone())
+                .into_iter()
+                .collect(),
             album_id: show_id,
             album_name: show_name,
             cover_url: cover_url.unwrap_or_default(),
@@ -5209,14 +4409,8 @@ fn podcast_episode_hit(hit: &SearchPodcastHitJson) -> Option<EpisodeRef> {
     })
 }
 
-/// Picks the top result: best name match wins, and Spotify's own order breaks
-/// ties within a match quality. Their ranking is good, it just answers a
-/// different question than the one the search box asked.
-fn search_top_ref(
-    query: &str,
-    section: &SearchTopSectionJson,
-) -> Option<spotifine_common::protocol::SearchTopRef> {
-    use spotifine_common::protocol::SearchTopRef;
+/// Picks the best name match from `topResultsV2`, using Spotify's ranking to break ties.
+fn search_top_ref(query: &str, section: &SearchTopSectionJson) -> Option<SearchTopRef> {
     section
         .itemsV2
         .iter()
@@ -5224,56 +4418,45 @@ fn search_top_ref(
         .filter_map(|data| {
             let (top, id, name) = match data {
                 SearchTopDataJson::Track(hit) => {
-                    let reference = track_ref_from_hit(hit);
-                    let (id, name) = (reference.id.clone(), reference.name.clone());
-                    (SearchTopRef::Track(reference), id, name)
+                    let r = track_ref_from_hit(hit);
+                    let (id, name) = (r.id.clone(), r.name.clone());
+                    (SearchTopRef::Track(r), id, name)
                 }
                 SearchTopDataJson::Album(hit) => {
-                    let reference = album_ref_from_hit(hit);
-                    let (id, name) = (reference.id.clone(), reference.name.clone());
-                    (SearchTopRef::Album(reference), id, name)
+                    let r = album_ref_from_hit(hit);
+                    let (id, name) = (r.id.clone(), r.name.clone());
+                    (SearchTopRef::Album(r), id, name)
                 }
                 SearchTopDataJson::Artist(hit) => {
-                    let reference = artist_ref_from_hit(hit);
-                    let (id, name) = (reference.id.clone(), reference.name.clone());
-                    (SearchTopRef::Artist(reference), id, name)
+                    let r = artist_ref_from_hit(hit);
+                    let (id, name) = (r.id.clone(), r.name.clone());
+                    (SearchTopRef::Artist(r), id, name)
                 }
                 SearchTopDataJson::Playlist(hit) => {
-                    let reference = playlist_ref_from_hit(hit);
-                    let (id, name) = (reference.id.clone(), reference.name.clone());
-                    (SearchTopRef::Playlist(reference), id, name)
+                    let r = playlist_ref_from_hit(hit);
+                    let (id, name) = (r.id.clone(), r.name.clone());
+                    (SearchTopRef::Playlist(r), id, name)
                 }
                 SearchTopDataJson::Podcast(hit) => {
-                    let reference = podcast_show_hit(hit)?;
-                    let (id, name) = (reference.id.clone(), reference.name.clone());
-                    (SearchTopRef::Show(reference), id, name)
+                    let r = podcast_show_hit(hit)?;
+                    let (id, name) = (r.id.clone(), r.name.clone());
+                    (SearchTopRef::Show(r), id, name)
                 }
                 SearchTopDataJson::Episode(hit) => {
-                    let reference = podcast_episode_hit(hit)?;
-                    let (id, name) = (reference.track.id, reference.track.name);
-                    (SearchTopRef::Episode { uri: reference.track.uri }, id, name)
+                    let r = podcast_episode_hit(hit)?;
+                    let (id, name) = (r.track.id, r.track.name);
+                    (SearchTopRef::Episode { uri: r.track.uri }, id, name)
                 }
                 SearchTopDataJson::Unsupported => return None,
             };
-            if id.is_empty() || name.is_empty() {
-                return None;
-            }
-            Some((top_match_rank(query, &name), top))
+            (!id.is_empty() && !name.is_empty()).then(|| (top_match_rank(query, &name), top))
         })
         .enumerate()
         .max_by_key(|(index, (rank, _))| (*rank, std::cmp::Reverse(*index)))
         .map(|(_, (_, top))| top)
 }
 
-/// One playlist wrapper, mapped only if it is a playlist this app can open.
-///
-/// `PlaylistResponseWrapper` is a union: the same slot carries `Playlist`,
-/// `NotFound` for something deleted or unavailable in the region, and kinds
-/// that have been added before and will be again. Only a server-tagged
-/// `Playlist` with an id and a name becomes a card. Shared by the artist
-/// page's playlist shelves and by search results, which is the point — they
-/// were disagreeing about it.
-fn openable_playlist_ref(item: &SearchPlaylistWrapperJson) -> Option<PlaylistRef> {
+fn openable_playlist_ref(item: &Data<PlaylistHitJson>) -> Option<PlaylistRef> {
     let hit = item.data.as_ref()?;
     if hit.typename.as_deref() != Some("Playlist") {
         return None;
@@ -5282,30 +4465,20 @@ fn openable_playlist_ref(item: &SearchPlaylistWrapperJson) -> Option<PlaylistRef
     (!reference.id.is_empty() && !reference.name.is_empty()).then_some(reference)
 }
 
-/// Maps `profile.pinnedItem` onto the three kinds an Artist Pick can be.
-///
-/// The union is discriminated by the payload's own `__typename`, and each arm
-/// is handed to the same mapper the search results use, so a pinned album and a
-/// searched album become the same `AlbumRef` by the same code. An unknown
-/// `__typename` (Spotify has added kinds before, and will again) yields `None`
-/// rather than a card with no name in it.
-///
-/// A pick with no resolvable id or name is dropped: the card's whole job is to
-/// be clicked, and there is nothing to open without an id.
 fn artist_pick_from_pinned_item(pinned: &ArtistOverviewPinnedItemJson) -> Option<ArtistPick> {
     let data = pinned.itemV2.as_ref()?.data.as_ref()?;
     let typename = data.get("__typename").and_then(serde_json::Value::as_str)?;
     let item = match typename {
         "Playlist" => {
-            let hit: SearchPlaylistHitJson = serde_json::from_value(data.clone()).ok()?;
+            let hit: PlaylistHitJson = serde_json::from_value(data.clone()).ok()?;
             ArtistPickItem::Playlist(playlist_ref_from_hit(&hit))
         }
         "Album" => {
-            let hit: SearchAlbumHitJson = serde_json::from_value(data.clone()).ok()?;
+            let hit: AlbumHitJson = serde_json::from_value(data.clone()).ok()?;
             ArtistPickItem::Album(album_ref_from_hit(&hit))
         }
         "Track" => {
-            let hit: SearchTrackHitJson = serde_json::from_value(data.clone()).ok()?;
+            let hit: TrackHitJson = serde_json::from_value(data.clone()).ok()?;
             ArtistPickItem::Track(track_ref_from_hit(&hit))
         }
         _ => return None,
@@ -5329,107 +4502,36 @@ fn artist_pick_from_pinned_item(pinned: &ArtistOverviewPinnedItemJson) -> Option
     })
 }
 
-/// Keeps only server-tagged playlist entries from an artist overview section,
-/// preserving the service's order and dropping duplicate URIs.
-fn overview_playlist_refs(section: Option<&ArtistOverviewPlaylistSectionJson>) -> Vec<PlaylistRef> {
+fn overview_playlist_refs(section: Option<&Items<Data<PlaylistHitJson>>>) -> Vec<PlaylistRef> {
     let mut seen = HashSet::new();
     section
-        .and_then(|section| section.items.as_deref())
-        .into_iter()
-        .flatten()
+        .map(|section| section.items.as_slice())
+        .unwrap_or_default()
+        .iter()
         .filter_map(openable_playlist_ref)
         .filter(|reference| seen.insert(reference.uri.clone()))
         .collect()
 }
 
-/// Pathfinder persisted-query hashes for `operationName=searchDesktop`,
-/// newest first. The hashes rotate; when the primary is rejected the
-/// previous one is tried. Both verified live against a real session
-/// (2026-08-18).
 const SEARCH_DESKTOP_HASHES: &[&str] = &[
     "3c9d3f60dac5dea3876b6db3f534192b1c1d90032c4233c1bbaba526db41eb31",
     "21969b655b795601fb2d2204a4243188e75fdc6d3520e7b9cd3f4db2aff9591e",
 ];
 
-/// The pathfinder GraphQL endpoint the official web/desktop client uses for
-/// search.
 const PATHFINDER_ENDPOINT: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
 const ARTIST_OVERVIEW_SUCCESS_TTL: Duration = Duration::from_secs(5 * 60);
 const ARTIST_OVERVIEW_FAILURE_TTL: Duration = Duration::from_secs(30);
 const ARTIST_OVERVIEW_CACHE_CAPACITY: usize = 64;
 
-/// Discovery is an optional page enhancement, but a revisit must not repeat
-/// its search and metadata work. Keep both hits and misses in process memory;
-/// the engine owns one authenticated session and this cache disappears with
-/// that process. The capacity matches the existing artist-overview cache.
-const SONGWRITER_PLAYLIST_CACHE_CAPACITY: usize = ARTIST_OVERVIEW_CACHE_CAPACITY;
-/// Mirrors the artist-overview pairing: a real playlist survives a normal
-/// revisit window, while a failed discovery must not hammer search on every
-/// Back-and-forth either.
-const SONGWRITER_PLAYLIST_SUCCESS_TTL: Duration = Duration::from_secs(5 * 60);
-const SONGWRITER_PLAYLIST_FAILURE_TTL: Duration = Duration::from_secs(30);
+static SONGWRITER_PLAYLIST_CACHE: LazyLock<
+    Mutex<BoundedCache<String, Option<SongwriterPlaylist>>>,
+> = LazyLock::new(|| {
+    Mutex::new(BoundedCache::new(ARTIST_OVERVIEW_CACHE_CAPACITY, option_ttl))
+});
 
-#[derive(Clone)]
-struct SongwriterPlaylistCacheEntry {
-    fetched_at: Instant,
-    value: Option<SongwriterPlaylist>,
-}
-
-#[derive(Default)]
-struct SongwriterPlaylistCache {
-    entries: HashMap<String, SongwriterPlaylistCacheEntry>,
-}
-
-impl SongwriterPlaylistCache {
-    fn ttl(value: &Option<SongwriterPlaylist>) -> Duration {
-        if value.is_some() {
-            SONGWRITER_PLAYLIST_SUCCESS_TTL
-        } else {
-            SONGWRITER_PLAYLIST_FAILURE_TTL
-        }
-    }
-
-    /// Entries expire the same way the artist-overview ones do, so a stale
-    /// playlist hint cannot outlive its shelf life by resting unread.
-    fn get(&mut self, artist_id: &str, now: Instant) -> Option<Option<SongwriterPlaylist>> {
-        let entry = self.entries.get(artist_id)?;
-        if now.duration_since(entry.fetched_at) >= Self::ttl(&entry.value) {
-            self.entries.remove(artist_id);
-            return None;
-        }
-        Some(entry.value.clone())
-    }
-
-    fn insert(&mut self, artist_id: String, value: Option<SongwriterPlaylist>, now: Instant) {
-        self.entries
-            .retain(|_, entry| now.duration_since(entry.fetched_at) < Self::ttl(&entry.value));
-        let key_is_absent = !self.entries.contains_key(&artist_id);
-        evict_oldest_for_fresh_key(
-            &mut self.entries,
-            SONGWRITER_PLAYLIST_CACHE_CAPACITY,
-            1,
-            key_is_absent,
-            |entry| entry.fetched_at,
-        );
-        self.entries.insert(
-            artist_id,
-            SongwriterPlaylistCacheEntry {
-                fetched_at: now,
-                value,
-            },
-        );
-    }
-}
-
-static SONGWRITER_PLAYLIST_CACHE: LazyLock<Mutex<SongwriterPlaylistCache>> =
-    LazyLock::new(|| Mutex::new(SongwriterPlaylistCache::default()));
-
-/// Persisted `queryArtistOverview` documents newest first. Each historical
-/// document keeps the exact variable shape it was captured with; GraphQL
-/// gateways are not required to ignore undeclared variables.
+/// Persisted `queryArtistOverview` documents newest first with their exact
+/// declared variable shapes.
 const ARTIST_OVERVIEW_SCHEMAS: &[ArtistOverviewSchema] = &[
-    // Current desktop client document (Spotify 1.2.97): includes the richer
-    // artist visuals. A successful historical schema can omit those fields.
     ArtistOverviewSchema {
         hash: "1ac33ddab5d39a3a9c27802774e6d78b9405cc188c6f75aed007df2a32737c72",
         variables: ArtistOverviewVariables::Locale,
@@ -5471,297 +4573,95 @@ struct ArtistOverviewQuery {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct ArtistOverviewCacheKey {
     artist_id: String,
-    /// The primary hash identifies the parser/request schema compiled into
-    /// this process. A future hash rotation cannot reuse an older entry.
     schema_hash: &'static str,
 }
 
-#[derive(Clone)]
-struct ArtistOverviewCacheEntry {
-    fetched_at: Instant,
-    /// Failures are cached too: an optional enhancement should not repeat four
-    /// rejected documents whenever Back revisits an artist.
-    value: Option<ArtistOverviewQuery>,
-}
-
-#[derive(Default)]
-struct ArtistOverviewCache {
-    entries: HashMap<ArtistOverviewCacheKey, ArtistOverviewCacheEntry>,
-}
-
-impl ArtistOverviewCache {
-    fn ttl(value: &Option<ArtistOverviewQuery>) -> Duration {
-        if value.is_some() {
-            ARTIST_OVERVIEW_SUCCESS_TTL
-        } else {
-            ARTIST_OVERVIEW_FAILURE_TTL
-        }
-    }
-
-    fn get(
-        &mut self,
-        key: &ArtistOverviewCacheKey,
-        now: Instant,
-    ) -> Option<Option<ArtistOverviewQuery>> {
-        let entry = self.entries.get(key)?;
-        if now.duration_since(entry.fetched_at) >= Self::ttl(&entry.value) {
-            self.entries.remove(key);
-            return None;
-        }
-        Some(entry.value.clone())
-    }
-
-    fn insert(
-        &mut self,
-        key: ArtistOverviewCacheKey,
-        value: Option<ArtistOverviewQuery>,
-        now: Instant,
-    ) {
-        self.entries
-            .retain(|_, entry| now.duration_since(entry.fetched_at) < Self::ttl(&entry.value));
-        let key_is_absent = !self.entries.contains_key(&key);
-        evict_oldest_for_fresh_key(
-            &mut self.entries,
-            ARTIST_OVERVIEW_CACHE_CAPACITY,
-            1,
-            key_is_absent,
-            |entry| entry.fetched_at,
-        );
-        self.entries.insert(
-            key,
-            ArtistOverviewCacheEntry {
-                fetched_at: now,
-                value,
-            },
-        );
-    }
-}
-
-static ARTIST_OVERVIEW_CACHE: LazyLock<Mutex<ArtistOverviewCache>> =
-    LazyLock::new(|| Mutex::new(ArtistOverviewCache::default()));
+static ARTIST_OVERVIEW_CACHE: LazyLock<
+    Mutex<BoundedCache<ArtistOverviewCacheKey, Option<ArtistOverviewQuery>>>,
+> = LazyLock::new(|| {
+    Mutex::new(BoundedCache::new(ARTIST_OVERVIEW_CACHE_CAPACITY, option_ttl))
+});
 
 #[derive(Default, Deserialize)]
-struct ArtistOverviewResponseJson {
-    #[serde(default)]
-    data: Option<ArtistOverviewDataJson>,
-    errors: Option<Vec<serde_json::Value>>,
-}
-
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)]
-struct ArtistOverviewDataJson {
-    #[serde(default)]
-    artistUnion: Option<ArtistOverviewUnionJson>,
-}
-
-#[derive(Default, Deserialize)]
+#[serde(default)]
 #[allow(non_snake_case)]
 struct ArtistOverviewUnionJson {
-    #[serde(default)]
     profile: Option<ArtistOverviewProfileJson>,
-    #[serde(default)]
     visuals: Option<ArtistOverviewVisualsJson>,
-    #[serde(default)]
     stats: Option<ArtistOverviewStatsJson>,
-    #[serde(default)]
     discography: Option<ArtistOverviewDiscographyJson>,
-    #[serde(default)]
     relatedContent: Option<ArtistOverviewRelatedContentJson>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 #[allow(non_snake_case)]
 struct ArtistOverviewProfileJson {
-    #[serde(default)]
     biography: Option<ArtistBiographyJson>,
-    #[serde(default)]
-    playlistsV2: Option<ArtistOverviewPlaylistSectionJson>,
-    #[serde(default)]
+    playlistsV2: Option<Items<Data<PlaylistHitJson>>>,
     pinnedItem: Option<ArtistOverviewPinnedItemJson>,
 }
 
 #[derive(Default, Deserialize)]
-struct ArtistOverviewPlaylistSectionJson {
-    #[serde(default)]
-    items: Option<Vec<SearchPlaylistWrapperJson>>,
-}
-
-/// `profile.pinnedItem` is a wrapper around a UNION, so its payload is kept as
-/// raw JSON and re-read once the `__typename` inside has said which of the
-/// three documented shapes it is. That is deliberately not a superset struct:
-/// the three hit shapes already exist and are already exercised by search, and
-/// one flat struct holding every field of all three would silently accept a
-/// playlist that happened to carry a `date`.
-#[derive(Default, Deserialize)]
+#[serde(default)]
 #[allow(non_snake_case)]
 struct ArtistOverviewPinnedItemJson {
-    #[serde(default)]
     comment: Option<String>,
-    #[serde(default)]
-    itemV2: Option<ArtistPinnedItemWrapperJson>,
+    itemV2: Option<Data<serde_json::Value>>,
 }
 
 #[derive(Default, Deserialize)]
-struct ArtistPinnedItemWrapperJson {
-    #[serde(default)]
-    data: Option<serde_json::Value>,
-}
-
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)]
+#[serde(default)]
 struct ArtistBiographyJson {
-    #[serde(default)]
     text: Option<String>,
 }
 
-/// Overview-only playlist shelves. `featuringV2` is intentionally absent:
-/// Spotify loads it through the separate `queryArtistFeaturing` document.
 #[derive(Default, Deserialize)]
+#[serde(default)]
 #[allow(non_snake_case)]
 struct ArtistOverviewRelatedContentJson {
-    #[serde(default)]
-    relatedArtists: Option<ArtistRelatedArtistsJson>,
-    #[serde(default)]
-    discoveredOnV2: Option<ArtistOverviewPlaylistSectionJson>,
+    relatedArtists: Option<Items<ArtistHitJson>>,
+    discoveredOnV2: Option<Items<Data<PlaylistHitJson>>>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 #[allow(non_snake_case)]
 struct ArtistOverviewStatsJson {
-    #[serde(default)]
     followers: Option<serde_json::Value>,
-    #[serde(default)]
     monthlyListeners: Option<serde_json::Value>,
-    #[serde(default)]
     worldRank: Option<serde_json::Value>,
-    #[serde(default)]
-    topCities: Option<ArtistTopCitiesJson>,
+    topCities: Option<Items<ArtistTopCityJson>>,
 }
 
 #[derive(Default, Deserialize)]
-struct ArtistTopCitiesJson {
-    #[serde(default)]
-    items: Option<Vec<ArtistTopCityJson>>,
-}
-
-#[derive(Default, Deserialize)]
+#[serde(default)]
 #[allow(non_snake_case)]
 struct ArtistTopCityJson {
-    #[serde(default)]
     city: Option<String>,
-    #[serde(default)]
     country: Option<String>,
-    #[serde(default)]
     region: Option<String>,
-    #[serde(default)]
     numberOfListeners: Option<serde_json::Value>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 #[allow(non_snake_case)]
 struct ArtistOverviewDiscographyJson {
-    #[serde(default)]
-    topTracks: Option<ArtistOverviewTopTracksJson>,
-    #[serde(default)]
-    popularReleasesAlbums: Option<ArtistPopularReleasesJson>,
-    #[serde(default)]
-    popularReleasesSingles: Option<ArtistPopularReleasesJson>,
-    #[serde(default)]
-    popularReleasesCompilations: Option<ArtistPopularReleasesJson>,
+    topTracks: Option<Items<TrackSlot<PlaycountTrack>>>,
+    popularReleasesAlbums: Option<Items<AlbumHitJson>>,
+    popularReleasesSingles: Option<Items<AlbumHitJson>>,
+    popularReleasesCompilations: Option<Items<AlbumHitJson>>,
 }
 
 #[derive(Default, Deserialize)]
-struct ArtistOverviewTopTracksJson {
-    #[serde(default)]
-    items: Option<Vec<ArtistOverviewTopTrackItemJson>>,
-}
-
-#[derive(Default, Deserialize)]
-struct ArtistOverviewTopTrackItemJson {
-    #[serde(default)]
-    track: Option<ArtistOverviewTrackJson>,
-}
-
-#[derive(Default, Deserialize)]
-struct ArtistOverviewTrackJson {
-    #[serde(default)]
-    uri: Option<String>,
-    #[serde(default)]
-    playcount: Option<serde_json::Value>,
-}
-
-#[derive(Default, Deserialize)]
-struct ArtistPopularReleasesJson {
-    #[serde(default)]
-    items: Option<Vec<ArtistPopularReleaseJson>>,
-}
-
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)]
-struct ArtistPopularReleaseJson {
-    #[serde(default)]
-    uri: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    coverArt: Option<ArtistOverviewImageJson>,
-    #[serde(default)]
-    date: Option<SearchDateJson>,
-    #[serde(default)]
-    artists: Option<ArtistOverviewArtistListJson>,
-}
-
-#[derive(Default, Deserialize)]
-struct ArtistRelatedArtistsJson {
-    #[serde(default)]
-    items: Option<Vec<ArtistOverviewRelatedArtistJson>>,
-}
-
-#[derive(Default, Deserialize)]
-struct ArtistOverviewImageJson {
-    #[serde(default)]
-    sources: Option<Vec<SearchImageSourceJson>>,
-}
-
-#[derive(Default, Deserialize)]
+#[serde(default)]
 #[allow(non_snake_case)]
 struct ArtistOverviewVisualsJson {
-    #[serde(default)]
-    avatarImage: Option<ArtistOverviewImageJson>,
-    #[serde(default)]
-    gallery: Option<ArtistOverviewGalleryJson>,
+    avatarImage: Option<ImageSet>,
+    gallery: Option<Items<ImageSet>>,
 }
 
-#[derive(Default, Deserialize)]
-struct ArtistOverviewGalleryJson {
-    #[serde(default)]
-    items: Option<Vec<ArtistOverviewImageJson>>,
-}
-
-#[derive(Default, Deserialize)]
-struct ArtistOverviewArtistListJson {
-    #[serde(default)]
-    items: Option<Vec<SearchArtistJson>>,
-}
-
-#[derive(Default, Deserialize)]
-struct ArtistOverviewRelatedArtistJson {
-    #[serde(default)]
-    uri: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    profile: Option<SearchProfileJson>,
-    #[serde(default)]
-    visuals: Option<ArtistOverviewRelatedVisualsJson>,
-}
-
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)]
-struct ArtistOverviewRelatedVisualsJson {
-    #[serde(default)]
-    avatarImage: Option<ArtistOverviewImageJson>,
-}
 fn artist_overview_body(artist_uri: &str, schema: ArtistOverviewSchema) -> String {
     let variables = match schema.variables {
         ArtistOverviewVariables::LocaleAndPreRelease => serde_json::json!({
@@ -5781,45 +4681,14 @@ fn artist_overview_body(artist_uri: &str, schema: ArtistOverviewSchema) -> Strin
             "uri": artist_uri,
         }),
     };
-    serde_json::json!({
-        "extensions": {
-            "persistedQuery": { "sha256Hash": schema.hash, "version": 1 },
-        },
-        "operationName": "queryArtistOverview",
-        "variables": variables,
-    })
-    .to_string()
+    pathfinder_body("queryArtistOverview", schema.hash, variables)
 }
 
-fn overview_count(value: Option<&serde_json::Value>) -> Option<u64> {
-    playcount_value(value).filter(|count| *count > 0)
-}
-
-fn overview_image(image: Option<&ArtistOverviewImageJson>) -> Option<String> {
-    let sources = image?.sources.as_deref().unwrap_or_default();
-    let width = |source: &&SearchImageSourceJson| source.width.unwrap_or(0);
-    sources
-        .iter()
-        .filter(|source| width(source) >= HIT_IMAGE_MIN_WIDTH)
-        .min_by_key(width)
-        .or_else(|| sources.iter().max_by_key(width))
-        .and_then(|source| source.url.clone())
-        .filter(|url| !url.is_empty())
-}
-
-/// The widest source of one editorial image, with whatever dimensions came
-/// with it.
-///
-/// Width and height are carried rather than dropped because the About gallery
-/// sizes one frame from the whole set before anything loads. They are copied
-/// only when the service actually sent a positive number: a zero is not a
-/// measurement, and a gallery item that pretends to be 0-by-0 would poison the
-/// frame's median as thoroughly as a real outlier.
-fn overview_largest_image(image: Option<&ArtistOverviewImageJson>) -> Option<ArtistImage> {
+/// Widest source of an editorial image, keeping only positive dimensions so
+/// missing/zero axes degrade to unmeasured instead of poisoning aspect ratios.
+fn overview_largest_image(image: Option<&ImageSet>) -> Option<ArtistImage> {
     let source = image?
         .sources
-        .as_deref()
-        .unwrap_or_default()
         .iter()
         .filter(|source| source.url.as_deref().is_some_and(|url| !url.is_empty()))
         .max_by_key(|source| source.width.unwrap_or(0))?;
@@ -5830,80 +4699,26 @@ fn overview_largest_image(image: Option<&ArtistOverviewImageJson>) -> Option<Art
     })
 }
 
-fn overview_related_artist_ref(artist: &ArtistOverviewRelatedArtistJson) -> ArtistRef {
-    ArtistRef {
-        id: hit_id(artist.uri.as_deref()),
-        uri: artist.uri.clone().unwrap_or_default(),
-        name: artist
-            .name
-            .clone()
-            .or_else(|| {
-                artist
-                    .profile
-                    .as_ref()
-                    .and_then(|profile| profile.name.clone())
-            })
-            .unwrap_or_default(),
-        portrait_url: overview_image(
-            artist
-                .visuals
-                .as_ref()
-                .and_then(|visuals| visuals.avatarImage.as_ref()),
-        ),
-    }
-}
-
-fn popular_release_ref(release: &ArtistPopularReleaseJson) -> Option<AlbumRef> {
-    let uri = release.uri.clone().filter(|uri| !uri.is_empty())?;
-    let name = release.name.clone().filter(|name| !name.is_empty())?;
-    let artists = release.artists.as_ref();
-    Some(AlbumRef {
-        id: hit_id(Some(&uri)),
-        uri,
-        name,
-        artist_names: artists
-            .into_iter()
-            .flat_map(|artists| artists.items.as_deref().unwrap_or_default())
-            .map(artist_name)
-            .collect(),
-        artist_ids: artists
-            .into_iter()
-            .flat_map(|artists| artists.items.as_deref().unwrap_or_default())
-            .map(|artist| hit_id(artist.uri.as_deref()))
-            .collect(),
-        cover_url: overview_image(release.coverArt.as_ref()),
-        year: release
-            .date
-            .as_ref()
-            .and_then(|date| date.year)
-            .filter(|year| *year > 0),
-    })
-}
-
 fn parse_artist_overview_payload(payload: &[u8]) -> Result<ArtistOverviewQuery, String> {
-    let ArtistOverviewResponseJson { data, errors } = serde_json::from_slice(payload)
-        .map_err(|error| format!("unparseable artist overview response: {error}"))?;
-    let artist = data.and_then(|data| data.artistUnion).ok_or_else(|| {
-        if errors.as_deref().unwrap_or_default().is_empty() {
-            "artist overview response contained no artist".to_owned()
-        } else {
-            "artist overview document was rejected".to_owned()
-        }
-    })?;
+    let response: GqlResponse<ArtistUnionData<ArtistOverviewUnionJson>> =
+        serde_json::from_slice(payload)
+            .map_err(|error| format!("unparseable artist overview response: {error}"))?;
+    let artist = response.extract(
+        |data| data.artistUnion,
+        "artist overview response contained no artist",
+        "artist overview document was rejected",
+    )?;
 
     let profile = artist.profile.as_ref();
     let stats = artist.stats.as_ref();
     let discography = artist.discography.as_ref();
     let visuals = artist.visuals.as_ref();
-    let header_image_url = overview_largest_image(visuals.and_then(|v| v.avatarImage.as_ref()))
-        .map(|image| image.url);
-    // Every gallery entry, not the first: `visuals.gallery.items` is a list of
-    // distinct editorial photographs (eighteen of them for Taylor Swift), each
-    // carrying its own size ladder. Order is the service's ranking and is
-    // preserved.
+    let header_image_url =
+        overview_largest_image(visuals.and_then(|v| v.avatarImage.as_ref()))
+            .map(|image| image.url);
     let biography_images = visuals
         .and_then(|visuals| visuals.gallery.as_ref())
-        .and_then(|gallery| gallery.items.as_deref())
+        .map(|gallery| gallery.items.as_slice())
         .unwrap_or_default()
         .iter()
         .filter_map(|image| overview_largest_image(Some(image)))
@@ -5914,14 +4729,14 @@ fn parse_artist_overview_payload(payload: &[u8]) -> Result<ArtistOverviewQuery, 
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_owned);
-    let followers = stats.and_then(|stats| overview_count(stats.followers.as_ref()));
-    let monthly_listeners = stats.and_then(|stats| overview_count(stats.monthlyListeners.as_ref()));
+    let followers = stats.and_then(|stats| positive_u64(stats.followers.as_ref()));
+    let monthly_listeners = stats.and_then(|stats| positive_u64(stats.monthlyListeners.as_ref()));
     let world_rank = stats
-        .and_then(|stats| overview_count(stats.worldRank.as_ref()))
+        .and_then(|stats| positive_u64(stats.worldRank.as_ref()))
         .and_then(|rank| u32::try_from(rank).ok());
     let top_cities = stats
         .and_then(|stats| stats.topCities.as_ref())
-        .and_then(|cities| cities.items.as_deref())
+        .map(|cities| cities.items.as_slice())
         .unwrap_or_default()
         .iter()
         .filter_map(|city| {
@@ -5930,7 +4745,7 @@ fn parse_artist_overview_payload(payload: &[u8]) -> Result<ArtistOverviewQuery, 
                 city: city_name,
                 country: city.country.clone().unwrap_or_default(),
                 region: city.region.clone().unwrap_or_default(),
-                listeners: overview_count(city.numberOfListeners.as_ref()),
+                listeners: positive_u64(city.numberOfListeners.as_ref()),
             })
         })
         .collect();
@@ -5946,8 +4761,7 @@ fn parse_artist_overview_payload(payload: &[u8]) -> Result<ArtistOverviewQuery, 
         .and_then(|profile| profile.pinnedItem.as_ref())
         .and_then(artist_pick_from_pinned_item);
 
-    // These three arrays are independently server ranked. Preserve both their
-    // category order and each array's item order; never re-sort by year/name.
+    // Preserve category and server ranking order; never re-sort popular releases.
     let mut popular_releases = Vec::new();
     let mut seen_releases = HashSet::new();
     if let Some(discography) = discography {
@@ -5959,10 +4773,11 @@ fn parse_artist_overview_payload(payload: &[u8]) -> Result<ArtistOverviewQuery, 
         .into_iter()
         .flatten()
         {
-            for release in section.items.as_deref().unwrap_or_default() {
-                let Some(release) = popular_release_ref(release) else {
+            for release in &section.items {
+                let release = album_ref_from_hit(release);
+                if release.uri.is_empty() || release.name.is_empty() {
                     continue;
-                };
+                }
                 if seen_releases.insert(release.uri.clone()) {
                     popular_releases.push(release);
                 }
@@ -5974,27 +4789,16 @@ fn parse_artist_overview_payload(payload: &[u8]) -> Result<ArtistOverviewQuery, 
         .relatedContent
         .as_ref()
         .and_then(|content| content.relatedArtists.as_ref())
-        .and_then(|artists| artists.items.as_deref())
+        .map(|artists| artists.items.as_slice())
         .unwrap_or_default()
         .iter()
-        .map(overview_related_artist_ref)
+        .map(artist_ref_from_hit)
         .filter(|artist| !artist.id.is_empty() && !artist.name.is_empty())
         .collect();
 
     let mut top_playcounts = HashMap::new();
-    if let Some(items) = discography
-        .and_then(|discography| discography.topTracks.as_ref())
-        .and_then(|tracks| tracks.items.as_deref())
-    {
-        for track in items.iter().filter_map(|item| item.track.as_ref()) {
-            let Some(uri) = track.uri.as_ref().filter(|uri| !uri.is_empty()) else {
-                continue;
-            };
-            let Some(playcount) = overview_count(track.playcount.as_ref()) else {
-                continue;
-            };
-            top_playcounts.insert(uri.clone(), playcount);
-        }
+    if let Some(items) = discography.and_then(|d| d.topTracks.as_ref()) {
+        collect_playcount_items(items, &mut top_playcounts);
     }
 
     Ok(ArtistOverviewQuery {
@@ -6059,11 +4863,10 @@ async fn cached_artist_overview(
         artist_id: artist_id.to_owned(),
         schema_hash: ARTIST_OVERVIEW_SCHEMAS[0].hash,
     };
-    let now = Instant::now();
     if let Some(cached) = ARTIST_OVERVIEW_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&key, now)
+        .get(&key)
     {
         return cached;
     }
@@ -6078,124 +4881,37 @@ async fn cached_artist_overview(
     ARTIST_OVERVIEW_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(key, fetched.clone(), Instant::now());
+        .insert(key, fetched.clone());
     fetched
 }
 
-/// Persisted documents used by Spotify 1.2.96.518 for the play-count-bearing
-/// album and track pages. Like search and credits, these are client artefacts:
-/// a future rotation produces no counts (and one diagnostic) rather than
-/// inventing or silently retaining stale values.
 const ALBUM_TRACKS_QUERY_HASH: &str =
     "b9bfabef66ed756e5e13f68a942deb60bd4125ec1f1be8cc42769dc0259b4b10";
-const GET_TRACK_QUERY_HASH: &str =
-    "1a2f0cce77c90a4a5b1730beecc4da7e34290d684324c16663bf09a268ebce48";
 const ALBUM_TRACKS_PAGE_SIZE: usize = 50;
 
 #[derive(Default, Deserialize)]
-struct AlbumCountsResponse {
-    #[serde(default)]
-    data: Option<AlbumCountsData>,
-}
-
-#[derive(Default, Deserialize)]
+#[serde(default)]
 #[allow(non_snake_case)]
 struct AlbumCountsData {
-    #[serde(default)]
     albumUnion: Option<AlbumCountsUnion>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 #[allow(non_snake_case)]
 struct AlbumCountsUnion {
-    #[serde(default)]
-    tracksV2: Option<PlaycountItems>,
+    tracksV2: Option<Items<TrackSlot<PlaycountTrack>>>,
 }
 
-#[derive(Default, Deserialize)]
-struct PlaycountItems {
-    #[serde(default)]
-    items: Option<Vec<PlaycountItem>>,
-}
-
-#[derive(Default, Deserialize)]
-struct PlaycountItem {
-    #[serde(default)]
-    track: Option<PlaycountTrack>,
-}
-
-#[derive(Default, Deserialize)]
-struct PlaycountTrack {
-    #[serde(default)]
-    uri: Option<String>,
-    #[serde(default)]
-    playcount: Option<serde_json::Value>,
-}
-
-#[derive(Default, Deserialize)]
-struct GetTrackCountsResponse {
-    #[serde(default)]
-    data: Option<GetTrackCountsData>,
-}
-
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)]
-struct GetTrackCountsData {
-    #[serde(default)]
-    trackUnion: Option<GetTrackCountsUnion>,
-}
-
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)]
-struct GetTrackCountsUnion {
-    #[serde(default)]
-    uri: Option<String>,
-    #[serde(default)]
-    playcount: Option<serde_json::Value>,
-    #[serde(default)]
-    firstArtist: Option<ArtistItems>,
-}
-
-#[derive(Default, Deserialize)]
-struct ArtistItems {
-    #[serde(default)]
-    items: Option<Vec<ArtistDiscographyItem>>,
-}
-
-#[derive(Default, Deserialize)]
-struct ArtistDiscographyItem {
-    #[serde(default)]
-    discography: Option<ArtistDiscography>,
-}
-
-#[derive(Default, Deserialize)]
-#[allow(non_snake_case)]
-struct ArtistDiscography {
-    #[serde(default)]
-    topTracks: Option<PlaycountItems>,
-}
-
-fn playcount_value(value: Option<&serde_json::Value>) -> Option<u64> {
-    value.and_then(|value| match value {
-        serde_json::Value::Number(number) => number.as_u64(),
-        serde_json::Value::String(text) => text.parse().ok(),
-        _ => None,
-    })
-}
-
-fn collect_playcount_items(items: &PlaycountItems, counts: &mut HashMap<String, u64>) {
-    for track in items
-        .items
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|item| item.track.as_ref())
-    {
+fn collect_playcount_items(
+    items: &Items<TrackSlot<PlaycountTrack>>,
+    counts: &mut HashMap<String, u64>,
+) {
+    for track in items.items.iter().filter_map(|item| item.track.as_ref()) {
         let Some(uri) = track.uri.as_ref().filter(|uri| !uri.is_empty()) else {
             continue;
         };
-        let Some(count) = playcount_value(track.playcount.as_ref()).filter(|count| *count > 0)
-        else {
+        let Some(count) = positive_u64(track.playcount.as_ref()) else {
             continue;
         };
         counts.insert(uri.clone(), count);
@@ -6209,14 +4925,11 @@ fn apply_playcounts(tracks: &mut [TrackRef], counts: &HashMap<String, u64>) {
 }
 
 fn album_tracks_body(album_uri: &str, offset: usize, limit: usize) -> String {
-    serde_json::json!({
-        "extensions": {
-            "persistedQuery": { "sha256Hash": ALBUM_TRACKS_QUERY_HASH, "version": 1 },
-        },
-        "operationName": "queryAlbumTracks",
-        "variables": { "uri": album_uri, "offset": offset, "limit": limit },
-    })
-    .to_string()
+    pathfinder_body(
+        "queryAlbumTracks",
+        ALBUM_TRACKS_QUERY_HASH,
+        serde_json::json!({ "uri": album_uri, "offset": offset, "limit": limit }),
+    )
 }
 
 async fn album_playcounts(
@@ -6245,7 +4958,7 @@ async fn album_playcounts(
         .await?;
     let mut counts = HashMap::new();
     for payload in payloads {
-        let parsed: AlbumCountsResponse = serde_json::from_slice(&payload)
+        let parsed: GqlResponse<AlbumCountsData> = serde_json::from_slice(&payload)
             .map_err(|error| format!("unparseable album play-count response: {error}"))?;
         if let Some(items) = parsed
             .data
@@ -6262,67 +4975,11 @@ async fn album_playcounts(
     Ok(counts)
 }
 
-fn get_track_body(track_uri: &str) -> String {
-    serde_json::json!({
-        "extensions": {
-            "persistedQuery": { "sha256Hash": GET_TRACK_QUERY_HASH, "version": 1 },
-        },
-        "operationName": "getTrack",
-        "variables": { "uri": track_uri, "includeVideoAssociationItems": false },
-    })
-    .to_string()
-}
-
-async fn artist_top_playcounts(
-    session: &Session,
-    seed_track_uri: &str,
-) -> Result<HashMap<String, u64>, String> {
-    let payload = pathfinder_post(
-        session,
-        &get_track_body(seed_track_uri),
-        "artist play counts",
-    )
-    .await?;
-    let parsed: GetTrackCountsResponse = serde_json::from_slice(&payload)
-        .map_err(|error| format!("unparseable artist play-count response: {error}"))?;
-    let mut counts = HashMap::new();
-    let track = parsed
-        .data
-        .as_ref()
-        .and_then(|data| data.trackUnion.as_ref())
-        .ok_or_else(|| "Spotify returned no track data for this artist".to_owned())?;
-    if let (Some(uri), Some(count)) = (
-        track.uri.as_ref().filter(|uri| !uri.is_empty()),
-        playcount_value(track.playcount.as_ref()).filter(|count| *count > 0),
-    ) {
-        counts.insert(uri.clone(), count);
-    }
-    if let Some(items) = track
-        .firstArtist
-        .as_ref()
-        .and_then(|artist| artist.items.as_deref())
-    {
-        for top_tracks in items
-            .iter()
-            .filter_map(|item| item.discography.as_ref())
-            .filter_map(|discography| discography.topTracks.as_ref())
-        {
-            collect_playcount_items(top_tracks, &mut counts);
-        }
-    }
-    if counts.is_empty() {
-        return Err("Spotify returned no play counts for this artist".to_owned());
-    }
-    Ok(counts)
-}
-
-/// Builds the `searchDesktop` request body. The variables mirror what the
-/// official client sends; the persisted-query hash selects the document.
 fn search_desktop_body(query: &str, limit: usize, hash: &str) -> String {
-    serde_json::json!({
-        "extensions": { "persistedQuery": { "sha256Hash": hash, "version": 1 } },
-        "operationName": "searchDesktop",
-        "variables": {
+    pathfinder_body(
+        "searchDesktop",
+        hash,
+        serde_json::json!({
             "searchTerm": query,
             "offset": 0,
             "limit": limit.clamp(1, MAX_SEARCH_LIMIT),
@@ -6331,16 +4988,12 @@ fn search_desktop_body(query: &str, limit: usize, hash: &str) -> String {
             "includeAudiobooks": false,
             "includeAuthors": false,
             "includePreReleases": false,
-        },
-    })
-    .to_string()
+        }),
+    )
 }
 
 struct PathfinderError {
     message: String,
-    /// True when the error is specific to the persisted-query document (e.g.
-    /// HTTP 400/404/422), so falling through to the next hash makes sense.
-    /// False for auth (login5 / 401 / 403) and transport/server failures.
     retry_next_hash: bool,
 }
 
@@ -6357,13 +5010,8 @@ fn pathfinder_http_retries_next_hash(
     }
 }
 
-/// One pathfinder attempt for a given persisted-query body: POST with the
-/// session's login5 bearer + client token, transient failures retried with
-/// the bounded backoff. A client error (e.g. a 400 persisted-query
-/// rejection) fails fast so the caller can fall back to another hash, while
-/// auth and transport/server errors abort early.
-///
-/// `what` names the operation in error and retry messages only.
+/// POSTs one persisted-query body to Pathfinder with login5 bearer + client
+/// token, retrying transient transport/5xx errors with bounded backoff.
 async fn pathfinder_post_typed(
     session: &Session,
     body: &str,
@@ -6436,28 +5084,21 @@ async fn pathfinder_post(session: &Session, body: &str, what: &str) -> Result<Ve
 }
 
 fn parse_search_desktop_payload(payload: &[u8]) -> Result<SearchV2Json, String> {
-    let SearchDesktopResponse { data, errors } = serde_json::from_slice(payload)
+    let response: GqlResponse<SearchDesktopData> = serde_json::from_slice(payload)
         .map_err(|error| format!("unparseable search response: {error}"))?;
-    data.and_then(|data| data.searchV2).ok_or_else(|| {
-        if errors.as_deref().unwrap_or_default().is_empty() {
-            "search response contained no results".to_owned()
-        } else {
-            "search persisted query was rejected".to_owned()
-        }
-    })
+    response.extract(
+        |data| data.searchV2,
+        "search response contained no results",
+        "search persisted query was rejected",
+    )
 }
 
-/// Search via the official client's pathfinder GraphQL `searchDesktop`
-/// operation, authenticated with the session's own login5 bearer + client
-/// token (no developer app). Hash rotation is handled by trying the newest
-/// known persisted-query hash first and the previous one on rejection; a
-/// renamed/missing response field degrades to an empty section, never an
-/// error.
+/// Search via Pathfinder `searchDesktop`, falling back across persisted-query hashes.
 pub async fn search_browse(
     session: &Session,
     query: &str,
     limit: usize,
-) -> Result<spotifine_common::protocol::SearchBrowse, String> {
+) -> Result<SearchBrowse, String> {
     if query.trim().is_empty() {
         return Err("search query must not be empty".to_owned());
     }
@@ -6479,38 +5120,44 @@ pub async fn search_browse(
                 continue;
             }
         };
-        let mut shows = search.podcasts.as_ref()
+        let mut shows = search
+            .podcasts
+            .as_ref()
             .into_iter()
             .flat_map(|section| section.items.iter())
             .filter_map(|item| item.hit().and_then(podcast_show_hit))
             .collect::<Vec<_>>();
-        let mut episodes = search.episodes.as_ref()
+        let mut episodes = search
+            .episodes
+            .as_ref()
             .into_iter()
             .flat_map(|section| section.items.iter())
             .filter_map(|item| item.hit().and_then(podcast_episode_hit))
             .collect::<Vec<_>>();
         for item in &search.topResultsV2.itemsV2 {
             match item.item.as_ref().and_then(|item| item.data.as_ref()) {
-                Some(SearchTopDataJson::Podcast(hit)) => {
-                    shows.extend(podcast_show_hit(hit));
-                }
-                Some(SearchTopDataJson::Episode(hit)) => {
-                    episodes.extend(podcast_episode_hit(hit));
-                }
+                Some(SearchTopDataJson::Podcast(hit)) => shows.extend(podcast_show_hit(hit)),
+                Some(SearchTopDataJson::Episode(hit)) => episodes.extend(podcast_episode_hit(hit)),
                 _ => {}
             }
         }
-        let mut episodes = openable_by_id(episodes, |episode| (episode.track.id.as_str(), episode.track.name.as_str()));
-        let episode_uris = episodes.iter()
+        let mut episodes = openable_by_id(episodes, |ep| (ep.track.id.as_str(), ep.track.name.as_str()));
+        let episode_uris = episodes
+            .iter()
             .filter_map(|episode| SpotifyUri::from_uri(&episode.track.uri).ok())
             .collect::<Vec<_>>();
         if !episode_uris.is_empty() {
             let policy = AvailabilityPolicy::for_session(session);
             if let Ok(resolved) = fetch_extended(
-                session, episode_uris.iter(), ExtensionKind::EPISODE_V4,
+                session,
+                episode_uris.iter(),
+                ExtensionKind::EPISODE_V4,
                 |uri, payload| parse_episode_payload(uri, payload, &policy),
-            ).await {
-                let mut by_uri = resolved.into_iter()
+            )
+            .await
+            {
+                let mut by_uri = resolved
+                    .into_iter()
                     .map(|episode| (episode.track.uri.clone(), episode))
                     .collect::<HashMap<_, _>>();
                 for episode in &mut episodes {
@@ -6520,20 +5167,22 @@ pub async fn search_browse(
                 }
             }
         }
-        return Ok(spotifine_common::protocol::SearchBrowse {
+        return Ok(SearchBrowse {
             top: search_top_ref(query.trim(), &search.topResultsV2),
             tracks: search
                 .tracksV2
                 .items
                 .iter()
-                .map(|wrapper| track_ref_from_hit(&wrapper.item.data))
+                .filter_map(|wrapper| wrapper.item.as_ref()?.data.as_ref())
+                .map(track_ref_from_hit)
                 .collect(),
             albums: openable_by_id(
                 search
                     .albumsV2
                     .items
                     .iter()
-                    .map(|wrapper| album_ref_from_hit(&wrapper.data))
+                    .filter_map(|wrapper| wrapper.data.as_ref())
+                    .map(album_ref_from_hit)
                     .collect(),
                 |album| (album.id.as_str(), album.name.as_str()),
             ),
@@ -6542,7 +5191,8 @@ pub async fn search_browse(
                     .artists
                     .items
                     .iter()
-                    .map(|wrapper| artist_ref_from_hit(&wrapper.data))
+                    .filter_map(|wrapper| wrapper.data.as_ref())
+                    .map(artist_ref_from_hit)
                     .collect(),
                 |artist| (artist.id.as_str(), artist.name.as_str()),
             ),
@@ -6550,7 +5200,7 @@ pub async fn search_browse(
                 search
                     .playlists
                     .as_ref()
-                    .and_then(|section| section.items.as_deref())
+                    .map(|section| section.items.as_slice())
                     .unwrap_or_default()
                     .iter()
                     .filter_map(openable_playlist_ref)
@@ -6569,487 +5219,45 @@ pub async fn search_browse(
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use librespot_core::FileId;
-    use librespot_metadata::album::AlbumType;
-    use librespot_metadata::album::Discs;
+    use librespot_core::date::Date;
+    use librespot_metadata::album::{AlbumType, Discs};
     use librespot_metadata::artist::{Artists, Biography};
+    use librespot_metadata::audio::file::{AudioFileFormat, AudioFiles};
     use librespot_metadata::image::{Image, ImageSize, PictureSize, PictureSizes};
     use librespot_metadata::playlist::attribute::PlaylistAttributes;
     use librespot_metadata::track::Tracks;
+    use librespot_metadata::video::VideoFiles;
+    use serde_json::json;
 
     use super::*;
 
-    use librespot_core::date::Date;
+    struct TempDir(PathBuf);
 
-    #[tokio::test(start_paused = true)]
-    async fn spclient_read_retries_unhandled_server_errors_but_not_native_retry_classes() {
-        use std::cell::Cell;
-        use librespot_core::http_client::HttpClientError;
-        let attempts = Cell::new(0);
-        let result = spclient_read(|| {
-            let attempt = attempts.get() + 1;
-            attempts.set(attempt);
-            async move {
-                if attempt == 3 {
-                    Ok("recovered")
-                } else {
-                    Err(HttpClientError::StatusCode(http::StatusCode::BAD_GATEWAY).into())
-                }
-            }
-        }).await;
-        assert_eq!(result.unwrap(), "recovered");
-        assert_eq!(attempts.get(), 3);
-        for status in [http::StatusCode::BAD_GATEWAY, http::StatusCode::SERVICE_UNAVAILABLE,
-            http::StatusCode::GATEWAY_TIMEOUT, http::StatusCode::NOT_FOUND,
-            http::StatusCode::UNAUTHORIZED, http::StatusCode::TOO_MANY_REQUESTS]
-        {
-            attempts.set(0);
-            let result: Result<(), _> = spclient_read(|| {
-                attempts.set(attempts.get() + 1);
-                async move { Err(HttpClientError::StatusCode(status).into()) }
-            }).await;
-            assert!(result.is_err());
-            assert_eq!(attempts.get(), if status == http::StatusCode::BAD_GATEWAY {
-                BROWSE_RETRY_ATTEMPTS + 1
-            } else { 1 }, "HTTP {status} retry boundary");
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let ordinal = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "renderer-browse-test-{}-{ordinal}",
+                std::process::id()
+            ));
+            Self(path)
+        }
+
+        fn audio_cache(&self) -> Cache {
+            let audio = self.0.join("audio");
+            std::fs::create_dir_all(&audio).unwrap();
+            Cache::new(None::<&Path>, None::<&Path>, Some(audio.as_path()), None).unwrap()
         }
     }
 
-    #[test]
-    fn transient_entity_metadata_errors_never_produce_partial_rows() {
-        use librespot_protocol::entity_extension_data::{EntityExtensionData, EntityExtensionDataHeader};
-        use librespot_protocol::extended_metadata::EntityExtensionDataArray;
-        let mut entry = EntityExtensionData::new();
-        entry.entity_uri = "spotify:track:0123456789ABCDEFGHIJKL".to_owned();
-        for status in [500, 502, 503, 504, 429, 401, 403] {
-            entry.header = protobuf::MessageField::some(EntityExtensionDataHeader {
-                status_code: status,
-                ..Default::default()
-            });
-            let response = BatchedExtensionResponse {
-                extended_metadata: vec![EntityExtensionDataArray {
-                    extension_kind: EnumOrUnknown::new(ExtensionKind::TRACK_V4),
-                    extension_data: vec![entry.clone()],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            };
-            let error = collect_extension_payloads(&response, ExtensionKind::TRACK_V4).unwrap_err();
-            if status >= 500 {
-                assert_eq!(http_status_of(&error), Some(status as u16));
-            }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
-    }
-    #[test]
-    fn profile_username_is_one_encoded_path_segment() {
-        assert_eq!(profile_username_path("a b/+?#%é").unwrap(), "a%20b%2F%2B%3F%23%25%C3%A9");
-        assert!(profile_username_path("").is_err());
-        assert!(profile_username_path("a\nb").is_err());
-        assert!(profile_username_path(&"a".repeat(257)).is_err());
-        assert!(profile_username_path("..").is_err());
-    }
-
-    #[test]
-    fn podcast_search_keeps_show_identity_and_ranks_the_episode_without_claiming_playability() {
-        // Direct data wrappers and podcastV2 fields follow Spotifly's
-        // searchAll.ts and SpotifyScraper's captured searchDesktop schema.
-        let search = parse_search_desktop_payload(br#"{"data":{"searchV2":{
-            "podcasts":{"items":[{"data":{
-                "uri":"spotify:show:0123456789ABCDEFGHIJKL","name":"A show",
-                "publisher":{"name":"A publisher"},
-                "coverArt":{"sources":[{"width":300,"url":"https://i.scdn.co/image/show"}]}
-            }}]},
-            "episodes":{"items":[{"data":{
-                "uri":"spotify:episode:1abcdefghijklmnopqrstu","name":"An episode",
-                "duration":{"totalMilliseconds":12000},"description":"A description",
-                "podcastV2":{"data":{"uri":"spotify:show:0123456789ABCDEFGHIJKL","name":"A show"}}
-            }}]},
-            "topResultsV2":{"itemsV2":[{"item":{"data":{
-                "__typename":"Episode","uri":"spotify:episode:1abcdefghijklmnopqrstu","name":"An episode"
-            }}}]}
-        }}}"#).unwrap();
-        let show = podcast_show_hit(search.podcasts.as_ref().unwrap().items[0].hit().unwrap()).unwrap();
-        assert_eq!(show.publisher, "A publisher");
-        assert_eq!(show.cover_url.as_deref(), Some("https://i.scdn.co/image/show"));
-        let episode = podcast_episode_hit(search.episodes.as_ref().unwrap().items[0].hit().unwrap()).unwrap();
-        assert_eq!(episode.track.album_id, show.id);
-        assert_eq!(episode.track.album_name, "A show");
-        assert_eq!(episode.track.duration_ms, 12000);
-        assert!(episode.track.unavailable, "search alone cannot prove playable audio");
-        assert!(podcast_episode_hit(search.podcasts.as_ref().unwrap().items[0].hit().unwrap()).is_none());
-        let top = search_top_ref("An episode", &search.topResultsV2);
-        let Some(spotifine_common::protocol::SearchTopRef::Episode { uri }) = top else {
-            panic!("expected the ranked episode");
-        };
-        assert_eq!(uri, episode.track.uri);
-    }
-
-    #[test]
-    fn private_profile_uses_distinct_identity_and_public_playlist_responses() {
-        let profile = parse_user_profile(
-            br#"{"name":"A Listener","total_public_playlists_count":2,"image_url":"https://i.scdn.co/image/123"}"#,
-            "someone",
-        ).unwrap();
-        assert_eq!(profile.username, "someone");
-        assert_eq!(profile.name, "A Listener");
-        assert!(profile.playlists.is_empty());
-        let (playlists, row_count) = parse_profile_playlists(br#"{"public_playlists":[
-            {"uri":"spotify:playlist:0123456789ABCDEFGHIJKL","name":"First"},
-            {"uri":"spotify:playlist:1abcdefghijklmnopqrstu","name":"Second"},
-            {"uri":"spotify:artist:0123456789ABCDEFGHIJKL","name":"Wrong kind"}
-        ]}"#, "someone", &profile.name).unwrap();
-        assert_eq!(playlists.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["First", "Second"]);
-        assert_eq!(row_count, 3, "skipped rows still advance pagination");
-        assert!(playlists.iter().all(|p| p.owner_name == "A Listener"));
-        let without_count = parse_user_profile(br#"{"name":"Listener"}"#, "someone").unwrap();
-        assert_eq!(without_count.name, "Listener");
-        assert!(parse_user_profile(br#"{"name":""}"#, "someone").is_err());
-        let (empty, row_count) = parse_profile_playlists(br#"{"public_playlists":[]}"#, "someone", "Listener").unwrap();
-        assert!(empty.is_empty());
-        assert_eq!(row_count, 0, "an empty server page terminates pagination");
-        let (empty, row_count) = parse_profile_playlists(br#"{}"#, "someone", "Listener").unwrap();
-        assert!(empty.is_empty());
-        assert_eq!(row_count, 0, "omitted repeated field is an empty terminal page");
-        for body in [
-            br#"{"error":{"status":401}}"#.as_slice(),
-            br#"{"errors":[],"public_playlists":[]}"#.as_slice(),
-            br#"{"message":"unexpected response"}"#.as_slice(),
-            br#"{"public_playlists":{}}"#.as_slice(),
-            br#"[]"#.as_slice(),
-            br#"null"#.as_slice(),
-        ] {
-            assert!(parse_profile_playlists(body, "someone", "Listener").is_err());
-        }
-    }
-
-    #[test]
-    fn profile_artwork_and_owner_fields_use_source_facts() {
-        let (playlists, rows) = parse_profile_playlists(br#"{"public_playlists":[
-            {"uri":"spotify:playlist:0123456789ABCDEFGHIJKL","name":"Published",
-             "image_url":"https://image-cdn-ak.spotifycdn.com/image/actual",
-             "owner_uri":"spotify:user:curator","owner_name":"The Curator"},
-            {"uri":"spotify:playlist:1abcdefghijklmnopqrstu","name":"Image URI",
-             "image_url":"spotify:image:0123456789abcdef0123456789abcdef01234567"},
-            {"uri":"spotify:playlist:2abcdefghijklmnopqrstu","name":"No image",
-             "image_url":null,"owner_uri":"spotify:user:other"},
-            {"uri":"spotify:playlist:3abcdefghijklmnopqrstu","name":"Unsafe image",
-             "image_url":"http://example.com/image"}
-        ]}"#, "listener", "Listener").unwrap();
-        assert_eq!(rows, 4);
-        assert_eq!(playlists[0].cover_url.as_deref(),
-            Some("https://image-cdn-ak.spotifycdn.com/image/actual"));
-        assert_eq!(playlists[0].owner_id, "curator");
-        assert_eq!(playlists[0].owner_name, "The Curator");
-        assert_eq!(playlists[1].cover_url.as_deref(),
-            Some("https://i.scdn.co/image/0123456789abcdef0123456789abcdef01234567"));
-        assert_eq!(playlists[1].owner_name, "Listener");
-        assert_eq!(playlists[2].owner_id, "other");
-        assert!(playlists[2].owner_name.is_empty());
-        assert!(playlists[2].cover_url.is_none());
-        assert!(playlists[3].cover_url.is_none());
-        for invalid in ["", "spotify:image:bad", "https://", "javascript:alert(1)",
-            "https://user:password@example.com/image"] {
-            assert!(profile_artwork_url(invalid).is_none(), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn profile_header_keeps_public_identity_and_rejects_error_payloads() {
-        let reference = PlaylistRef {
-            id: "public-id".into(), uri: "spotify:playlist:public-id".into(),
-            name: "Published title".into(), owner_id: "listener".into(),
-            owner_name: "Listener".into(), description: None,
-            revision: None,
-            cover_url: None, cover_urls: Vec::new(), track_count: None,
-        };
-        let header = parse_profile_playlist_header(br#"{
-            "ownerUsername":"curator","length":77,
-            "attributes":{"name":"Cached title","description":"<b>Actual description</b>",
-                "picture":"AAECAwQFBgcICQoLDA0ODxAREhM=","pictureSize":[{"url":"https://mosaic.scdn.co/640/actual"}]}
-        }"#, &reference).unwrap();
-        assert_eq!(header.id, reference.id);
-        assert_eq!(header.name, "Published title");
-        assert_eq!(header.owner_id, "curator");
-        assert!(header.owner_name.is_empty(), "do not attribute another owner's playlist to the profile");
-        assert_eq!(header.track_count, Some(77));
-        assert_eq!(header.description.as_deref(), Some("Actual description"));
-        assert_eq!(header.cover_url.as_deref(), Some("https://i.scdn.co/image/000102030405060708090a0b0c0d0e0f10111213"));
-        let mut enriched = reference.clone();
-        enriched.cover_url = Some("https://i.scdn.co/image/fresh".into());
-        enrich_profile_playlist(&mut enriched, &header);
-        assert_eq!(enriched.name, "Published title");
-        assert_eq!(enriched.cover_url.as_deref(), Some("https://i.scdn.co/image/fresh"));
-        assert_eq!(enriched.owner_id, "curator");
-        for invalid in [br#"{}"#.as_slice(), br#"{"error":{"status":403}}"#.as_slice(),
-            br#"{"attributes":null}"#.as_slice()] {
-            assert!(parse_profile_playlist_header(invalid, &reference).is_err());
-        }
-    }
-
-    #[test]
-    fn profile_mosaic_samples_are_bounded_and_use_distinct_real_covers() {
-        let uris = profile_cover_track_uris(br#"{"contents":{"items":[
-            {"uri":"spotify:track:0123456789ABCDEFGHIJKL"},
-            {"uri":"spotify:local:artist:album:track:123"},
-            {"uri":"spotify:episode:1abcdefghijklmnopqrstu"},
-            {"uri":"spotify:track:2abcdefghijklmnopqrstu"},
-            {"uri":"spotify:track:3abcdefghijklmnopqrstu"}
-        ]}}"#).unwrap();
-        assert_eq!(uris.iter().map(id_of).collect::<Vec<_>>(),
-            ["0123456789ABCDEFGHIJKL", "2abcdefghijklmnopqrstu"]);
-        assert!(profile_cover_track_uris(br#"{"error":{}}"#).is_err());
-        assert!(profile_cover_track_uris(br#"{"contents":{"items":[]}}"#).unwrap().is_empty());
-        let tracks = ["", "a", "a", "b", "c", "d", "e"].map(|cover| TrackRef {
-            cover_url: cover.to_owned(), ..TrackRef::default()
-        });
-        assert_eq!(playlist_track_cover_urls(&tracks), ["a", "b", "c", "d"]);
-    }
-
-    #[test]
-    fn episode_audio_is_queue_playable_but_video_and_external_only_are_not() {
-        use librespot_metadata::audio::file::{AudioFileFormat, AudioFiles};
-        use librespot_metadata::video::VideoFiles;
-        let mut episode = Episode {
-            id: SpotifyUri::from_uri("spotify:episode:0123456789ABCDEFGHIJKL").unwrap(),
-            name: "An episode".to_owned(),
-            duration: 12_345,
-            audio: AudioFiles::default(),
-            description: String::new(),
-            number: 1,
-            publish_time: Date::from_timestamp_ms(1_700_000_000_000).unwrap(),
-            covers: Images::default(),
-            language: String::new(),
-            is_explicit: false,
-            show_name: "A show".to_owned(),
-            videos: VideoFiles::default(),
-            video_previews: VideoFiles::default(),
-            audio_previews: AudioFiles::default(),
-            restrictions: Default::default(),
-            freeze_frames: Images::default(),
-            keywords: Vec::new(),
-            allow_background_playback: true,
-            availability: Default::default(),
-            external_url: String::new(),
-            episode_type: Default::default(),
-            has_music_and_talk: false,
-            content_rating: Default::default(),
-            is_audiobook_chapter: false,
-        };
-        let policy = AvailabilityPolicy {
-            country: "US".to_owned(),
-            catalogue: "premium".to_owned(),
-            filter_explicit: true,
-        };
-        episode.audio.insert(AudioFileFormat::OGG_VORBIS_96, file_id(1));
-        let available = episode_ref(&episode, String::new(), &policy);
-        assert!(!available.track.unavailable);
-        assert_eq!(available.track.uri, episode.id.to_uri().unwrap());
-        assert_eq!(available.track.duration_ms, 12_345);
-        episode.audio.clear();
-        episode.videos.push(file_id(2));
-        let video = episode_ref(&episode, String::new(), &policy);
-        assert_eq!(video.track.unavailable_reason.as_deref(), Some("Video-only episodes cannot be played as audio"));
-        episode.videos.clear();
-        episode.external_url = "https://example.com/audio.mp3".to_owned();
-        let external = episode_ref(&episode, String::new(), &policy);
-        assert_eq!(external.track.unavailable_reason.as_deref(), Some("Externally hosted episode has no Spotify audio"));
-        episode.audio.insert(AudioFileFormat::OGG_VORBIS_96, file_id(1));
-        episode.videos.push(file_id(2));
-        assert!(!episode_ref(&episode, String::new(), &policy).track.unavailable,
-            "a video episode with supported audio remains audio-playable");
-        episode.videos.clear();
-        episode.is_explicit = true;
-        assert!(episode_ref(&episode, String::new(), &policy).track.unavailable);
-        episode.is_explicit = false;
-        episode.restrictions = librespot_metadata::restriction::Restrictions(vec![
-            librespot_metadata::restriction::Restriction {
-                catalogues: librespot_metadata::restriction::RestrictionCatalogues(Vec::new()),
-                restriction_type: Default::default(),
-                catalogue_strs: vec!["premium".to_owned()],
-                countries_allowed: Some(vec!["GB".to_owned()]),
-                countries_forbidden: None,
-            },
-        ]);
-        assert_eq!(episode_ref(&episode, String::new(), &policy).track.unavailable_reason.as_deref(),
-            Some("not available in your country"));
-        episode.restrictions = Default::default();
-        episode.availability = librespot_metadata::availability::Availabilities(vec![
-            librespot_metadata::availability::Availability {
-                catalogue_strs: Vec::new(),
-                start: Date::from_timestamp_ms(4_102_444_800_000).unwrap(),
-            },
-        ]);
-        assert_eq!(episode_ref(&episode, String::new(), &policy).track.unavailable_reason.as_deref(),
-            Some(RELEASE_EMBARGO_REASON));
-        episode.availability = Default::default();
-        episode.is_audiobook_chapter = true;
-        assert!(episode_ref(&episode, String::new(), &policy).track.unavailable);
-    }
-
-    #[test]
-    fn nested_folders_flatten_in_source_order_and_missing_children_error() {
-        let body = br#"{"contents":{"items":[
-            {"uri":"spotify:folder:family","contents":{"items":[
-                {"uri":"spotify:playlist:0123456789ABCDEFGHIJKL"},
-                {"uri":"spotify:folder:deeper","contents":{"items":[
-                    {"uri":"spotify:playlist:1abcdefghijklmnopqrstu"}
-                ],"metaItems":[{"attributes":{"name":"Nested"}}]}}
-            ],"metaItems":[{"attributes":{"name":"First"}},{"length":1,"attributes":{"name":"Deeper"}}]}},
-            {"uri":"spotify:playlist:2abcdefghijklmnopqrstu"}
-        ],"metaItems":[{"length":2,"attributes":{"name":"Family"}},{"attributes":{"name":"Last"}}]}}"#;
-        let tree = parse_rootlist_tree(body).unwrap();
-        assert_eq!(tree.len(), 2);
-        let mut playlists = Vec::new();
-        flatten_library_nodes(tree, &mut playlists);
-        assert_eq!(playlists.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["First", "Nested", "Last"]);
-
-        let missing = br#"{"contents":{"items":[{"uri":"spotify:folder:hidden"}],"metaItems":[{"length":3}]}}"#;
-        assert!(parse_rootlist_tree(missing).unwrap_err().contains("no child data"));
-    }
-
-    #[test]
-    fn flat_group_markers_retain_nested_playlists_without_reordering() {
-        let body = br#"{"contents":{"items":[
-            {"uri":"spotify:start-group:abc:Favorite%20sets"},
-            {"uri":"spotify:playlist:0123456789ABCDEFGHIJKL"},
-            {"uri":"spotify:start-group:def:Deep"},
-            {"uri":"spotify:playlist:1abcdefghijklmnopqrstu"},
-            {"uri":"spotify:end-group:def"},
-            {"uri":"spotify:end-group:abc"},
-            {"uri":"spotify:playlist:2abcdefghijklmnopqrstu"}
-        ],"metaItems":[{},{ "attributes":{"name":"One"} },{},{ "attributes":{"name":"Two"} },{},{},{ "attributes":{"name":"Three"} }]}}"#;
-        let nodes = parse_rootlist_tree(body).unwrap();
-        assert!(matches!(&nodes[0], LibraryNode::Folder { id, children, .. } if id == "abc" && children.len() == 2));
-        let mut playlists = Vec::new();
-        flatten_library_nodes(nodes, &mut playlists);
-        assert_eq!(playlists.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["One", "Two", "Three"]);
-        let malformed = br#"{"contents":{"items":[
-            {"uri":"spotify:start-group:abc:Folder"},{"uri":"spotify:end-group:def"}
-        ],"metaItems":[{},{}]}}"#;
-        assert!(parse_rootlist_tree(malformed).is_err());
-    }
-
-    fn rootlist_page(revision: &str, total: usize, offset: usize, uris: &[String]) -> Vec<u8> {
-        let items: Vec<_> = uris.iter().map(|uri| serde_json::json!({"uri": uri})).collect();
-        let metas: Vec<_> = uris.iter().map(|uri| serde_json::json!({"attributes":{"name": uri}})).collect();
-        serde_json::to_vec(&serde_json::json!({
-            "revision": revision, "length": total,
-            "contents": {"pos": offset, "truncated": offset + uris.len() < total, "items": items, "metaItems": metas}
-        })).unwrap()
-    }
-
-    #[test]
-    fn paginated_rootlist_keeps_the_1001st_playlist_and_folders_crossing_pages() {
-        let uris: Vec<_> = (0..1001).map(|id| format!("spotify:playlist:{id:022}")).collect();
-        let mut snapshot = RootlistSnapshot::default();
-        assert!(!snapshot.append(&rootlist_page("AAEC", uris.len(), 0, &uris[..1000])).unwrap());
-        assert!(snapshot.append(&rootlist_page("AAEC", uris.len(), 1000, &uris[1000..])).unwrap());
-        let mut playlists = Vec::new();
-        flatten_library_nodes(snapshot.into_nodes().unwrap(), &mut playlists);
-        assert_eq!(playlists.len(), 1001);
-        assert_eq!(playlists[1000].uri, uris[1000]);
-
-        let groups = vec![
-            "spotify:start-group:outer:Outer".to_owned(),
-            uris[0].clone(),
-            "spotify:start-group:inner:Inner".to_owned(),
-            uris[1000].clone(),
-            "spotify:end-group:inner".to_owned(),
-            "spotify:end-group:outer".to_owned(),
-        ];
-        let mut snapshot = RootlistSnapshot::default();
-        assert!(!snapshot.append(&rootlist_page("AAEC", groups.len(), 0, &groups[..3])).unwrap());
-        assert!(snapshot.append(&rootlist_page("AAEC", groups.len(), 3, &groups[3..])).unwrap());
-        let nodes = snapshot.into_nodes().unwrap();
-        assert!(matches!(&nodes[0], LibraryNode::Folder { id, children, .. } if id == "outer" && children.len() == 2));
-        let mut playlists = Vec::new();
-        flatten_library_nodes(nodes, &mut playlists);
-        assert_eq!(playlists.iter().map(|playlist| playlist.uri.as_str()).collect::<Vec<_>>(), [uris[0].as_str(), uris[1000].as_str()]);
-    }
-
-    #[test]
-    fn rootlist_pages_reject_changed_revisions_offsets_lengths_and_missing_tail() {
-        let uris = vec!["spotify:playlist:0123456789ABCDEFGHIJKL".to_owned()];
-        for next in [
-            rootlist_page("AAED", 2, 1, &uris),
-            rootlist_page("AAEC", 3, 1, &uris),
-            rootlist_page("AAEC", 2, 0, &uris),
-            rootlist_page("AAEC", 2, 1, &[]),
-        ] {
-            let mut snapshot = RootlistSnapshot::default();
-            assert!(!snapshot.append(&rootlist_page("AAEC", 2, 0, &uris)).unwrap());
-            assert!(snapshot.append(&next).is_err());
-        }
-        let mut incomplete = RootlistSnapshot::default();
-        incomplete.append(&rootlist_page("AAEC", 2, 0, &uris)).unwrap();
-        assert!(incomplete.into_nodes().is_err());
-        let mut empty = RootlistSnapshot::default();
-        assert!(empty.append(&rootlist_page("AAEC", 0, 0, &[])).unwrap());
-        assert!(empty.into_nodes().unwrap().is_empty());
-        let mut malformed: serde_json::Value = serde_json::from_slice(&rootlist_page("AAEC", 1, 0, &uris)).unwrap();
-        malformed["contents"]["metaItems"] = serde_json::json!([]);
-        assert!(RootlistSnapshot::default().append(&serde_json::to_vec(&malformed).unwrap()).is_err());
-        malformed["contents"]["metaItems"] = serde_json::json!([{}]);
-        malformed["contents"]["truncated"] = serde_json::json!(true);
-        assert!(RootlistSnapshot::default().append(&serde_json::to_vec(&malformed).unwrap()).is_err());
-    }
-
-    /// The Canvas write is the official app's, byte for byte: an
-    /// `UpdateSettingRequest` naming the product-state key, with the new value
-    /// as `SettingValue.string_value` (field 4). Turning Canvas on writes "0"
-    /// to `canvas-disabled`.
-    #[test]
-    fn the_canvas_setting_write_is_the_official_update_setting_request() {
-        let body = update_setting_request(CANVAS_DISABLED, "0");
-        let mut expected = vec![0x0a, 15];
-        expected.extend_from_slice(b"canvas-disabled");
-        expected.extend_from_slice(&[0x12, 3, 0x22, 1, b'0']);
-        assert_eq!(body, expected);
-    }
-
-    /// Only an account whose preference is off — or a session that was not
-    /// told — is written to; one that has it on is left alone, and a plan
-    /// manager's lock is reported instead of attempted.
-    #[test]
-    fn turning_canvas_on_writes_only_when_the_account_preference_may_be_off() {
-        let attributes = |pairs: &[(&str, &str)]| {
-            pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect::<HashMap<_, _>>()
-        };
-        assert_eq!(account_canvas(&attributes(&[("canvas-disabled", "0")])), AccountCanvas::On);
-        assert_eq!(account_canvas(&attributes(&[("canvas-disabled", "1")])), AccountCanvas::Enable);
-        assert_eq!(account_canvas(&attributes(&[])), AccountCanvas::Enable);
-        assert_eq!(
-            account_canvas(&attributes(&[("canvas-disabled", "1"), ("lock-canvas-disabled", "1")])),
-            AccountCanvas::Locked
-        );
-        assert_eq!(
-            account_canvas(&attributes(&[("canvas-disabled", "0"), ("lock-canvas-disabled", "0")])),
-            AccountCanvas::On
-        );
-    }
-
-    #[test]
-    fn canvas_response_keeps_only_official_video_records_for_the_track() {
-        let track_uri = "spotify:track:0123456789ABCDEFGHIJKL";
-        let mut record = canvaz::entity_canvaz_response::Canvaz::new();
-        record.url = "https://canvaz.scdn.co/upload/artist/video.mp4".to_owned();
-        record.entity_uri = track_uri.to_owned();
-        record.type_ = EnumOrUnknown::new(canvaz::Type::VIDEO_LOOPING);
-        let encoded = record.write_to_bytes().unwrap();
-        assert!(encoded.len() < 128, "test fixture keeps a one-byte length");
-        let mut response = vec![0x0a, encoded.len() as u8];
-        response.extend_from_slice(&encoded);
-
-        let canvas = parse_canvas_response(&response, track_uri)
-            .unwrap()
-            .expect("video canvas");
-        assert_eq!(canvas.url, record.url);
-        assert_eq!(canvas.canvas_type, "video_looping");
-        assert!(
-            parse_canvas_response(&response, "spotify:track:other")
-                .unwrap()
-                .is_none()
-        );
     }
 
     fn file_id(byte: u8) -> FileId {
@@ -7057,12 +5265,23 @@ mod tests {
     }
 
     fn image(size: ImageSize, byte: u8) -> Image {
-        Image {
-            id: file_id(byte),
-            size,
-            width: 300,
-            height: 300,
+        Image { id: file_id(byte), size, width: 300, height: 300 }
+    }
+
+    fn us_policy(filter_explicit: bool) -> AvailabilityPolicy {
+        AvailabilityPolicy {
+            country: "US".to_owned(),
+            catalogue: "premium".to_owned(),
+            filter_explicit,
         }
+    }
+
+    fn track_uri_t(id: &str) -> SpotifyUri {
+        SpotifyUri::from_uri(&format!("spotify:track:{id}")).unwrap()
+    }
+
+    fn album_uri_t(id: &str) -> SpotifyUri {
+        SpotifyUri::from_uri(&format!("spotify:album:{id}")).unwrap()
     }
 
     fn test_artist(id: &str, name: &str) -> Artist {
@@ -7088,9 +5307,9 @@ mod tests {
         }
     }
 
-    pub(super) fn test_album(id: &str, name: &str, artists: Vec<Artist>, covers: Images) -> Album {
+    fn test_album(id: &str, name: &str, artists: Vec<Artist>, covers: Images) -> Album {
         Album {
-            id: SpotifyUri::from_uri(&format!("spotify:album:{id}")).unwrap(),
+            id: album_uri_t(id),
             name: name.to_owned(),
             artists: Artists(artists),
             album_type: AlbumType::ALBUM,
@@ -7113,15 +5332,9 @@ mod tests {
         }
     }
 
-    pub(super) fn test_track(
-        id: &str,
-        name: &str,
-        duration: i32,
-        album: Album,
-        artists: Vec<Artist>,
-    ) -> Track {
+    fn test_track(id: &str, name: &str, duration: i32, album: Album, artists: Vec<Artist>) -> Track {
         Track {
-            id: SpotifyUri::from_uri(&format!("spotify:track:{id}")).unwrap(),
+            id: track_uri_t(id),
             name: name.to_owned(),
             album,
             artists: Artists(artists),
@@ -7149,124 +5362,279 @@ mod tests {
         }
     }
 
+    fn test_episode(id: &str, name: &str) -> Episode {
+        Episode {
+            id: SpotifyUri::from_uri(&format!("spotify:episode:{id}")).unwrap(),
+            name: name.to_owned(),
+            duration: 12_345,
+            audio: AudioFiles::default(),
+            description: String::new(),
+            number: 1,
+            publish_time: Date::from_timestamp_ms(1_700_000_000_000).unwrap(),
+            covers: Images::default(),
+            language: String::new(),
+            is_explicit: false,
+            show_name: "A show".to_owned(),
+            videos: VideoFiles::default(),
+            video_previews: VideoFiles::default(),
+            audio_previews: AudioFiles::default(),
+            restrictions: Default::default(),
+            freeze_frames: Images::default(),
+            keywords: Vec::new(),
+            allow_background_playback: true,
+            availability: Default::default(),
+            external_url: String::new(),
+            episode_type: Default::default(),
+            has_music_and_talk: false,
+            content_rating: Default::default(),
+            is_audiobook_chapter: false,
+        }
+    }
+
+    fn search_v2(inner: &str) -> SearchV2Json {
+        parse_search_desktop_payload(format!(r#"{{"data":{{"searchV2":{{{inner}}}}}}}"#).as_bytes())
+            .unwrap()
+    }
+
+    fn search_playlist_section(body: &str) -> Vec<PlaylistRef> {
+        let parsed = parse_search_desktop_payload(body.as_bytes()).unwrap();
+        openable_by_id(
+            parsed
+                .playlists
+                .as_ref()
+                .map(|s| s.items.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(openable_playlist_ref)
+                .collect(),
+            |p| (p.id.as_str(), p.name.as_str()),
+        )
+    }
+
+    fn rootlist_page(revision: &str, total: usize, offset: usize, uris: &[String]) -> Vec<u8> {
+        let items: Vec<_> = uris.iter().map(|uri| json!({"uri": uri})).collect();
+        let metas: Vec<_> = uris.iter().map(|uri| json!({"attributes":{"name": uri}})).collect();
+        serde_json::to_vec(&json!({
+            "revision": revision,
+            "length": total,
+            "contents": {"pos": offset, "truncated": offset + uris.len() < total, "items": items, "metaItems": metas}
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spclient_read_retries_unhandled_server_errors_but_not_native_retry_classes() {
+        use std::cell::Cell;
+        use librespot_core::http_client::HttpClientError;
+        let attempts = Cell::new(0);
+        let result = spclient_read(|| {
+            let attempt = attempts.get() + 1;
+            attempts.set(attempt);
+            async move {
+                if attempt == 3 {
+                    Ok("recovered")
+                } else {
+                    Err(HttpClientError::StatusCode(http::StatusCode::BAD_GATEWAY).into())
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), "recovered");
+        assert_eq!(attempts.get(), 3);
+        for status in [
+            http::StatusCode::BAD_GATEWAY,
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            http::StatusCode::GATEWAY_TIMEOUT,
+            http::StatusCode::NOT_FOUND,
+            http::StatusCode::UNAUTHORIZED,
+            http::StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            attempts.set(0);
+            let result: Result<(), _> = spclient_read(|| {
+                attempts.set(attempts.get() + 1);
+                async move { Err(HttpClientError::StatusCode(status).into()) }
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(
+                attempts.get(),
+                if status == http::StatusCode::BAD_GATEWAY { BROWSE_RETRY_ATTEMPTS + 1 } else { 1 },
+                "HTTP {status} retry boundary"
+            );
+        }
+    }
+
     #[test]
-    fn cover_url_prefers_default_then_first_image() {
-        let images = Images(vec![
-            image(ImageSize::SMALL, 0x11),
-            image(ImageSize::DEFAULT, 0x22),
-        ]);
+    fn retry_and_batch_metadata_helpers() {
+        use librespot_protocol::entity_extension_data::{
+            EntityExtensionData, EntityExtensionDataHeader,
+        };
+        use librespot_protocol::extended_metadata::EntityExtensionDataArray;
+        use protobuf::well_known_types::any::Any;
+
+        assert_eq!(backoff_sequence(3, 250, 2000), vec![250, 500, 1000]);
+        assert_eq!(backoff_sequence(4, 250, 2000), vec![250, 500, 1000, 2000]);
+        assert!(backoff_sequence(0, 250, 2000).is_empty());
+
+        for (kind, status, expected) in [
+            (ErrorKind::Unavailable, None, true),
+            (ErrorKind::DeadlineExceeded, None, true),
+            (ErrorKind::Unknown, Some(502), true),
+            (ErrorKind::Unknown, Some(503), true),
+            (ErrorKind::Unavailable, Some(503), true),
+            (ErrorKind::Unknown, Some(400), false),
+            (ErrorKind::Unknown, None, false),
+            (ErrorKind::NotFound, None, false),
+            (ErrorKind::ResourceExhausted, None, false),
+            (ErrorKind::InvalidArgument, None, false),
+        ] {
+            assert_eq!(browse_error_is_transient(kind, status), expected);
+        }
+
+        let (a, b, c) = (
+            track_uri_t("0123456789ABCDEFGHIJKL"),
+            track_uri_t("1123456789ABCDEFGHIJKL"),
+            track_uri_t("2123456789ABCDEFGHIJKL"),
+        );
+        let unique = dedupe_uris([&a, &b, &a, &c, &b].into_iter());
+        assert_eq!(
+            unique.iter().map(uri_of).collect::<Vec<_>>(),
+            [uri_of(&a), uri_of(&b), uri_of(&c)]
+        );
+        let index = build_uri_index(&[a.clone(), b.clone(), a.clone()]);
+        assert_eq!(index.get(&uri_of(&a)), Some(&0));
+        assert_eq!(index.get(&uri_of(&b)), Some(&1));
+        assert_eq!(index.len(), 2);
+
+        assert_eq!(playlist_added_at(0), None);
+        assert_eq!(playlist_added_at(-1), None);
+        assert_eq!(playlist_added_at(1_725_000_123_456), Some(1_725_000_123_456));
+
+        let uris: Vec<_> = (0..85).map(|i| track_uri_t(&format!("{i:0>21}0"))).collect();
+        let chunks = metadata_chunks(&uris, 40);
+        assert_eq!(chunks.iter().map(|ch| ch.len()).collect::<Vec<_>>(), [40, 40, 5]);
+        assert!(chunks.iter().flat_map(|ch| ch.iter()).eq(uris.iter()));
+        assert_eq!(metadata_chunks(&uris, 0).len(), 85);
+
+        let request = build_batched_request(&[a.clone(), b.clone()], ExtensionKind::TRACK_V4, "US");
+        assert_eq!(request.header.country, "US");
+        assert_eq!(request.entity_request.len(), 2);
+        assert_eq!(request.entity_request[0].entity_uri, uri_of(&a));
+        assert_eq!(request.entity_request[1].entity_uri, uri_of(&b));
+        assert!(request.entity_request.iter().all(|e| {
+            e.query[0].extension_kind.enum_value_or(ExtensionKind::UNKNOWN_EXTENSION)
+                == ExtensionKind::TRACK_V4
+        }));
+
+        let make_entry = |uri: &str, status: i32, payload: Option<Vec<u8>>| EntityExtensionData {
+            entity_uri: uri.to_owned(),
+            header: protobuf::MessageField::some(EntityExtensionDataHeader {
+                status_code: status,
+                ..Default::default()
+            }),
+            extension_data: payload
+                .map(|value| {
+                    protobuf::MessageField::some(Any {
+                        type_url: "type.googleapis.com/spotify.metadata.Track".to_owned(),
+                        value,
+                        ..Default::default()
+                    })
+                })
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        let ok = make_entry("spotify:track:aaaaaaaaaaaaaaaaaaaaaa", 200, Some(vec![0xAA, 0xBB]));
+        let response = BatchedExtensionResponse {
+            extended_metadata: vec![
+                EntityExtensionDataArray {
+                    extension_kind: EnumOrUnknown::new(ExtensionKind::TRACK_V4),
+                    extension_data: vec![
+                        ok.clone(),
+                        make_entry("spotify:track:bbbbbbbbbbbbbbbbbbbbbb", 404, None),
+                        make_entry("spotify:track:cccccccccccccccccccccc", 200, None),
+                    ],
+                    ..Default::default()
+                },
+                EntityExtensionDataArray {
+                    extension_kind: EnumOrUnknown::new(ExtensionKind::ALBUM_V4),
+                    extension_data: vec![ok],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            collect_extension_payloads(&response, ExtensionKind::TRACK_V4).unwrap(),
+            vec![("spotify:track:aaaaaaaaaaaaaaaaaaaaaa".to_owned(), vec![0xAA, 0xBB])]
+        );
+        for status in [500, 502, 503, 504, 429, 401, 403] {
+            let err_resp = BatchedExtensionResponse {
+                extended_metadata: vec![EntityExtensionDataArray {
+                    extension_kind: EnumOrUnknown::new(ExtensionKind::TRACK_V4),
+                    extension_data: vec![make_entry("spotify:track:0123456789ABCDEFGHIJKL", status, None)],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let error = collect_extension_payloads(&err_resp, ExtensionKind::TRACK_V4).unwrap_err();
+            if status >= 500 {
+                assert_eq!(http_status_of(&error), Some(status as u16));
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_conversions_and_availability() {
+        let images = Images(vec![image(ImageSize::SMALL, 0x11), image(ImageSize::DEFAULT, 0x22)]);
         let url = cover_url(&images).unwrap();
         assert_eq!(url.len(), COVER_BASE.len() + 40);
-        assert!(url.starts_with(COVER_BASE));
-        assert!(url.ends_with(&"22".repeat(20)));
-
-        let without_default = Images(vec![image(ImageSize::LARGE, 0x33)]);
-        assert!(
-            cover_url(&without_default)
-                .unwrap()
-                .ends_with(&"33".repeat(20))
-        );
+        assert!(url.starts_with(COVER_BASE) && url.ends_with(&"22".repeat(20)));
+        assert!(cover_url(&Images(vec![image(ImageSize::LARGE, 0x33)])).unwrap().ends_with(&"33".repeat(20)));
         assert_eq!(cover_url(&Images::default()), None);
-    }
 
-    #[test]
-    fn track_ref_conversion_uses_the_play_queue_shape() {
         let artist = test_artist("0123456789ABCDEFGHIJKL", "Test Artist");
-        let album = test_album(
+        let mut album = test_album(
             "0abcdefghijklmnopqrstu",
             "Test Album",
-            vec![artist],
+            vec![artist.clone()],
             Images(vec![image(ImageSize::DEFAULT, 0x5a)]),
         );
-        let track = test_track(
-            "2abcdefghijklmnopqrstu",
-            "Test Track",
-            123_456,
-            album,
-            vec![test_artist("0123456789ABCDEFGHIJKL", "Test Artist")],
-        );
-        let converted = track_ref(&track);
-        assert_eq!(converted.id, "2abcdefghijklmnopqrstu");
-        assert_eq!(converted.uri, "spotify:track:2abcdefghijklmnopqrstu");
-        assert_eq!(converted.name, "Test Track");
-        assert_eq!(converted.artist_names, vec!["Test Artist".to_owned()]);
-        assert_eq!(converted.artist_id, "0123456789ABCDEFGHIJKL");
-        assert_eq!(converted.album_id, "0abcdefghijklmnopqrstu");
-        assert_eq!(converted.album_name, "Test Album");
-        assert!(converted.cover_url.starts_with(COVER_BASE));
-        assert_eq!(converted.duration_ms, 123_456);
-    }
+        let converted_album = album_ref(&album);
+        assert_eq!(converted_album.id, "0abcdefghijklmnopqrstu");
+        assert_eq!(converted_album.artist_names, ["Test Artist"]);
+        album.date = Date::from_timestamp_ms(1_388_534_400_000).unwrap();
+        assert_eq!(album_year(&album), Some(2014));
+        assert_eq!(album_ref(&album).year, Some(2014));
+        // Year 0 placeholder (719_528 days before epoch) must yield None.
+        album.date = Date::from_timestamp_ms(-719_528 * 86_400 * 1_000).unwrap();
+        assert_eq!(album.date.as_utc().year(), 0);
+        assert_eq!(album_year(&album), None);
+        assert_eq!(album_ref(&album).year, None);
 
-    #[test]
-    fn permanent_restrictions_are_classified_without_transient_failures() {
-        let policy = AvailabilityPolicy {
-            country: "US".to_owned(),
-            catalogue: "premium".to_owned(),
-            filter_explicit: true,
-        };
-        let album = test_album(
-            "0abcdefghijklmnopqrstu",
-            "Album",
-            Vec::new(),
-            Images::default(),
-        );
-        let mut track = test_track(
-            "2abcdefghijklmnopqrstu",
-            "Track",
-            123_456,
-            album,
-            Vec::new(),
-        );
+        let mut mut_artist = test_artist("0123456789ABCDEFGHIJKL", "Artist");
+        assert_eq!(artist_portrait(&mut_artist), None);
+        mut_artist.portrait_group = Images(vec![image(ImageSize::DEFAULT, 0xab)]);
+        assert_eq!(artist_portrait(&mut_artist).as_deref(), Some(format!("{COVER_BASE}{}", "ab".repeat(20))).as_deref());
+        mut_artist.portraits = Images(vec![image(ImageSize::DEFAULT, 0xcd)]);
+        assert_eq!(artist_portrait(&mut_artist).as_deref(), Some(format!("{COVER_BASE}{}", "cd".repeat(20))).as_deref());
 
-        assert_eq!(
-            permanent_unavailability(&track, &policy).as_deref(),
-            Some("no playable audio file")
-        );
-        track.alternatives = Tracks(vec![
-            SpotifyUri::from_uri("spotify:track:3abcdefghijklmnopqrstu").unwrap(),
-        ]);
-        assert_eq!(
-            permanent_unavailability(&track, &policy),
-            None,
-            "an alternative lets librespot resolve a playable recording"
-        );
+        let mut track = test_track("2abcdefghijklmnopqrstu", "Test Track", 123_456, album, vec![artist]);
+        let tr = track_ref(&track);
+        assert_eq!((tr.id.as_str(), tr.uri.as_str(), tr.name.as_str(), tr.artist_id.as_str(), tr.album_id.as_str(), tr.duration_ms),
+            ("2abcdefghijklmnopqrstu", "spotify:track:2abcdefghijklmnopqrstu", "Test Track", "0123456789ABCDEFGHIJKL", "0abcdefghijklmnopqrstu", 123_456));
+        assert!(tr.cover_url.starts_with(COVER_BASE));
+
+        let policy = us_policy(true);
+        assert_eq!(permanent_unavailability(&track, &policy).as_deref(), Some("no playable audio file"));
+        track.alternatives = Tracks(vec![track_uri_t("3abcdefghijklmnopqrstu")]);
+        assert_eq!(permanent_unavailability(&track, &policy), None);
         track.is_explicit = true;
-        assert_eq!(
-            permanent_unavailability(&track, &policy).as_deref(),
-            Some("explicit content is filtered")
-        );
+        assert_eq!(permanent_unavailability(&track, &policy).as_deref(), Some("explicit content is filtered"));
         track.is_explicit = false;
         track.duration = 0;
-        assert_eq!(
-            permanent_unavailability(&track, &policy).as_deref(),
-            Some("invalid track duration")
-        );
-    }
-
-    #[test]
-    fn catalogue_country_and_embargo_rules_are_stable_unavailability() {
-        let policy = AvailabilityPolicy {
-            country: "US".to_owned(),
-            catalogue: "premium".to_owned(),
-            filter_explicit: false,
-        };
-        let album = test_album(
-            "0abcdefghijklmnopqrstu",
-            "Album",
-            Vec::new(),
-            Images::default(),
-        );
-        let mut track = test_track(
-            "2abcdefghijklmnopqrstu",
-            "Track",
-            123_456,
-            album,
-            Vec::new(),
-        );
-        track.alternatives = Tracks(vec![
-            SpotifyUri::from_uri("spotify:track:3abcdefghijklmnopqrstu").unwrap(),
-        ]);
-        track.restrictions = librespot_metadata::restriction::Restrictions(vec![
+        assert_eq!(permanent_unavailability(&track, &policy).as_deref(), Some("invalid track duration"));
+        track.duration = 123_456;
+        let gb_only = librespot_metadata::restriction::Restrictions(vec![
             librespot_metadata::restriction::Restriction {
                 catalogues: librespot_metadata::restriction::RestrictionCatalogues(Vec::new()),
                 restriction_type: Default::default(),
@@ -7275,2984 +5643,1060 @@ mod tests {
                 countries_forbidden: None,
             },
         ]);
-        assert_eq!(
-            permanent_unavailability(&track, &policy).as_deref(),
-            Some("not available in your country")
-        );
-
+        track.restrictions = gb_only.clone();
+        assert_eq!(permanent_unavailability(&track, &us_policy(false)).as_deref(), Some("not available in your country"));
         track.restrictions = Default::default();
-        track.earliest_live_timestamp =
-            Date::from_timestamp_ms(Date::now_utc().as_timestamp_ms() + 60_000).unwrap();
-        assert_eq!(
-            permanent_unavailability(&track, &policy).as_deref(),
-            Some("not available until its release date")
-        );
+        track.earliest_live_timestamp = Date::from_timestamp_ms(Date::now_utc().as_timestamp_ms() + 60_000).unwrap();
+        assert_eq!(permanent_unavailability(&track, &us_policy(false)).as_deref(), Some(RELEASE_EMBARGO_REASON));
+
+        let mut episode = test_episode("0123456789ABCDEFGHIJKL", "An episode");
+        episode.audio.insert(AudioFileFormat::OGG_VORBIS_96, file_id(1));
+        let available = episode_ref(&episode, String::new(), &policy);
+        assert!(!available.track.unavailable && available.track.duration_ms == 12_345);
+        episode.audio.clear();
+        episode.videos.push(file_id(2));
+        assert_eq!(episode_ref(&episode, String::new(), &policy).track.unavailable_reason.as_deref(), Some("Video-only episodes cannot be played as audio"));
+        episode.videos.clear();
+        episode.external_url = "https://example.com/audio.mp3".to_owned();
+        assert_eq!(episode_ref(&episode, String::new(), &policy).track.unavailable_reason.as_deref(), Some("Externally hosted episode has no Spotify audio"));
+        episode.audio.insert(AudioFileFormat::OGG_VORBIS_96, file_id(1));
+        episode.videos.push(file_id(2));
+        assert!(!episode_ref(&episode, String::new(), &policy).track.unavailable);
+        episode.videos.clear();
+        episode.is_explicit = true;
+        assert!(episode_ref(&episode, String::new(), &policy).track.unavailable);
+        episode.is_explicit = false;
+        episode.restrictions = gb_only;
+        assert_eq!(episode_ref(&episode, String::new(), &policy).track.unavailable_reason.as_deref(), Some("not available in your country"));
+        episode.restrictions = Default::default();
+        episode.availability = librespot_metadata::availability::Availabilities(vec![
+            librespot_metadata::availability::Availability {
+                catalogue_strs: Vec::new(),
+                start: Date::from_timestamp_ms(4_102_444_800_000).unwrap(),
+            },
+        ]);
+        assert_eq!(episode_ref(&episode, String::new(), &policy).track.unavailable_reason.as_deref(), Some(RELEASE_EMBARGO_REASON));
+        episode.availability = Default::default();
+        episode.is_audiobook_chapter = true;
+        assert!(episode_ref(&episode, String::new(), &policy).track.unavailable);
     }
 
     #[test]
-    fn album_ref_converts_ids_and_names() {
-        let album = test_album(
-            "0abcdefghijklmnopqrstu",
-            "Test Album",
-            vec![test_artist("0123456789ABCDEFGHIJKL", "Test Artist")],
-            Images::default(),
-        );
-        let converted = album_ref(&album);
-        assert_eq!(converted.id, "0abcdefghijklmnopqrstu");
-        assert_eq!(converted.uri, "spotify:album:0abcdefghijklmnopqrstu");
-        assert_eq!(converted.name, "Test Album");
-        assert_eq!(converted.artist_names, vec!["Test Artist".to_owned()]);
-        assert_eq!(converted.cover_url, None);
-    }
+    fn profile_and_playlist_headers() {
+        assert_eq!(profile_username_path("a b/+?#%é").unwrap(), "a%20b%2F%2B%3F%23%25%C3%A9");
+        for bad in ["", "a\nb", "..", &"a".repeat(257)] {
+            assert!(profile_username_path(bad).is_err());
+        }
 
-    #[test]
-    fn rootlist_item_versions_decode_bytes_and_missing_versions_do_not_inherit_the_root_version() {
-        for (source_revision, expected) in [
-            (serde_json::json!("AAECAw=="), Some("00010203")),
-            (serde_json::Value::Null, None),
-            (serde_json::json!(""), None),
-            (serde_json::json!("not valid base64!"), None),
+        let profile = parse_user_profile(
+            br#"{"name":"A Listener","total_public_playlists_count":2,"image_url":"https://i.scdn.co/image/123"}"#,
+            "someone",
+        )
+        .unwrap();
+        assert_eq!((profile.username.as_str(), profile.name.as_str()), ("someone", "A Listener"));
+        assert!(profile.playlists.is_empty());
+        assert_eq!(parse_user_profile(br#"{"name":"Listener"}"#, "someone").unwrap().name, "Listener");
+        assert!(parse_user_profile(br#"{"name":""}"#, "someone").is_err());
+
+        let (playlists, row_count) = parse_profile_playlists(
+            br#"{"public_playlists":[
+                {"uri":"spotify:playlist:0123456789ABCDEFGHIJKL","name":"Published",
+                 "image_url":"https://image-cdn-ak.spotifycdn.com/image/actual",
+                 "owner_uri":"spotify:user:curator","owner_name":"The Curator"},
+                {"uri":"spotify:playlist:1abcdefghijklmnopqrstu","name":"Image URI",
+                 "image_url":"spotify:image:0123456789abcdef0123456789abcdef01234567"},
+                {"uri":"spotify:playlist:2abcdefghijklmnopqrstu","name":"No image",
+                 "image_url":null,"owner_uri":"spotify:user:other"},
+                {"uri":"spotify:playlist:3abcdefghijklmnopqrstu","name":"Unsafe image",
+                 "image_url":"http://example.com/image"},
+                {"uri":"spotify:artist:0123456789ABCDEFGHIJKL","name":"Wrong kind"}
+            ]}"#,
+            "listener",
+            "Listener",
+        )
+        .unwrap();
+        assert_eq!((playlists.len(), row_count), (4, 5));
+        assert_eq!((playlists[0].cover_url.as_str(), playlists[0].owner_id.as_str(), playlists[0].owner.as_str()),
+            ("https://image-cdn-ak.spotifycdn.com/image/actual", "curator", "The Curator"));
+        assert_eq!((playlists[1].cover_url.as_str(), playlists[1].owner.as_str()),
+            ("https://i.scdn.co/image/0123456789abcdef0123456789abcdef01234567", "Listener"));
+        assert_eq!((playlists[2].owner_id.as_str(), playlists[2].owner.as_str()), ("other", "other"));
+        assert!(playlists[2].cover_url.is_empty() && playlists[3].cover_url.is_empty());
+
+        for empty_body in [br#"{"public_playlists":[]}"#.as_slice(), br#"{}"#.as_slice()] {
+            let (empty, rows) = parse_profile_playlists(empty_body, "someone", "Listener").unwrap();
+            assert!(empty.is_empty() && rows == 0);
+        }
+        for bad in [
+            br#"{"error":{"status":401}}"#.as_slice(),
+            br#"{"errors":[],"public_playlists":[]}"#.as_slice(),
+            br#"{"message":"unexpected response"}"#.as_slice(),
+            br#"{"public_playlists":{}}"#.as_slice(),
+            br#"[]"#.as_slice(),
+            br#"null"#.as_slice(),
         ] {
-            let contents = serde_json::json!({
+            assert!(parse_profile_playlists(bad, "someone", "Listener").is_err());
+        }
+        for invalid in ["", "spotify:image:bad", "https://", "javascript:alert(1)", "https://user:password@example.com/image"] {
+            assert!(profile_artwork_url(invalid).is_none());
+        }
+
+        let reference = PlaylistRef {
+            id: "public-id".into(),
+            uri: "spotify:playlist:public-id".into(),
+            name: "Published title".into(),
+            owner_id: "listener".into(),
+            owner: "Listener".into(),
+            ..PlaylistRef::default()
+        };
+        let header = parse_profile_playlist_header(
+            br#"{"ownerUsername":"curator","length":77,"attributes":{"name":"Cached title","description":"<b>Actual description</b>","picture":"AAECAwQFBgcICQoLDA0ODxAREhM=","pictureSize":[{"url":"https://mosaic.scdn.co/640/actual"}]}}"#,
+            &reference,
+        )
+        .unwrap();
+        assert_eq!((header.name.as_str(), header.owner_id.as_str(), header.owner.as_str(), header.tracks_total, header.description.as_str()),
+            ("Published title", "curator", "curator", 77, "Actual description"));
+        assert_eq!(header.cover_url, "https://i.scdn.co/image/000102030405060708090a0b0c0d0e0f10111213");
+        let mut enriched = reference.clone();
+        enriched.cover_url = "https://i.scdn.co/image/fresh".into();
+        enrich_profile_playlist(&mut enriched, &header);
+        assert_eq!((enriched.name.as_str(), enriched.cover_url.as_str(), enriched.owner_id.as_str()),
+            ("Published title", "https://i.scdn.co/image/fresh", "curator"));
+        for invalid in [br#"{}"#.as_slice(), br#"{"error":{"status":403}}"#.as_slice(), br#"{"attributes":null}"#.as_slice()] {
+            assert!(parse_profile_playlist_header(invalid, &reference).is_err());
+        }
+
+        let uris = profile_cover_track_uris(br#"{"contents":{"items":[
+            {"uri":"spotify:track:0123456789ABCDEFGHIJKL"},
+            {"uri":"spotify:local:artist:album:track:123"},
+            {"uri":"spotify:episode:1abcdefghijklmnopqrstu"},
+            {"uri":"spotify:track:2abcdefghijklmnopqrstu"},
+            {"uri":"spotify:track:3abcdefghijklmnopqrstu"}
+        ]}}"#)
+        .unwrap();
+        assert_eq!(uris.iter().map(id_of).collect::<Vec<_>>(), ["0123456789ABCDEFGHIJKL", "2abcdefghijklmnopqrstu"]);
+        assert!(profile_cover_track_uris(br#"{"error":{}}"#).is_err());
+        assert!(profile_cover_track_uris(br#"{"contents":{"items":[]}}"#).unwrap().is_empty());
+        let tracks = ["", "a", "a", "b", "c", "d", "e"].map(|cover| TrackRef { cover_url: cover.to_owned(), ..TrackRef::default() });
+        assert_eq!(playlist_track_cover_urls(&tracks), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn rootlist_tree_pagination_and_covers() {
+        let nested = br#"{"contents":{"items":[
+            {"uri":"spotify:folder:family","contents":{"items":[
+                {"uri":"spotify:playlist:0123456789ABCDEFGHIJKL"},
+                {"uri":"spotify:folder:deeper","contents":{"items":[
+                    {"uri":"spotify:playlist:1abcdefghijklmnopqrstu"}
+                ],"metaItems":[{"attributes":{"name":"Nested"}}]}}
+            ],"metaItems":[{"attributes":{"name":"First"}},{"length":1,"attributes":{"name":"Deeper"}}]}},
+            {"uri":"spotify:playlist:2abcdefghijklmnopqrstu"}
+        ],"metaItems":[{"length":2,"attributes":{"name":"Family"}},{"attributes":{"name":"Last"}}]}}"#;
+        let tree = parse_rootlist_tree(nested).unwrap();
+        assert_eq!(tree.len(), 2);
+        let mut flat = Vec::new();
+        flatten_library_nodes(tree, &mut flat);
+        assert_eq!(flat.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["First", "Nested", "Last"]);
+        assert!(parse_rootlist_tree(br#"{"contents":{"items":[{"uri":"spotify:folder:hidden"}],"metaItems":[{"length":3}]}}"#).unwrap_err().contains("no child data"));
+
+        let grouped = br#"{"contents":{"items":[
+            {"uri":"spotify:start-group:abc:Favorite%20sets"},
+            {"uri":"spotify:playlist:0123456789ABCDEFGHIJKL"},
+            {"uri":"spotify:start-group:def:Deep"},
+            {"uri":"spotify:playlist:1abcdefghijklmnopqrstu"},
+            {"uri":"spotify:end-group:def"},
+            {"uri":"spotify:end-group:abc"},
+            {"uri":"spotify:playlist:2abcdefghijklmnopqrstu"}
+        ],"metaItems":[{},{"attributes":{"name":"One"}},{},{"attributes":{"name":"Two"}},{},{},{"attributes":{"name":"Three"}}]}}"#;
+        let nodes = parse_rootlist_tree(grouped).unwrap();
+        assert!(matches!(&nodes[0], LibraryNode::Folder { id, children, .. } if id == "abc" && children.len() == 2));
+        flat.clear();
+        flatten_library_nodes(nodes, &mut flat);
+        assert_eq!(flat.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["One", "Two", "Three"]);
+        assert!(parse_rootlist_tree(br#"{"contents":{"items":[{"uri":"spotify:start-group:abc:F"},{"uri":"spotify:end-group:def"}],"metaItems":[{},{}]}}"#).is_err());
+
+        // Paginated rootlist keeps the 1001st playlist and folders crossing page boundaries.
+        let uris: Vec<_> = (0..1001).map(|id| format!("spotify:playlist:{id:022}")).collect();
+        let mut snapshot = RootlistSnapshot::default();
+        assert!(!snapshot.append(&rootlist_page("AAEC", uris.len(), 0, &uris[..1000])).unwrap());
+        assert!(snapshot.append(&rootlist_page("AAEC", uris.len(), 1000, &uris[1000..])).unwrap());
+        flat.clear();
+        flatten_library_nodes(snapshot.into_nodes().unwrap(), &mut flat);
+        assert_eq!((flat.len(), flat[1000].uri.as_str()), (1001, uris[1000].as_str()));
+
+        let cross = vec![
+            "spotify:start-group:outer:Outer".to_owned(),
+            uris[0].clone(),
+            "spotify:start-group:inner:Inner".to_owned(),
+            uris[1000].clone(),
+            "spotify:end-group:inner".to_owned(),
+            "spotify:end-group:outer".to_owned(),
+        ];
+        let mut snapshot = RootlistSnapshot::default();
+        assert!(!snapshot.append(&rootlist_page("AAEC", cross.len(), 0, &cross[..3])).unwrap());
+        assert!(snapshot.append(&rootlist_page("AAEC", cross.len(), 3, &cross[3..])).unwrap());
+        let nodes = snapshot.into_nodes().unwrap();
+        assert!(matches!(&nodes[0], LibraryNode::Folder { id, children, .. } if id == "outer" && children.len() == 2));
+        flat.clear();
+        flatten_library_nodes(nodes, &mut flat);
+        assert_eq!(flat.iter().map(|p| p.uri.as_str()).collect::<Vec<_>>(), [uris[0].as_str(), uris[1000].as_str()]);
+
+        let one = vec!["spotify:playlist:0123456789ABCDEFGHIJKL".to_owned()];
+        for next in [
+            rootlist_page("AAED", 2, 1, &one),
+            rootlist_page("AAEC", 3, 1, &one),
+            rootlist_page("AAEC", 2, 0, &one),
+            rootlist_page("AAEC", 2, 1, &[]),
+        ] {
+            let mut s = RootlistSnapshot::default();
+            assert!(!s.append(&rootlist_page("AAEC", 2, 0, &one)).unwrap());
+            assert!(s.append(&next).is_err());
+        }
+        let mut incomplete = RootlistSnapshot::default();
+        incomplete.append(&rootlist_page("AAEC", 2, 0, &one)).unwrap();
+        assert!(incomplete.into_nodes().is_err());
+        let mut empty = RootlistSnapshot::default();
+        assert!(empty.append(&rootlist_page("AAEC", 0, 0, &[])).unwrap());
+        assert!(empty.into_nodes().unwrap().is_empty());
+        let mut malformed: serde_json::Value = serde_json::from_slice(&rootlist_page("AAEC", 1, 0, &one)).unwrap();
+        malformed["contents"]["metaItems"] = json!([]);
+        assert!(RootlistSnapshot::default().append(&serde_json::to_vec(&malformed).unwrap()).is_err());
+        malformed["contents"]["metaItems"] = json!([{}]);
+        malformed["contents"]["truncated"] = json!(true);
+        assert!(RootlistSnapshot::default().append(&serde_json::to_vec(&malformed).unwrap()).is_err());
+
+        for (source_revision, expected) in [
+            (json!("AAECAw=="), "00010203"),
+            (serde_json::Value::Null, ""),
+            (json!(""), ""),
+            (json!("not valid base64!"), ""),
+        ] {
+            let contents = json!({
                 "revision": "////",
                 "items": [{"uri": "spotify:playlist:0123456789ABCDEFGHIJKL"}],
-                "metaItems": [{"revision": source_revision, "ownerUsername": "alice",
-                    "attributes": {"name": "Playlist"}}],
+                "metaItems": [{"revision": source_revision, "ownerUsername": "alice", "attributes": {"name": "Playlist"}}],
             });
-            let nodes = rootlist_nodes(&contents).unwrap();
-            let LibraryNode::Playlist { playlist } = &nodes[0] else { panic!("missing playlist") };
-            assert_eq!(playlist.revision.as_deref(), expected);
-        }
-    }
-
-    #[test]
-    fn rootlist_json_maps_playlists_from_parallel_arrays() {
-        let body = r#"{
-            "length": 2,
-            "revision": "AAEC",
-            "contents": {
-                "pos": 0,
-                "truncated": false,
-                "items": [
-                    {"uri": "spotify:user:alice:playlist:0123456789ABCDEFGHIJKL"},
-                    {"uri": "spotify:playlist:1abcdefghijklmnopqrstu"}
-                ],
-                "metaItems": [
-                    {
-                        "length": 42,
-                        "ownerUsername": "alice",
-                        "attributes": {
-                            "name": "Road Trip",
-                            "picture": "EREREREREREREREREREREQ=="
-                        }
-                    },
-                    {
-                        "length": 7,
-                        "ownerUsername": "bob",
-                        "attributes": {
-                            "name": "Focus",
-                            "pictureSize": [{"target_name": "any", "url": "https://mosaic.scdn.co/640/abc"}]
-                        }
-                    }
-                ]
-            }
-        }"#;
-        let tree = parse_rootlist_tree(body.as_bytes()).unwrap();
-        let mut refs = Vec::new();
-        flatten_library_nodes(tree, &mut refs);
-
-        assert_eq!(refs.len(), 2);
-        assert_eq!(refs[0].id, "0123456789ABCDEFGHIJKL");
-        assert_eq!(
-            refs[0].uri,
-            "spotify:user:alice:playlist:0123456789ABCDEFGHIJKL"
-        );
-        // Rootlist attributes carry name/picture/length only; description is
-        // intentionally absent until a playlist metadata/search payload.
-        assert_eq!(refs[0].description, None);
-        assert_eq!(refs[0].name, "Road Trip");
-        assert_eq!(refs[0].owner_id, "alice");
-        assert_eq!(refs[0].owner_name, "");
-        assert_eq!(refs[0].track_count, Some(42));
-        // The base64 picture decodes to a 16-byte file id rendered as hex.
-        assert_eq!(
-            refs[0].cover_url.as_deref(),
-            Some("https://i.scdn.co/image/11111111111111111111111111111111")
-        );
-
-        assert_eq!(refs[1].id, "1abcdefghijklmnopqrstu");
-        assert_eq!(refs[1].owner_id, "bob");
-        assert_eq!(refs[1].track_count, Some(7));
-        assert_eq!(
-            refs[1].cover_url.as_deref(),
-            Some("https://mosaic.scdn.co/640/abc")
-        );
-    }
-
-    #[test]
-    fn rootlist_empty_owner_username_falls_back_to_uri_owner() {
-        let item = RootlistItemJson {
-            uri: Some("spotify:user:alice:playlist:0123456789ABCDEFGHIJKL".to_owned()),
-        };
-        let meta = RootlistMetaItemJson {
-            owner_username: Some(String::new()),
-            ..RootlistMetaItemJson::default()
-        };
-        let reference = playlist_ref_from_rootlist(&item, &meta).unwrap();
-        assert_eq!(reference.owner_id, "alice");
-    }
-
-    #[test]
-    fn rootlist_cover_prefers_the_picture_file_id_over_picture_size_urls() {
-        // Both present: the raw picture (base64 file id -> i.scdn.co hex)
-        // wins; a pictureSize URL is only the fallback.
-        let both = RootlistAttributesJson {
-            name: None,
-            picture: Some("EREREREREREREREREREREQ==".to_owned()),
-            picture_size: vec![PictureSizeJson {
-                url: Some("https://mosaic.scdn.co/640/abc".to_owned()),
-            }],
-        };
-        assert_eq!(
-            rootlist_cover(&both).as_deref(),
-            Some("https://i.scdn.co/image/11111111111111111111111111111111")
-        );
-
-        // No picture: the ready-made URL is used.
-        let url_only = RootlistAttributesJson {
-            name: None,
-            picture: None,
-            picture_size: vec![PictureSizeJson {
-                url: Some(
-                    "https://i.scdn.co/image/ab67616d0000b2730123456789abcdef01234567".to_owned(),
-                ),
-            }],
-        };
-        assert_eq!(
-            rootlist_cover(&url_only).as_deref(),
-            Some("https://i.scdn.co/image/ab67616d0000b2730123456789abcdef01234567")
-        );
-
-        // Undecodable or empty picture data degrades to the fallback / None.
-        let garbage = RootlistAttributesJson {
-            name: None,
-            picture: Some("!!!not-base64!!!".to_owned()),
-            picture_size: vec![PictureSizeJson {
-                url: Some("https://mosaic.scdn.co/640/abc".to_owned()),
-            }],
-        };
-        assert_eq!(
-            rootlist_cover(&garbage).as_deref(),
-            Some("https://mosaic.scdn.co/640/abc")
-        );
-        let empty = RootlistAttributesJson::default();
-        assert_eq!(rootlist_cover(&empty), None);
-
-        // A URL-safe/unpadded spelling of the same file id still resolves
-        // (server variants must not drop every cover).
-        let url_safe = RootlistAttributesJson {
-            name: None,
-            picture: Some("EREREREREREREREREREREQ".to_owned()),
-            picture_size: Vec::new(),
-        };
-        assert_eq!(rootlist_cover(&url_safe), rootlist_cover(&both));
-    }
-
-
-    /// Spotify ranks `topResultsV2` by popularity, so "taylor" puts the track
-    /// "Style" above the artist Taylor Swift — the whole catalogue outranks the
-    /// person who made it. Someone typing an artist's name is asking for the
-    /// artist, so the name match decides and their order only breaks ties.
-    #[test]
-    fn search_top_result_prefers_what_the_query_actually_names() {
-        let body = r#"{
-            "itemsV2": [
-                {"item": {"__typename": "TrackResponseWrapper", "data": {
-                    "__typename": "Track",
-                    "uri": "spotify:track:1abcdefghijklmnopqrstu",
-                    "name": "Style"
-                }}},
-                {"item": {"__typename": "ArtistResponseWrapper", "data": {
-                    "__typename": "Artist",
-                    "uri": "spotify:artist:2abcdefghijklmnopqrstu",
-                    "profile": {"name": "Taylor Swift"}
-                }}}
-            ]
-        }"#;
-        let section: SearchTopSectionJson = serde_json::from_str(body).unwrap();
-
-        match search_top_ref("taylor", &section).expect("a top result") {
-            spotifine_common::protocol::SearchTopRef::Artist(artist) => {
-                assert_eq!(artist.name, "Taylor Swift");
-            }
-            other => panic!("expected the artist the query names, got {other:?}"),
+            let LibraryNode::Playlist { playlist } = &rootlist_nodes(&contents).unwrap()[0] else { panic!("missing") };
+            assert_eq!(playlist.snapshot_id, expected);
         }
 
-        // The same response, asked a different question: now the track is what
-        // was named, and Spotify's own leader is also the right answer.
-        match search_top_ref("style", &section).expect("a top result") {
-            spotifine_common::protocol::SearchTopRef::Track(track) => {
-                assert_eq!(track.name, "Style");
-            }
-            other => panic!("expected the track, got {other:?}"),
-        }
+        let parallel = br#"{"length":2,"revision":"AAEC","contents":{"pos":0,"truncated":false,
+            "items":[{"uri":"spotify:user:alice:playlist:0123456789ABCDEFGHIJKL"},{"uri":"spotify:playlist:1abcdefghijklmnopqrstu"}],
+            "metaItems":[
+                {"length":42,"ownerUsername":"alice","attributes":{"name":"Road Trip","picture":"EREREREREREREREREREREQ=="}},
+                {"length":7,"ownerUsername":"bob","attributes":{"name":"Focus","pictureSize":[{"target_name":"any","url":"https://mosaic.scdn.co/640/abc"}]}}
+            ]}}"#;
+        flat.clear();
+        flatten_library_nodes(parse_rootlist_tree(parallel).unwrap(), &mut flat);
+        assert_eq!(flat.len(), 2);
+        assert_eq!((flat[0].id.as_str(), flat[0].owner_id.as_str(), flat[0].tracks_total, flat[0].cover_url.as_str()),
+            ("0123456789ABCDEFGHIJKL", "alice", 42, "https://i.scdn.co/image/11111111111111111111111111111111"));
+        assert_eq!((flat[1].id.as_str(), flat[1].owner_id.as_str(), flat[1].tracks_total, flat[1].cover_url.as_str()),
+            ("1abcdefghijklmnopqrstu", "bob", 7, "https://mosaic.scdn.co/640/abc"));
 
-        // Nothing matches the words typed, so their ranking stands unaltered.
-        match search_top_ref("zzzz", &section).expect("a top result") {
-            spotifine_common::protocol::SearchTopRef::Track(track) => {
-                assert_eq!(track.name, "Style");
-            }
-            other => panic!("expected Spotify's own leader, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn top_match_rank_orders_exact_over_prefix_over_word_over_nothing() {
-        let exact = top_match_rank("kygo", "Kygo");
-        let prefix = top_match_rank("taylor", "Taylor Swift");
-        let word = top_match_rank("rhapsody", "Bohemian Rhapsody");
-        let none = top_match_rank("psod", "Bohemian Rhapsody");
-        assert!(exact > prefix && prefix > word && word > none);
-        assert_eq!(top_match_rank("", "Kygo"), none);
-        assert_eq!(top_match_rank("kygo", ""), none);
-    }
-
-    /// The whole point of reading `topResultsV2` rather than "first artist":
-    /// a query whose best answer is a playlist must come back as that playlist,
-    /// even when the response also carries artists. Verified against a live
-    /// `top 50` response, which ranks "Top 50 – Deutschland" first and an
-    /// unrelated artist somewhere in the artists section.
-    #[test]
-    fn search_desktop_top_result_takes_the_cross_kind_ranking() {
-        let body = r#"{
-            "data": {
-                "searchV2": {
-                    "topResultsV2": {
-                        "itemsV2": [{
-                            "item": {
-                                "__typename": "PlaylistResponseWrapper",
-                                "data": {
-                                    "__typename": "Playlist",
-                                    "uri": "spotify:playlist:1abcdefghijklmnopqrstu",
-                                    "name": "Top 50 - Deutschland",
-                                    "ownerV2": {"data": {"name": "Spotify", "username": "spotify"}}
-                                }
-                            }
-                        }]
-                    },
-                    "artists": {"items": [{"data": {
-                        "__typename": "Artist",
-                        "uri": "spotify:artist:0123456789ABCDEFGHIJKL",
-                        "profile": {"name": "Some Artist"}
-                    }}]}
-                }
-            }
-        }"#;
-        let parsed = parse_search_desktop_payload(body.as_bytes()).unwrap();
-        let top = search_top_ref("top 50", &parsed.topResultsV2)
-            .expect("a top result");
-        match top {
-            spotifine_common::protocol::SearchTopRef::Playlist(playlist) => {
-                assert_eq!(playlist.name, "Top 50 - Deutschland");
-                assert_eq!(playlist.id, "1abcdefghijklmnopqrstu");
-            }
-            other => panic!("expected the ranked playlist, got {other:?}"),
-        }
-    }
-
-    /// Podcasts and users outrank playable things often enough that taking
-    /// `[0]` blindly would leave the panel empty. The walk skips what the app
-    /// cannot open and keeps going.
-    #[test]
-    fn search_desktop_top_result_skips_kinds_with_nowhere_to_go() {
-        let body = r#"{
-            "data": {
-                "searchV2": {
-                    "topResultsV2": {
-                        "itemsV2": [
-                            {"item": {"data": {"__typename": "Podcast", "uri": "spotify:show:2abcdefghijklmnopqrstu", "name": "A Show"}}},
-                            {"item": {"data": {"__typename": "Artist", "uri": "spotify:artist:0123456789ABCDEFGHIJKL", "profile": {"name": "Real Answer"}}}}
-                        ]
-                    }
-                }
-            }
-        }"#;
-        let parsed = parse_search_desktop_payload(body.as_bytes()).unwrap();
-        let top = search_top_ref("real answer", &parsed.topResultsV2)
-            .expect("a top result");
-        match top {
-            spotifine_common::protocol::SearchTopRef::Artist(artist) => {
-                assert_eq!(artist.name, "Real Answer");
-            }
-            other => panic!("expected the artist under the podcast, got {other:?}"),
-        }
-    }
-
-    /// A response with the section renamed or absent degrades to no top
-    /// result, never an error: the groups below it are still a useful page.
-    #[test]
-    fn search_desktop_top_result_absent_is_not_an_error() {
-        let parsed = parse_search_desktop_payload(br#"{"data": {"searchV2": {}}}"#).unwrap();
-        assert!(search_top_ref("anything", &parsed.topResultsV2).is_none());
-    }
-
-    #[test]
-    fn search_desktop_json_maps_tracks_albums_and_artists() {
-        let body = r#"{
-            "data": {
-                "searchV2": {
-                    "tracksV2": {
-                        "totalCount": 1,
-                        "items": [{
-                            "item": {
-                                "data": {
-                                    "__typename": "Track",
-                                    "uri": "spotify:track:2abcdefghijklmnopqrstu",
-                                    "name": "Search Track",
-                                    "artists": {"items": [{"uri": "spotify:artist:0123456789ABCDEFGHIJKL", "profile": {"name": "Search Artist"}}]},
-                                    "albumOfTrack": {
-                                        "uri": "spotify:album:0abcdefghijklmnopqrstu",
-                                        "name": "Search Album",
-                                        "coverArt": {"sources": [
-                                            {"height": 64, "url": "https://i.scdn.co/image/ab67616d000048510123456789abcdef01234567", "width": 64},
-                                            {"height": 300, "url": "https://i.scdn.co/image/ab67616d00001e020123456789abcdef01234567", "width": 300}
-                                        ]}
-                                    },
-                                    "duration": {"totalMilliseconds": 211000}
-                                }
-                            }
-                        }]
-                    },
-                    "albumsV2": {
-                        "items": [{"data": {
-                            "uri": "spotify:album:1abcdefghijklmnopqrstu",
-                            "name": "Album Hit",
-                            "artists": {"items": [{"profile": {"name": "Album Artist"}}]},
-                            "coverArt": {"sources": [{"url": "https://i.scdn.co/image/ab67616d000048511abcdefghijklmnopqrstu", "width": 64}]},
-                            "date": {"year": 2014}
-                        }}]
-                    },
-                    "artists": {
-                        "items": [{"data": {
-                            "uri": "spotify:artist:3abcdefghijklmnopqrstu",
-                            "profile": {"name": "Artist Hit"},
-                            "visuals": {"avatarImage": {"sources": [
-                                {"height": 640, "url": "https://i.scdn.co/image/ab6761610000e5eb3abcdefghijklmnopqrstu", "width": 640},
-                                {"height": 160, "url": "https://i.scdn.co/image/ab6761610000f1783abcdefghijklmnopqrstu", "width": 160},
-                                {"height": 320, "url": "https://i.scdn.co/image/ab676161000051743abcdefghijklmnopqrstu", "width": 320}
-                            ]}}
-                        }}]
-                    }
-                }
-            }
-        }"#;
-        let parsed = parse_search_desktop_payload(body.as_bytes()).unwrap();
-        let converted = spotifine_common::protocol::SearchBrowse {
-            top: search_top_ref("anything", &parsed.topResultsV2),
-            tracks: parsed
-                .tracksV2
-                .items
-                .iter()
-                .map(|wrapper| track_ref_from_hit(&wrapper.item.data))
-                .collect(),
-            albums: parsed
-                .albumsV2
-                .items
-                .iter()
-                .map(|wrapper| album_ref_from_hit(&wrapper.data))
-                .collect(),
-            artists: parsed
-                .artists
-                .items
-                .iter()
-                .map(|wrapper| artist_ref_from_hit(&wrapper.data))
-                .collect(),
-            playlists: Vec::new(),
-            ..spotifine_common::protocol::SearchBrowse::default()
-        };
-
-        assert_eq!(converted.tracks.len(), 1);
-        let track = &converted.tracks[0];
-        assert_eq!(track.id, "2abcdefghijklmnopqrstu");
-        assert_eq!(track.uri, "spotify:track:2abcdefghijklmnopqrstu");
-        assert_eq!(track.name, "Search Track");
-        assert_eq!(track.artist_names, vec!["Search Artist".to_owned()]);
-        assert_eq!(track.artist_id, "0123456789ABCDEFGHIJKL");
-        assert_eq!(track.album_id, "0abcdefghijklmnopqrstu");
-        assert_eq!(track.album_name, "Search Album");
-        assert_eq!(
-            track.cover_url, "https://i.scdn.co/image/ab67616d00001e020123456789abcdef01234567",
-            "the ≥300px source wins over the 64px one"
-        );
-        assert_eq!(track.duration_ms, 211_000);
-
-        assert_eq!(converted.albums.len(), 1);
-        assert_eq!(converted.albums[0].id, "1abcdefghijklmnopqrstu");
-        assert_eq!(
-            converted.albums[0].artist_names,
-            vec!["Album Artist".to_owned()]
-        );
-        assert_eq!(
-            converted.albums[0].cover_url.as_deref(),
-            Some("https://i.scdn.co/image/ab67616d000048511abcdefghijklmnopqrstu"),
-            "the only source is used when no ≥300px source exists"
-        );
-        assert_eq!(
-            converted.albums[0].year,
-            Some(2014),
-            "the search response carries the release year for free"
-        );
-        // A hit with no date at all reports no year rather than 0.
-        let undated: SearchAlbumHitJson =
-            serde_json::from_str(r#"{"uri": "spotify:album:9abcdefghijklmnopqrstu"}"#).unwrap();
-        assert_eq!(album_ref_from_hit(&undated).year, None);
-        let zeroed: SearchAlbumHitJson = serde_json::from_str(
-            r#"{"uri": "spotify:album:9abcdefghijklmnopqrstu", "date": {"year": 0}}"#,
+        let fallback = playlist_ref_from_rootlist(
+            &RootlistItemJson { uri: Some("spotify:user:alice:playlist:0123456789ABCDEFGHIJKL".into()) },
+            &RootlistMetaItemJson { owner_username: Some(String::new()), ..Default::default() },
         )
         .unwrap();
-        assert_eq!(album_ref_from_hit(&zeroed).year, None);
+        assert_eq!(fallback.owner_id, "alice");
 
-        assert_eq!(converted.artists.len(), 1);
-        assert_eq!(converted.artists[0].id, "3abcdefghijklmnopqrstu");
-        assert_eq!(converted.artists[0].name, "Artist Hit");
-        assert_eq!(
-            converted.artists[0].portrait_url.as_deref(),
-            Some("https://i.scdn.co/image/ab676161000051743abcdefghijklmnopqrstu"),
-            "the smallest ≥300px avatar wins, not the first one the array happens to list"
-        );
-    }
-
-    #[test]
-    fn search_desktop_json_maps_playlist_metadata_without_extra_fetches() {
-        let body = r#"{
-            "data": {
-                "searchV2": {
-                    "playlists": {
-                        "items": [
-                            {"data": {
-                                "__typename": "Playlist",
-                                "uri": "spotify:playlist:0123456789ABCDEFGHIJKL",
-                                "name": "Public Mix",
-                                "description": "<p>The essential <b>tracks</b>, all in <a href='https://example.invalid'>one playlist</a>.</p>",
-                                "ownerV2": {"data": {
-                                    "name": "Alice Example",
-                                    "username": "alice",
-                                    "uri": "spotify:user:alice"
-                                }},
-                                "images": {"items": [{"sources": [
-                                    {"url": "https://i.scdn.co/image/small", "width": 64},
-                                    {"url": "https://i.scdn.co/image/cover", "width": 300}
-                                ]}]},
-                                "content": {"totalCount": "42"}
-                            }},
-                            {"data": {
-                                "__typename": "Playlist",
-                                "uri": "spotify:playlist:1abcdefghijklmnopqrstu",
-                                "name": "Owner URI fallback",
-                                "ownerV2": {"data": {"uri": "spotify:user:bob"}}
-                            }}
-                        ]
-                    }
-                }
-            }
-        }"#;
-        let playlists = search_playlist_section(body);
-
-        assert_eq!(playlists.len(), 2);
-        assert_eq!(playlists[0].id, "0123456789ABCDEFGHIJKL");
-        assert_eq!(playlists[0].name, "Public Mix");
-        assert_eq!(
-            playlists[0].description.as_deref(),
-            Some("The essential tracks, all in one playlist.")
-        );
-        assert_eq!(playlists[0].owner_id, "alice");
-        assert_eq!(playlists[0].owner_name, "Alice Example");
-        assert_eq!(playlists[0].track_count, Some(42));
-        assert_eq!(
-            playlists[0].cover_url.as_deref(),
-            Some("https://i.scdn.co/image/cover")
-        );
-        assert_eq!(playlists[1].owner_id, "bob");
-        assert_eq!(playlists[1].track_count, None);
-
-        // Missing/null sections, nullable item lists, and unavailable union
-        // entries are all an empty section rather than a failed search.
-        for body in [
-            r#"{"data":{"searchV2":{}}}"#,
-            r#"{"data":{"searchV2":{"playlists":null}}}"#,
-            r#"{"data":{"searchV2":{"playlists":{"items":null}}}}"#,
-            r#"{"data":{"searchV2":{"playlists":{"items":[{"data":null}]}}}}"#,
-        ] {
-            assert!(
-                search_playlist_section(body).is_empty(),
-                "variant playlist sections must not fail or add blank cards"
-            );
-        }
-    }
-
-    /// The Playlists section exactly as `search_browse` assembles it.
-    fn search_playlist_section(body: &str) -> Vec<PlaylistRef> {
-        let parsed = parse_search_desktop_payload(body.as_bytes()).unwrap();
-        openable_by_id(
-            parsed
-                .playlists
-                .as_ref()
-                .and_then(|section| section.items.as_deref())
-                .unwrap_or_default()
-                .iter()
-                .filter_map(openable_playlist_ref)
-                .collect(),
-            |playlist| (playlist.id.as_str(), playlist.name.as_str()),
-        )
-    }
-
-    #[test]
-    fn search_playlists_drop_every_hit_that_could_not_become_a_card() {
-        // The regression. Each of the first three entries fails to map — an
-        // unavailable union member, a Playlist whose uri and name did not come
-        // back, and a kind this app has nowhere to send — and each one used to
-        // map to the SAME empty id. The dedupe then folded all of them onto
-        // ONE survivor, so a section of nothing but junk arrived as a single
-        // nameless card with a placeholder cover, and the Playlists row
-        // rendered around it. That is the "empty playlist with a ? cover".
-        let mixed = r#"{"data":{"searchV2":{"playlists":{"items":[
-            {"data": {"__typename": "NotFound"}},
-            {"data": {"__typename": "Playlist"}},
-            {"data": {"__typename": "PseudoPlaylist",
-                      "uri": "spotify:collection:tracks", "name": "Liked Songs"}},
-            {"data": {"__typename": "Playlist",
-                      "uri": "spotify:playlist:4abcdefghijklmnopqrstu", "name": "A Real Playlist"}},
-            {"data": {"__typename": "Playlist",
-                      "uri": "spotify:playlist:4abcdefghijklmnopqrstu", "name": "A Real Playlist"}}
-        ]}}}}"#;
-        let playlists = search_playlist_section(mixed);
-        assert_eq!(playlists.len(), 1, "one real playlist, listed once");
-        assert_eq!(playlists[0].name, "A Real Playlist");
-
-        // And a section in which NOTHING maps is an EMPTY section, so the view
-        // has no row to draw rather than a row with one blank tile in it.
-        let junk = r#"{"data":{"searchV2":{"playlists":{"items":[
-            {"data": {"__typename": "NotFound"}},
-            {"data": {"__typename": "Playlist"}},
-            {"data": {"__typename": "Playlist", "uri": "spotify:playlist:x"}}
-        ]}}}}"#;
-        assert!(search_playlist_section(junk).is_empty());
-    }
-
-    #[test]
-    fn search_albums_and_artists_drop_hits_with_no_id_or_no_name() {
-        let body = r#"{"data":{"searchV2":{
-            "albumsV2": {"items": [
-                {"data": {"__typename": "Album", "name": "No URI"}},
-                {"data": {"__typename": "Album", "uri": "spotify:album:1abcdefghijklmnopqrstu"}},
-                {"data": {"__typename": "Album",
-                          "uri": "spotify:album:2abcdefghijklmnopqrstu", "name": "Real Record"}}
-            ]},
-            "artists": {"items": [
-                {"data": {"__typename": "Artist", "profile": {"name": "No URI"}}},
-                {"data": {"__typename": "Artist",
-                          "uri": "spotify:artist:3abcdefghijklmnopqrstu",
-                          "profile": {"name": "Real Artist"}}}
-            ]}
-        }}}"#;
-        let parsed = parse_search_desktop_payload(body.as_bytes()).unwrap();
-        let albums = openable_by_id(
-            parsed
-                .albumsV2
-                .items
-                .iter()
-                .map(|wrapper| album_ref_from_hit(&wrapper.data))
-                .collect(),
-            |album| (album.id.as_str(), album.name.as_str()),
-        );
-        let artists = openable_by_id(
-            parsed
-                .artists
-                .items
-                .iter()
-                .map(|wrapper| artist_ref_from_hit(&wrapper.data))
-                .collect(),
-            |artist| (artist.id.as_str(), artist.name.as_str()),
-        );
-        assert_eq!(albums.len(), 1);
-        assert_eq!(albums[0].name, "Real Record");
-        assert_eq!(artists.len(), 1);
-        assert_eq!(artists[0].name, "Real Artist");
-    }
-
-    #[test]
-    fn search_reads_the_previous_persisted_querys_section_names() {
-        // The fallback hash answers with `albums` and `topResults` where the
-        // current one answers with `albumsV2` and `topResultsV2`; the payloads
-        // underneath are identical. Verified against a live response — without
-        // the aliases a hash rotation silently costs search its Albums row and
-        // its Top Result panel.
-        let body = r#"{"data":{"searchV2":{
-            "albums": {"items": [
-                {"data": {"__typename": "Album",
-                          "uri": "spotify:album:5abcdefghijklmnopqrstu", "name": "Old Shape"}}
-            ]},
-            "topResults": {"itemsV2": [
-                {"item": {"data": {"__typename": "Artist",
-                                   "uri": "spotify:artist:6abcdefghijklmnopqrstu",
-                                   "profile": {"name": "Old Shape Artist"}}}}
-            ]}
-        }}}"#;
-        let parsed = parse_search_desktop_payload(body.as_bytes()).unwrap();
-        assert_eq!(parsed.albumsV2.items.len(), 1);
-        assert_eq!(
-            album_ref_from_hit(&parsed.albumsV2.items[0].data).name,
-            "Old Shape"
-        );
-        let top = search_top_ref("old shape artist", &parsed.topResultsV2)
-            .expect("the pre-V2 top-result section still ranks");
-        assert!(matches!(
-            top,
-            spotifine_common::protocol::SearchTopRef::Artist(_)
-        ));
-    }
-
-    #[test]
-    fn songwriter_title_normalization_is_unicode_whitespace_and_case_aware() {
-        assert_eq!(
-            normalize_playlist_title(" \u{2003}Written\u{00a0}BY  BÉYONCÉ\u{202f} "),
-            "written by béyoncé"
-        );
-        assert_eq!(
-            songwriter_playlist_title("  BÉYONCÉ  ").as_deref(),
-            Some("Written by BÉYONCÉ")
-        );
-    }
-
-    #[test]
-    fn songwriter_candidates_fail_closed_on_owner_uri_and_ambiguity() {
-        let reference = |uri: &str, name: &str, owner_id: &str| PlaylistRef {
-            id: String::new(),
-            uri: uri.to_owned(),
-            name: name.to_owned(),
-            revision: None,
-            description: None,
-            owner_id: owner_id.to_owned(),
-            owner_name: String::new(),
-            cover_url: None,
-            cover_urls: Vec::new(),
-            track_count: None,
+        let cover = |pic: Option<&str>, urls: &[&str]| {
+            rootlist_cover(&RootlistAttributesJson {
+                name: None,
+                picture: pic.map(str::to_owned),
+                picture_size: urls.iter().map(|u| UrlJson { url: Some((*u).to_owned()) }).collect(),
+            })
         };
-        let official = reference(
-            "spotify:user:spotify:playlist:0123456789ABCDEFGHIJKL",
-            " Written\u{00a0}by  BEYONCÉ ",
-            "spotify",
-        );
-        let selected = official_songwriter_candidate(&[official.clone()], "Beyoncé")
-            .unwrap()
-            .expect("the exact official candidate");
-        assert_eq!(selected.id, "0123456789ABCDEFGHIJKL");
-        assert_eq!(
-            selected.uri,
-            "spotify:user:spotify:playlist:0123456789ABCDEFGHIJKL"
-        );
-
-        // Duplicate search rows for one playlist are one candidate, not an
-        // ambiguity.
-        let deduped =
-            official_songwriter_candidate(&[official.clone(), official.clone()], "Beyoncé")
-                .unwrap()
-                .expect("duplicate ids are deduplicated");
-        assert_eq!(deduped.id, selected.id);
-
-        let wrong_owner = reference(
-            "spotify:user:alice:playlist:0123456789ABCDEFGHIJKL",
-            "Written by Beyoncé",
-            "alice",
-        );
-        let malformed = reference(
-            "https://open.spotify.com/playlist/not-a-uri",
-            "Written by Beyoncé",
-            "spotify",
-        );
-        let wrong_kind = reference(
-            "spotify:album:0123456789ABCDEFGHIJKL",
-            "Written by Beyoncé",
-            "spotify",
-        );
-        assert!(
-            official_songwriter_candidate(&[wrong_owner, malformed, wrong_kind], "Beyoncé")
-                .unwrap()
-                .is_none(),
-            "owner, malformed URI, and non-playlist rows are rejected before metadata"
-        );
-
-        let second = reference(
-            "spotify:user:spotify:playlist:1123456789ABCDEFGHIJKL",
-            "Written by Beyoncé",
-            "spotify",
-        );
-        let error = official_songwriter_candidate(&[official, second], "Beyoncé").unwrap_err();
-        assert!(error.contains("ambiguous"));
-
-        assert_eq!(
-            official_playlist_owner(
-                &SpotifyUri::from_uri("spotify:user:spotify:playlist:0123456789ABCDEFGHIJKL")
-                    .unwrap()
-            ),
-            Some("spotify")
-        );
-        assert!(
-            official_playlist_owner(
-                &SpotifyUri::from_uri("spotify:user:alice:playlist:0123456789ABCDEFGHIJKL")
-                    .unwrap()
-            )
-            .is_none()
-        );
-        assert!(
-            SpotifyUri::from_uri("spotify:user:spotify:playlist:not-an-id").is_err(),
-            "malformed playlist ids never reach metadata verification"
-        );
+        let hex_cover = Some("https://i.scdn.co/image/11111111111111111111111111111111".to_owned());
+        assert_eq!(cover(Some("EREREREREREREREREREREQ=="), &["https://mosaic.scdn.co/640/abc"]), hex_cover);
+        assert_eq!(cover(Some("EREREREREREREREREREREQ"), &[]), hex_cover);
+        assert_eq!(cover(None, &["https://i.scdn.co/image/direct"]).as_deref(), Some("https://i.scdn.co/image/direct"));
+        assert_eq!(cover(Some("!!!not-base64!!!"), &["https://mosaic.scdn.co/640/abc"]).as_deref(), Some("https://mosaic.scdn.co/640/abc"));
+        assert_eq!(cover(None, &[]), None);
     }
 
     #[test]
-    fn playlist_reorder_completeness_counts_local_unresolved_and_duplicate_slots() {
-        let a = SpotifyUri::from_uri("spotify:track:0123456789ABCDEFGHIJKL").unwrap();
-        let b = SpotifyUri::from_uri("spotify:track:1123456789ABCDEFGHIJKL").unwrap();
+    fn playlist_membership_and_reorder_completeness() {
+        let (a, b) = (track_uri_t("0123456789ABCDEFGHIJKL"), track_uri_t("1123456789ABCDEFGHIJKL"));
         let local = SpotifyUri::from_uri("spotify:local:artist:album:song:123").unwrap();
-        let resolved = vec![TrackRef { uri: uri_of(&a), ..TrackRef::default() },
-            TrackRef { uri: uri_of(&b), ..TrackRef::default() }];
+        let resolved = vec![
+            TrackRef { uri: uri_of(&a), ..TrackRef::default() },
+            TrackRef { uri: uri_of(&b), ..TrackRef::default() },
+        ];
         let items = vec![(a.clone(), Some(1)), (local, None), (b.clone(), Some(3))];
         let tracks = playlist_tracks_from_resolved(&items, resolved.clone());
-        assert_eq!(tracks.iter().map(|row| row.uri.as_str()).collect::<Vec<_>>(),
-            vec![uri_of(&a), uri_of(&b)]);
-        assert!(!playlist_rows_complete(3, items.len(), tracks.len()),
-            "an omitted local file shifts all later displayed indices");
+        assert_eq!(tracks.iter().map(|r| r.uri.as_str()).collect::<Vec<_>>(), [uri_of(&a), uri_of(&b)]);
+        assert!(!playlist_rows_complete(3, items.len(), tracks.len()));
 
         let unresolved = vec![(a.clone(), None), (b.clone(), None)];
-        let tracks = playlist_tracks_from_resolved(&unresolved, resolved[..1].to_vec());
-        assert!(!playlist_rows_complete(2, unresolved.len(), tracks.len()),
-            "a supported URI omitted by metadata is equally unsafe");
+        assert!(!playlist_rows_complete(2, unresolved.len(), playlist_tracks_from_resolved(&unresolved, resolved[..1].to_vec()).len()));
 
         let duplicates = vec![(a.clone(), Some(1)), (b, Some(2)), (a, Some(3))];
-        let tracks = playlist_tracks_from_resolved(&duplicates, resolved);
-        assert_eq!(tracks.len(), 3);
-        assert_eq!(tracks[0].added_at, Some(1));
-        assert_eq!(tracks[2].added_at, Some(3));
-        assert!(playlist_rows_complete(3, duplicates.len(), tracks.len()));
-        assert!(!playlist_rows_complete(4, duplicates.len(), tracks.len()),
-            "a truncated source response cannot authorize positional edits");
+        let dup_tracks = playlist_tracks_from_resolved(&duplicates, resolved);
+        assert_eq!((dup_tracks.len(), dup_tracks[0].added_at, dup_tracks[2].added_at), (3, Some(1), Some(3)));
+        assert!(playlist_rows_complete(3, duplicates.len(), dup_tracks.len()));
+        assert!(!playlist_rows_complete(4, duplicates.len(), dup_tracks.len()));
         assert!(!playlist_rows_complete(-1, 0, 0));
-    }
 
-    #[test]
-    fn songwriter_track_limit_keeps_source_order_and_caps_at_ten() {
-        let ids = [
-            "2abcdefghijklmnopqrstu",
-            "3abcdefghijklmnopqrstu",
-            "4abcdefghijklmnopqrstu",
-            "5abcdefghijklmnopqrstu",
-            "6abcdefghijklmnopqrstu",
-            "7abcdefghijklmnopqrstu",
-            "0abcdefghijklmnopqrstu",
-            "0bcdefghijklmnopqrstuv",
-            "0cdefghijklmnopqrstuvw",
-            "0defghijklmnopqrstuvwx",
-            "0efghijklmnopqrstuvwxy",
-        ];
-        let items: Vec<(SpotifyUri, Option<i64>)> = ids
-            .iter()
-            .map(|id| {
-                (
-                    SpotifyUri::from_uri(&format!("spotify:track:{id}")).unwrap(),
-                    None,
-                )
-            })
-            .collect();
-        let resolved: Vec<TrackRef> = items
-            .iter()
-            .rev()
-            .enumerate()
-            .map(|(reverse_index, (uri, _))| TrackRef {
-                id: id_of(uri),
-                uri: uri_of(uri),
-                name: format!("Song {}", ids.len() - reverse_index - 1),
-                ..TrackRef::default()
-            })
-            .collect();
-        let limited = limited_playlist_items(&items, SONGWRITER_TRACK_LIMIT);
-        let tracks = playlist_tracks_from_resolved(&limited, resolved);
-        assert_eq!(tracks.len(), SONGWRITER_TRACK_LIMIT);
-        assert_eq!(
-            tracks
-                .iter()
-                .map(|track| track.name.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "Song 0", "Song 1", "Song 2", "Song 3", "Song 4", "Song 5", "Song 6", "Song 7",
-                "Song 8", "Song 9",
-            ]
-        );
-    }
-
-    #[test]
-    fn songwriter_cache_caches_negatives_expires_them_and_stays_bounded() {
-        let reference = PlaylistRef {
-            id: "0123456789ABCDEFGHIJKL".to_owned(),
-            uri: "spotify:user:spotify:playlist:0123456789ABCDEFGHIJKL".to_owned(),
-            name: "Written by Artist".to_owned(),
-            revision: None,
-            description: None,
-            owner_id: "spotify".to_owned(),
-            owner_name: "Spotify".to_owned(),
-            cover_url: None,
-            cover_urls: Vec::new(),
-            track_count: Some(1),
+        let page = |items: Vec<serde_json::Value>, length: usize, rev: &str| {
+            parse_playlist_membership_page(&serde_json::to_vec(&json!({
+                "revision": rev, "length": length, "contents": { "items": items }
+            })).unwrap())
+            .unwrap()
         };
-        let value = SongwriterPlaylist {
-            playlist: reference,
-            tracks: vec![TrackRef {
-                id: "2abcdefghijklmnopqrstu".to_owned(),
-                uri: "spotify:track:2abcdefghijklmnopqrstu".to_owned(),
-                name: "Song".to_owned(),
-                ..TrackRef::default()
-            }],
-        };
-        let now = Instant::now();
-        let mut cache = SongwriterPlaylistCache::default();
-        cache.insert("positive".to_owned(), Some(value.clone()), now);
-        assert_eq!(
-            cache
-                .get("positive", now)
-                .and_then(|entry| entry)
-                .map(|entry| entry.tracks.len()),
-            Some(1)
-        );
-        assert!(
-            cache
-                .get("positive", now + Duration::from_millis(1))
-                .is_some(),
-            "a fresh success answers from the cache"
-        );
-        assert!(
-            cache
-                .get("positive", now + SONGWRITER_PLAYLIST_SUCCESS_TTL)
-                .is_none(),
-            "successes expire on the overview schedule"
-        );
-        cache.insert("negative".to_owned(), None, now);
-        assert!(
-            cache
-                .get(
-                    "negative",
-                    now + SONGWRITER_PLAYLIST_FAILURE_TTL - Duration::from_millis(1)
-                )
-                .is_some_and(|entry| entry.is_none()),
-            "a miss is cached as a negative result"
-        );
-        assert!(
-            cache
-                .get("negative", now + SONGWRITER_PLAYLIST_FAILURE_TTL)
-                .is_none(),
-            "misses share the overview failure lifetime"
-        );
-
-        let mut bounded = SongwriterPlaylistCache::default();
-        for index in 0..SONGWRITER_PLAYLIST_CACHE_CAPACITY {
-            bounded.insert(
-                format!("artist-{index}"),
-                None,
-                now + Duration::from_millis(index as u64),
-            );
-        }
-        bounded.insert(
-            "artist-new".to_owned(),
-            None,
-            now + Duration::from_millis(SONGWRITER_PLAYLIST_CACHE_CAPACITY as u64),
-        );
-        assert_eq!(bounded.entries.len(), SONGWRITER_PLAYLIST_CACHE_CAPACITY);
-        assert!(!bounded.entries.contains_key("artist-0"));
-        assert!(bounded.entries.contains_key("artist-new"));
-    }
-
-    /// The shared bounded-growth rule must never evict on refresh, and must
-    /// always sacrifice the stalest resident rather than an arbitrary one.
-    #[test]
-    fn eviction_rule_never_touches_a_refresh_and_drops_the_stalest_fresh_key() {
-        let now = Instant::now();
-        let mut entries: HashMap<String, Instant> = HashMap::new();
-        for index in 0..3usize {
-            entries.insert(index.to_string(), now + Duration::from_secs(index as u64));
-        }
-
-        evict_oldest_for_fresh_key(&mut entries, 3, 1, false, |stamp| *stamp);
-        assert_eq!(
-            entries.len(),
-            3,
-            "refreshing an existing key evicts nothing"
-        );
-
-        evict_oldest_for_fresh_key(&mut entries, 3, 1, true, |stamp| *stamp);
-        assert_eq!(entries.len(), 2);
-        assert!(!entries.contains_key("0"), "the stalest resident made room");
-        assert!(entries.contains_key("2"), "the freshest resident survived");
-    }
-
-    /// A batch is still the same stalest-first rule, taken for more than one
-    /// entry: it makes room for exactly as many as it was asked for, and the
-    /// survivors are the freshest ones. A batch larger than the map is clamped
-    /// rather than overshooting.
-    #[test]
-    fn a_batched_eviction_makes_room_from_the_stale_end() {
-        let now = Instant::now();
-        let capacity = 64;
-        let batch = 8;
-        let mut entries: HashMap<String, Instant> = HashMap::new();
-        for index in 0..capacity {
-            entries.insert(index.to_string(), now + Duration::from_secs(index as u64));
-        }
-
-        evict_oldest_for_fresh_key(&mut entries, capacity, batch, true, |stamp| *stamp);
-
-        assert_eq!(entries.len(), capacity - batch);
-        for index in 0..capacity {
-            assert_eq!(
-                entries.contains_key(&index.to_string()),
-                index >= batch,
-                "entry {index} survived the wrong side of the batch"
-            );
-        }
-
-        let mut small: HashMap<String, Instant> = HashMap::new();
-        small.insert("only".to_owned(), now);
-        evict_oldest_for_fresh_key(&mut small, 1, FILE_IDS_EVICTION_BATCH, true, |stamp| *stamp);
-        assert!(small.is_empty());
-    }
-
-    #[test]
-    fn track_credits_group_the_flat_contributor_list() {
-        // Shaped after the official client's own consumption of
-        // `queryTrackCreditsGroupedModal`: one flat list, one role per entry,
-        // grouped and deduped on this side.
-        let body = r#"{
-            "data": {
-                "trackUnion": {
-                    "__typename": "Track",
-                    "name": "Cruel Summer",
-                    "creditsTrait": {
-                        "contributors": {"items": [
-                            {"name": "Taylor Swift", "role": "main artist", "uri": "spotify:artist:06HL4z0CvFAxyc27GXpf02", "roleGroup": {"name": "Performers"}},
-                            {"name": "Annie Clark", "role": "composer", "uri": "spotify:artist:2XecPkCBJp99480lrtKlIp", "roleGroup": {"name": "Writers"}},
-                            {"name": "Annie Clark", "role": "lyricist", "uri": "spotify:artist:2XecPkCBJp99480lrtKlIp", "url": "https://artists.spotify.com/songwriter/1pTJCipDqvUaFmILQLnMsC", "roleGroup": {"name": "Writers"}},
-                            {"name": "Annie Clark", "role": "composer", "uri": "spotify:artist:06HL4z0CvFAxyc27GXpf02", "roleGroup": {"name": "Writers"}},
-                            {"name": "Uncredited Ghost", "role": "composer", "roleGroup": {"name": "Writers"}},
-                            {"name": "Linked By Reference", "role": "producer", "reference": {"url": "https://example.invalid/ref"}, "roleGroup": {"name": "Producers"}},
-                            {"name": "Ungrouped Person", "role": "engineer"},
-                            {"role": "nameless", "roleGroup": {"name": "Writers"}}
-                        ]},
-                        "sources": {"items": [{"name": "Republic Records"}, {"name": "Big Machine"}]}
-                    }
-                }
-            }
-        }"#;
-        let parsed: CreditsQueryJson = serde_json::from_str(body).unwrap();
-        let credits = track_credits_from_query(&parsed, "spotify:track:1BxfuPKGuaTgP7aM0Bbdwr");
-
-        assert_eq!(credits.track_uri, "spotify:track:1BxfuPKGuaTgP7aM0Bbdwr");
-        assert_eq!(credits.track_name, "Cruel Summer");
-        // Sources is a list here, unlike the single value the retired v0 view
-        // returned.
-        assert_eq!(credits.source, "Republic Records, Big Machine");
-
-        // Groups appear in first-seen order, and a contributor with no
-        // roleGroup still has to land somewhere.
-        let titles: Vec<&str> = credits.roles.iter().map(|r| r.title.as_str()).collect();
-        assert_eq!(titles, vec!["Performers", "Writers", "Producers", "Other"]);
-
-        let writers = &credits.roles[1];
-        // The two Annie Clark entries are one person with two roles, not two
-        // rows -- this merging is the whole reason the flat list is grouped
-        // here rather than rendered as it arrives.
-        assert_eq!(writers.artists[0].name, "Annie Clark");
-        assert_eq!(writers.artists[0].subroles, vec!["composer", "lyricist"]);
-        assert_eq!(writers.artists[0].id, "2XecPkCBJp99480lrtKlIp");
-        assert_eq!(
-            writers.artists[0].url, "https://artists.spotify.com/songwriter/1pTJCipDqvUaFmILQLnMsC",
-            "the songwriter link is taken verbatim from the service, never built"
-        );
-
-        // No name is nothing to render.
-        assert_eq!(writers.artists.len(), 3);
-        assert_eq!(writers.artists[1].name, "Annie Clark");
-        assert_eq!(writers.artists[1].id, "06HL4z0CvFAxyc27GXpf02");
-        assert_eq!(writers.artists[2].name, "Uncredited Ghost");
-        assert_eq!(
-            writers.artists[2].url, "",
-            "no link when the service sends none"
-        );
-        assert_eq!(writers.artists[2].id, "");
-
-        // `reference.url` is the documented fallback for the external link.
-        assert_eq!(
-            credits.roles[2].artists[0].url,
-            "https://example.invalid/ref"
-        );
-    }
-
-    #[test]
-    fn credit_ids_are_only_taken_from_valid_artist_uris() {
-        // The id is used for nothing but diagnostics now -- links come from the
-        // service's own `url` -- but a malformed URI must still never turn into
-        // path data.
-        assert_eq!(
-            credit_artist_id("spotify:artist:2XecPkCBJp99480lrtKlIp"),
-            "2XecPkCBJp99480lrtKlIp"
-        );
-        assert_eq!(
-            credit_artist_id("spotify:songwriter:1pTJCipDqvUaFmILQLnMsC"),
-            "",
-            "a songwriter uri is not an artist id"
-        );
-        assert_eq!(credit_artist_id("spotify:artist:x"), "");
-        assert_eq!(credit_artist_id("spotify:artist:bad/id"), "");
-    }
-
-    /// `pinnedItem.itemV2` is a union, and the parser used to keep only its
-    /// Playlist arm. Each kind has to survive to the browse payload with its
-    /// tag intact, because the card that renders it plays a track and opens
-    /// everything else.
-    #[test]
-    fn artist_pick_maps_every_pinned_item_kind_and_drops_unknown_ones() {
-        let pinned = |comment: &str, item: &str| {
-            let body = format!(
-                r#"{{"data": {{"artistUnion": {{"profile": {{"pinnedItem": {{
-                    "comment": {comment}, "itemV2": {{"data": {item}}}
-                }}}}}}}}}}"#
-            );
-            parse_artist_overview_payload(body.as_bytes())
-                .unwrap()
-                .overview
-                .artist_pick
-        };
-
-        let track = pinned(
-            r#""  On repeat all summer.  ""#,
-            r#"{
-                "__typename": "Track",
-                "uri": "spotify:track:5aAx2yzptFyBCsvcXQqvcc",
-                "name": "Salt Flats",
-                "artists": {"items": [{"uri": "spotify:artist:1a2b3c4d5e6f7g8h9i0jkl", "profile": {"name": "Mora Vex"}}]},
-                "albumOfTrack": {"uri": "spotify:album:0abcdefghijklmnopqrstu", "name": "Salt Flats", "coverArt": {"sources": [{"url": "cover", "width": 640}]}},
-                "duration": {"totalMilliseconds": 214000}
-            }"#,
-        )
-        .expect("a pinned track is an Artist Pick");
-        // Trimmed, and kept: the comment is what makes a pick a pick.
-        assert_eq!(track.comment.as_deref(), Some("On repeat all summer."));
-        match track.item {
-            ArtistPickItem::Track(track) => {
-                assert_eq!(track.name, "Salt Flats");
-                assert_eq!(track.artist_names, vec!["Mora Vex".to_owned()]);
-                assert_eq!(track.duration_ms, 214_000);
-                assert_eq!(track.cover_url, "cover");
-            }
-            other => panic!("expected a track, got {other:?}"),
-        }
-
-        let album = pinned(
-            "null",
-            r#"{
-                "__typename": "Album",
-                "uri": "spotify:album:0abcdefghijklmnopqrstu",
-                "name": "Low Country",
-                "artists": {"items": [{"uri": "spotify:artist:1a2b3c4d5e6f7g8h9i0jkl", "profile": {"name": "Mora Vex"}}]},
-                "coverArt": {"sources": [{"url": "sleeve", "width": 640}]},
-                "date": {"year": 2024}
-            }"#,
-        )
-        .expect("a pinned album is an Artist Pick");
-        assert!(album.comment.is_none(), "an absent comment stays absent");
-        match album.item {
-            ArtistPickItem::Album(album) => {
-                assert_eq!(album.name, "Low Country");
-                assert_eq!(album.year, Some(2024));
-            }
-            other => panic!("expected an album, got {other:?}"),
-        }
-
-        let playlist = pinned(
-            r#""""#,
-            r#"{
-                "__typename": "Playlist",
-                "uri": "spotify:playlist:0abcdefghijklmnopqrstu",
-                "name": "Late Shift",
-                "ownerV2": {"data": {"name": "Mora Vex", "uri": "spotify:user:moravex"}},
-                "images": {"items": [{"sources": [{"url": "tile", "width": 640}]}]},
-                "content": {"totalCount": 46}
-            }"#,
-        )
-        .expect("a pinned playlist is still an Artist Pick");
-        assert!(
-            playlist.comment.is_none(),
-            "an empty comment is not a comment"
-        );
-        match playlist.item {
-            ArtistPickItem::Playlist(playlist) => {
-                assert_eq!(playlist.name, "Late Shift");
-                assert_eq!(playlist.track_count, Some(46));
-            }
-            other => panic!("expected a playlist, got {other:?}"),
-        }
-
-        // A kind this build has never heard of is not a card with no name in
-        // it, and neither is a well-formed one with nothing to open.
-        assert!(
-            pinned(
-                "null",
-                r#"{"__typename": "PreRelease", "uri": "spotify:prerelease:x"}"#
-            )
-            .is_none()
-        );
-        assert!(pinned("null", r#"{"__typename": "Track", "name": "No id here"}"#).is_none());
-        assert!(pinned("null", "null").is_none());
-    }
-
-    #[test]
-    fn playcount_queries_match_the_official_persisted_documents() {
-        let album: serde_json::Value =
-            serde_json::from_str(&album_tracks_body("spotify:album:abc", 300, 17)).unwrap();
-        assert_eq!(album["operationName"], "queryAlbumTracks");
-        assert_eq!(
-            album["extensions"]["persistedQuery"]["sha256Hash"],
-            ALBUM_TRACKS_QUERY_HASH
-        );
-        assert_eq!(album["variables"]["uri"], "spotify:album:abc");
-        assert_eq!(album["variables"]["offset"], 300);
-        assert_eq!(album["variables"]["limit"], 17);
-
-        let track: serde_json::Value =
-            serde_json::from_str(&get_track_body("spotify:track:def")).unwrap();
-        assert_eq!(track["operationName"], "getTrack");
-        assert_eq!(
-            track["extensions"]["persistedQuery"]["sha256Hash"],
-            GET_TRACK_QUERY_HASH
-        );
-        assert_eq!(track["variables"]["uri"], "spotify:track:def");
-        assert_eq!(track["variables"]["includeVideoAssociationItems"], false);
-    }
-
-    #[test]
-    fn album_playcounts_accept_strings_numbers_and_missing_values() {
-        let body = r#"{
-            "data": {"albumUnion": {"tracksV2": {"items": [
-                {"track": {"uri": "spotify:track:one", "playcount": "1234567"}},
-                {"track": {"uri": "spotify:track:two", "playcount": 42}},
-                {"track": {"uri": "spotify:track:zero", "playcount": "0"}},
-                {"track": {"uri": "spotify:track:missing"}},
-                {"track": null}
-            ]}}}
-        }"#;
-        let parsed: AlbumCountsResponse = serde_json::from_str(body).unwrap();
-        let mut counts = HashMap::new();
-        collect_playcount_items(
-            parsed
-                .data
-                .as_ref()
-                .and_then(|data| data.albumUnion.as_ref())
-                .and_then(|album| album.tracksV2.as_ref())
-                .unwrap(),
-            &mut counts,
-        );
-        assert_eq!(counts.get("spotify:track:one"), Some(&1_234_567));
-        assert_eq!(counts.get("spotify:track:two"), Some(&42));
-        assert!(!counts.contains_key("spotify:track:zero"));
-        assert!(!counts.contains_key("spotify:track:missing"));
-    }
-
-    #[test]
-    fn artist_overview_parser_maps_sparse_facts_in_server_order() {
-        let body = br#"{
-            "data": {"artistUnion": {
-                "profile": {"biography": {"text": "  A real biography.\nSecond paragraph.  "}},
-                "visuals": {
-                    "avatarImage": {"sources": [
-                        {"url": "header-small", "width": 320, "height": 320},
-                        {"url": "header-large", "width": 1200, "height": 1200}
-                    ]},
-                    "gallery": {"items": [
-                        {"sources": [
-                            {"url": "bio-small", "width": 400, "height": 268},
-                            {"url": "bio-large", "width": 1600, "height": 1072}
-                        ]},
-                        {"sources": [{"url": "bio-second", "width": 1800}]}
-                    ]}
-                },
-                "stats": {
-                    "followers": 1200,
-                    "monthlyListeners": "3400",
-                    "worldRank": 42,
-                    "topCities": {"items": [
-                        {"city": "London", "country": "GB", "region": "England", "numberOfListeners": 900},
-                        {"city": "Sparse City", "country": null, "numberOfListeners": null},
-                        {"city": null, "numberOfListeners": 1}
-                    ]}
-                },
-                "discography": {
-                    "topTracks": {"items": [
-                        {"track": {"uri": "spotify:track:first", "playcount": "99"}},
-                        {"track": null},
-                        {"track": {"uri": "spotify:track:zero", "playcount": 0}}
-                    ]},
-                    "popularReleasesAlbums": {"items": [
-                        {"uri": "spotify:album:first", "name": "Album One",
-                         "date": {"year": 2024},
-                         "coverArt": {"sources": [{"url": "small", "width": 64}, {"url": "cover-one", "width": 300}]},
-                         "artists": {"items": [{"uri": "spotify:artist:owner", "profile": {"name": "Owner"}}]}},
-                        {"uri": "spotify:album:second", "name": "Album Two"}
-                    ]},
-                    "popularReleasesSingles": {"items": [
-                        {"uri": "spotify:album:single", "name": "Single One"}
-                    ]},
-                    "popularReleasesCompilations": null
-                },
-                "relatedContent": {"relatedArtists": {"items": [
-                    {"uri": "spotify:artist:related", "profile": {"name": "Related"},
-                     "visuals": {"avatarImage": {"sources": [
-                         {"url": "related-large", "width": 640},
-                         {"url": "related-right", "width": 320}
-                     ]}}},
-                    {"uri": null, "profile": {"name": "Not a card"}}
-                ]}}
-            }}
-        }"#;
-
-        let parsed = parse_artist_overview_payload(body).unwrap();
-        assert_eq!(
-            parsed.overview.biography.as_deref(),
-            Some("A real biography.\nSecond paragraph.")
-        );
-        assert_eq!(
-            parsed.overview.header_image_url.as_deref(),
-            Some("header-large")
-        );
-        // Both gallery entries, each at its own largest source: the About
-        // section pages through them, so dropping everything after the first
-        // would make the rest of an artist's pictures unreachable. The second
-        // entry is the degraded case — a source with a width and no height —
-        // and it must survive as a picture with an unknown shape rather than
-        // be dropped or given an invented one.
-        assert_eq!(
-            parsed.overview.biography_images,
-            vec![
-                ArtistImage {
-                    url: "bio-large".to_owned(),
-                    width: Some(1600),
-                    height: Some(1072),
-                },
-                ArtistImage {
-                    url: "bio-second".to_owned(),
-                    width: Some(1800),
-                    height: None,
-                },
-            ]
-        );
-        assert_eq!(parsed.overview.followers, Some(1200));
-        assert_eq!(parsed.overview.monthly_listeners, Some(3400));
-        assert_eq!(parsed.overview.world_rank, Some(42));
-        assert_eq!(parsed.overview.top_cities.len(), 2);
-        assert_eq!(parsed.overview.top_cities[1].country, "");
-        assert_eq!(parsed.overview.top_cities[1].listeners, None);
-        assert_eq!(
-            parsed
-                .overview
-                .popular_releases
-                .iter()
-                .map(|release| release.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["Album One", "Album Two", "Single One"],
-            "server order is preserved; the client never sorts popular releases"
-        );
-        assert_eq!(
-            parsed.overview.popular_releases[0].cover_url.as_deref(),
-            Some("cover-one")
-        );
-        assert_eq!(parsed.overview.related_artists.len(), 1);
-        assert_eq!(
-            parsed.overview.related_artists[0].portrait_url.as_deref(),
-            Some("related-right")
-        );
-        assert_eq!(parsed.top_playcounts.get("spotify:track:first"), Some(&99));
-        assert!(!parsed.top_playcounts.contains_key("spotify:track:zero"));
-    }
-
-    #[test]
-    fn gallery_images_degrade_to_an_unmeasured_picture_rather_than_a_measured_lie() {
-        // The persisted document is not ours and its `ImageSource` shape can
-        // rotate. When it does, the About frame has to fall back to a neutral
-        // shape — which it can only do if an unmeasured picture is reported as
-        // unmeasured. Zero is the trap: it deserializes happily and would be
-        // read downstream as a real 0-by-0 photograph.
-        let body = br#"{
-            "data": {"artistUnion": {"visuals": {"gallery": {"items": [
-                {"sources": [{"url": "no-dimensions"}]},
-                {"sources": [{"url": "zeroed", "width": 0, "height": 0}]},
-                {"sources": [{"url": "portrait", "width": 640, "height": 960}]}
-            ]}}}}
-        }"#;
-
-        let parsed = parse_artist_overview_payload(body).unwrap();
-        assert_eq!(
-            parsed.overview.biography_images,
-            vec![
-                ArtistImage {
-                    url: "no-dimensions".to_owned(),
-                    width: None,
-                    height: None,
-                },
-                ArtistImage {
-                    url: "zeroed".to_owned(),
-                    width: None,
-                    height: None,
-                },
-                ArtistImage {
-                    url: "portrait".to_owned(),
-                    width: Some(640),
-                    height: Some(960),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn artist_overview_rotation_rejects_bad_hash_payload_then_accepts_sparse_artist() {
-        let mut last_error = String::new();
-        assert!(
-            accept_artist_overview_attempt(
-                &mut last_error,
-                Ok(br#"{"errors":[{"message":"PersistedQueryNotFound"}]}"#.to_vec()),
-            )
-            .is_none()
-        );
-        assert!(last_error.contains("rejected"));
-
-        let accepted = accept_artist_overview_attempt(
-            &mut last_error,
-            Ok(br#"{"data":{"artistUnion":{"profile":null,"stats":null,"discography":{"popularReleasesAlbums":{"items":[{"uri":"spotify:album:sparse","name":null,"coverArt":{"sources":null},"artists":{"items":null}}]}}}}}"#.to_vec()),
-        )
-        .expect("a present sparse artist is a successful fallback");
-        assert!(accepted.overview.biography.is_none());
-        assert!(accepted.overview.popular_releases.is_empty());
-        assert!(accepted.top_playcounts.is_empty());
-    }
-
-    #[test]
-    fn artist_overview_hashes_keep_their_verified_variable_shapes() {
-        assert_eq!(
-            ARTIST_OVERVIEW_SCHEMAS[0].hash,
-            "1ac33ddab5d39a3a9c27802774e6d78b9405cc188c6f75aed007df2a32737c72"
-        );
-        let bodies: Vec<serde_json::Value> = ARTIST_OVERVIEW_SCHEMAS
-            .iter()
-            .map(|schema| {
-                serde_json::from_str(&artist_overview_body("spotify:artist:id", *schema)).unwrap()
-            })
-            .collect();
-        for (body, schema) in bodies.iter().zip(ARTIST_OVERVIEW_SCHEMAS) {
-            assert_eq!(body["operationName"], "queryArtistOverview");
-            assert_eq!(
-                body["extensions"]["persistedQuery"]["sha256Hash"],
-                schema.hash
-            );
-            assert_eq!(body["variables"]["uri"], "spotify:artist:id");
-        }
-        assert_eq!(bodies[0]["variables"]["locale"], "");
-        assert!(bodies[0]["variables"].get("preReleaseV2").is_none());
-        assert_eq!(bodies[1]["variables"]["locale"], "");
-        assert_eq!(bodies[1]["variables"]["preReleaseV2"], false);
-        assert!(bodies[2]["variables"].get("locale").is_none());
-        assert_eq!(bodies[2]["variables"]["preReleaseV2"], false);
-        assert_eq!(
-            bodies[3]["variables"].as_object().unwrap().len(),
-            1,
-            "the oldest document declared only uri"
-        );
-    }
-
-    #[test]
-    fn artist_overview_cache_models_positive_negative_expiry_and_capacity() {
-        let now = Instant::now();
-        let key = ArtistOverviewCacheKey {
-            artist_id: "artist".to_owned(),
-            schema_hash: ARTIST_OVERVIEW_SCHEMAS[0].hash,
-        };
-        let mut cache = ArtistOverviewCache::default();
-        let mut query = ArtistOverviewQuery::default();
-        query.overview.biography = Some("Cached".to_owned());
-        cache.insert(key.clone(), Some(query), now);
-        assert_eq!(
-            cache
-                .get(&key, now + Duration::from_secs(60))
-                .unwrap()
-                .unwrap()
-                .overview
-                .biography
-                .as_deref(),
-            Some("Cached")
-        );
-        assert!(cache.get(&key, now + ARTIST_OVERVIEW_SUCCESS_TTL).is_none());
-
-        cache.insert(key.clone(), None, now);
-        assert!(
-            cache
-                .get(&key, now + Duration::from_secs(1))
-                .is_some_and(|value| value.is_none()),
-            "a failed rotation is a cache hit too"
-        );
-        assert!(cache.get(&key, now + ARTIST_OVERVIEW_FAILURE_TTL).is_none());
-
-        let mut bounded = ArtistOverviewCache::default();
-        let first_key = ArtistOverviewCacheKey {
-            artist_id: "artist-0".to_owned(),
-            schema_hash: ARTIST_OVERVIEW_SCHEMAS[0].hash,
-        };
-        for index in 0..ARTIST_OVERVIEW_CACHE_CAPACITY {
-            bounded.insert(
-                ArtistOverviewCacheKey {
-                    artist_id: format!("artist-{index}"),
-                    schema_hash: ARTIST_OVERVIEW_SCHEMAS[0].hash,
-                },
-                None,
-                now + Duration::from_millis(index as u64),
-            );
-        }
-        assert_eq!(bounded.entries.len(), ARTIST_OVERVIEW_CACHE_CAPACITY);
-        let newest_key = ArtistOverviewCacheKey {
-            artist_id: "artist-new".to_owned(),
-            schema_hash: ARTIST_OVERVIEW_SCHEMAS[0].hash,
-        };
-        bounded.insert(
-            newest_key.clone(),
-            None,
-            now + Duration::from_millis(ARTIST_OVERVIEW_CACHE_CAPACITY as u64),
-        );
-        assert_eq!(bounded.entries.len(), ARTIST_OVERVIEW_CACHE_CAPACITY);
-        assert!(!bounded.entries.contains_key(&first_key));
-        assert!(bounded.entries.contains_key(&newest_key));
-    }
-
-    #[test]
-    fn metadata4_keeps_the_artist_page_useful_when_every_overview_hash_fails() {
-        let mut artist = test_artist("0123456789ABCDEFGHIJKL", "Artist");
-        artist.popularity = 73;
-        artist.portrait_group = Images(vec![
-            image(ImageSize::SMALL, 0xa1),
-            image(ImageSize::LARGE, 0xa2),
-        ]);
-        artist.biographies.0.push(Biography {
-            text: "Metadata biography".to_owned(),
-            portraits: Images(vec![
-                image(ImageSize::SMALL, 0xb1),
-                image(ImageSize::LARGE, 0xb2),
-            ]),
-            portrait_group: Vec::new(),
-        });
-        let mut related = test_artist("1123456789ABCDEFGHIJKL", "Related");
-        related.portrait_group = Images(vec![image(ImageSize::DEFAULT, 0xef)]);
-        artist.related = Artists(vec![related]);
-
-        let overview = merge_artist_overview(&artist, None, None).unwrap();
-        assert_eq!(overview.biography.as_deref(), Some("Metadata biography"));
-        assert_eq!(overview.popularity, Some(73));
-        assert_eq!(overview.related_artists.len(), 1);
-        assert_eq!(
-            overview.header_image_url.as_deref(),
-            Some(format!("{COVER_BASE}{}", "a2".repeat(20))).as_deref()
-        );
-        assert_eq!(
-            overview.biography_images,
-            vec![ArtistImage {
-                url: format!("{COVER_BASE}{}", "b2".repeat(20)),
-                width: Some(300),
-                height: Some(300),
-            }]
-        );
-        assert!(overview.followers.is_none());
-        assert!(overview.popular_releases.is_empty());
-    }
-
-    #[test]
-    fn get_track_supplies_the_artist_popular_counts_in_one_response() {
-        let body = r#"{
-            "data": {"trackUnion": {
-                "uri": "spotify:track:seed",
-                "playcount": "999",
-                "firstArtist": {"items": [{"discography": {"topTracks": {"items": [
-                    {"track": {"uri": "spotify:track:seed", "playcount": "999"}},
-                    {"track": {"uri": "spotify:track:other", "playcount": "123"}}
-                ]}}}]}
-            }}
-        }"#;
-        let parsed: GetTrackCountsResponse = serde_json::from_str(body).unwrap();
-        let mut counts = HashMap::new();
-        let track = parsed
-            .data
-            .as_ref()
-            .and_then(|data| data.trackUnion.as_ref())
-            .unwrap();
-        counts.insert(
-            track.uri.clone().unwrap(),
-            playcount_value(track.playcount.as_ref()).unwrap(),
-        );
-        collect_playcount_items(
-            track
-                .firstArtist
-                .as_ref()
-                .and_then(|artist| artist.items.as_deref())
-                .and_then(|items| items[0].discography.as_ref())
-                .and_then(|discography| discography.topTracks.as_ref())
-                .unwrap(),
-            &mut counts,
-        );
-
-        let mut tracks = vec![
-            TrackRef {
-                uri: "spotify:track:seed".to_owned(),
-                ..TrackRef::default()
-            },
-            TrackRef {
-                uri: "spotify:track:other".to_owned(),
-                ..TrackRef::default()
-            },
-        ];
-        apply_playcounts(&mut tracks, &counts);
-        assert_eq!(tracks[0].play_count, Some(999));
-        assert_eq!(tracks[1].play_count, Some(123));
-    }
-
-    #[test]
-    fn playcount_json_tolerates_null_unavailable_entities() {
-        for body in [
-            r#"{"data": null}"#,
-            r#"{"data": {"albumUnion": null}}"#,
-            r#"{"data": {"albumUnion": {"tracksV2": null}}}"#,
-            r#"{"data": {"albumUnion": {"tracksV2": {"items": null}}}}"#,
-        ] {
-            let parsed: AlbumCountsResponse = serde_json::from_str(body).unwrap();
-            let items = parsed
-                .data
-                .as_ref()
-                .and_then(|data| data.albumUnion.as_ref())
-                .and_then(|album| album.tracksV2.as_ref());
-            let mut counts = HashMap::new();
-            if let Some(items) = items {
-                collect_playcount_items(items, &mut counts);
-            }
-            assert!(counts.is_empty());
-        }
-
-        let parsed: GetTrackCountsResponse =
-            serde_json::from_str(r#"{"data": {"trackUnion": {"firstArtist": null}}}"#).unwrap();
-        assert!(
-            parsed
-                .data
-                .as_ref()
-                .and_then(|data| data.trackUnion.as_ref())
-                .and_then(|track| track.firstArtist.as_ref())
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn artist_release_selection_is_explicit_and_validated() {
-        assert_eq!(
-            selected_release_group_indices(&[]).unwrap(),
-            vec![0, 1, 2, 3]
-        );
-        assert_eq!(
-            selected_release_group_indices(&["singles".into(), "albums".into()]).unwrap(),
-            vec![1, 0]
-        );
-        assert!(selected_release_group_indices(&["podcasts".into()]).is_err());
-    }
-
-    #[test]
-    fn initial_artist_releases_round_robin_preserves_each_group_order() {
-        let album_uri = |id: &str| SpotifyUri::from_uri(&format!("spotify:album:{id}")).unwrap();
-        let groups = [
-            vec![
-                album_uri("0abcdefghijklmnopqrst0"),
-                album_uri("0abcdefghijklmnopqrst1"),
-                album_uri("0abcdefghijklmnopqrst2"),
-            ],
-            vec![
-                album_uri("0abcdefghijklmnopqrst3"),
-                album_uri("0abcdefghijklmnopqrst4"),
-                album_uri("0abcdefghijklmnopqrst5"),
-            ],
-            vec![
-                album_uri("0abcdefghijklmnopqrst6"),
-                album_uri("0abcdefghijklmnopqrst7"),
-                album_uri("0abcdefghijklmnopqrst8"),
-            ],
-            vec![
-                album_uri("0abcdefghijklmnopqrst9"),
-                album_uri("0abcdefghijklmnopqrstA"),
-                album_uri("0abcdefghijklmnopqrstB"),
-            ],
-        ];
-
-        let page = balanced_artist_release_page(&groups, INITIAL_ARTIST_RELEASES);
-        assert_eq!(page.len(), INITIAL_ARTIST_RELEASES);
-        assert_eq!(
-            page.iter().map(|(_, uri)| id_of(uri)).collect::<Vec<_>>(),
-            vec![
-                "0abcdefghijklmnopqrst0",
-                "0abcdefghijklmnopqrst3",
-                "0abcdefghijklmnopqrst6",
-                "0abcdefghijklmnopqrst9",
-                "0abcdefghijklmnopqrst1",
-                "0abcdefghijklmnopqrst4",
-                "0abcdefghijklmnopqrst7",
-                "0abcdefghijklmnopqrstA",
-                "0abcdefghijklmnopqrst2",
-                "0abcdefghijklmnopqrst5",
-                "0abcdefghijklmnopqrst8",
-                "0abcdefghijklmnopqrstB",
-            ],
-        );
-    }
-
-    #[test]
-    fn initial_artist_releases_skip_empty_groups_without_wasting_capacity() {
-        let album_uri = |id: &str| SpotifyUri::from_uri(&format!("spotify:album:{id}")).unwrap();
-        let groups = [
-            vec![
-                album_uri("0abcdefghijklmnopqrstu"),
-                album_uri("1abcdefghijklmnopqrstu"),
-            ],
-            Vec::new(),
-            vec![album_uri("2abcdefghijklmnopqrstu")],
-            Vec::new(),
-        ];
-
-        let page = balanced_artist_release_page(&groups, INITIAL_ARTIST_RELEASES);
-        assert_eq!(page.len(), 3);
-        assert_eq!(
-            page.iter().map(|(group, _)| *group).collect::<Vec<_>>(),
-            vec![0, 2, 0],
-        );
-        assert_eq!(
-            page.iter().map(|(_, uri)| id_of(uri)).collect::<Vec<_>>(),
-            vec![
-                "0abcdefghijklmnopqrstu",
-                "2abcdefghijklmnopqrstu",
-                "1abcdefghijklmnopqrstu",
-            ],
-        );
-    }
-
-    #[test]
-    fn mixed_catalogue_is_sorted_before_pagination_with_stable_year_ties() {
-        let seed = |name: &str, year| CatalogueReleaseSeed {
-            header: spotifine_common::protocol::AlbumBrowse {
-                name: name.to_owned(),
-                year,
-                ..Default::default()
-            },
-            track_uris: Vec::new(),
-        };
-        let mut releases = vec![
-            seed("old album", Some(2010)),
-            seed("new single", Some(2024)),
-            seed("recent album", Some(2023)),
-            seed("new album", Some(2024)),
-            seed("undated", None),
-        ];
-
-        order_catalogue_manifest(&mut releases, 3);
-
-        assert_eq!(
-            releases
-                .iter()
-                .map(|release| release.header.name.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "new single",
-                "new album",
-                "recent album",
-                "old album",
-                "undated",
-            ],
-        );
-
-        let mut single_group = releases.clone();
-        single_group.reverse();
-        let source_order = single_group
-            .iter()
-            .map(|release| release.header.name.clone())
-            .collect::<Vec<_>>();
-        order_catalogue_manifest(&mut single_group, 1);
-        assert_eq!(
-            single_group
-                .iter()
-                .map(|release| release.header.name.clone())
-                .collect::<Vec<_>>(),
-            source_order,
-        );
-    }
-
-    #[test]
-    fn official_discography_uses_exact_dates_and_preserves_equal_date_order() {
-        let albums = br#"{
-            "data":{"artistUnion":{"discography":{"albums":{
-                "totalCount":2,
-                "items":[
-                    {"releases":{"items":[
-                        {"uri":"spotify:album:0abcdefghijklmnopqrstu",
-                         "date":{"isoString":"2025-10-03T00:00:00Z","year":2025}},
-                        {"uri":"spotify:album:1abcdefghijklmnopqrstu",
-                         "date":{"isoString":"2025-10-03T00:00:00Z","year":2025}}
-                    ]}},
-                    {"releases":{"items":[
-                        {"uri":"spotify:album:2abcdefghijklmnopqrstu",
-                         "date":{"isoString":"2024-04-19T00:00:00Z","year":2024}}
-                    ]}}
-                ]
-            }}}}
-        }"#;
-        let singles = br#"{
-            "data":{"artistUnion":{"discography":{"singles":{
-                "totalCount":2,
-                "items":[
-                    {"releases":{"items":[
-                        {"uri":"spotify:album:3abcdefghijklmnopqrstu",
-                         "date":{"isoString":"2025-10-03T00:00:00Z","year":2025}}
-                    ]}},
-                    {"releases":{"items":[
-                        {"uri":"spotify:album:4abcdefghijklmnopqrstu",
-                         "date":{"isoString":"2025-09-01T00:00:00Z","year":2025}}
-                    ]}}
-                ]
-            }}}}
-        }"#;
-        let (albums, consumed, total) = parse_artist_discography_page(albums, 0).unwrap();
-        assert_eq!((consumed, total), (2, 2));
-        assert_eq!(id_of(&albums[0].uri), "0abcdefghijklmnopqrstu");
-        let (singles, _, _) = parse_artist_discography_page(singles, 1).unwrap();
-
-        let ordered = merge_official_discography([albums, singles]);
-
-        assert_eq!(
-            ordered.iter().map(id_of).collect::<Vec<_>>(),
-            vec![
-                "0abcdefghijklmnopqrstu",
-                "3abcdefghijklmnopqrstu",
-                "4abcdefghijklmnopqrstu",
-                "2abcdefghijklmnopqrstu",
-            ],
-            "exact dates sort globally; same-day releases retain section/server order",
-        );
-        let body: serde_json::Value =
-            serde_json::from_str(&artist_discography_body("spotify:artist:id", 1, 20, 40).unwrap())
-                .unwrap();
-        assert_eq!(body["operationName"], "queryArtistDiscographySingles");
-        assert_eq!(body["variables"]["order"], "DATE_DESC");
-        assert_eq!(
-            body["extensions"]["persistedQuery"]["sha256Hash"],
-            ARTIST_DISCOGRAPHY_HASH,
-        );
-    }
-
-    #[test]
-    fn album_years_drop_the_placeholder_zero() {
-        let covers = Images(vec![image(ImageSize::DEFAULT, 0x11)]);
-        let mut album = test_album("0abcdefghijklmnopqrstu", "Album", Vec::new(), covers);
-
-        // A real release date surfaces as its year.
-        album.date = Date::from_timestamp_ms(1_388_534_400_000).unwrap();
-        assert_eq!(album_year(&album), Some(2014));
-        assert_eq!(album_ref(&album).year, Some(2014));
-
-        // No date at all: the protobuf field is absent, librespot's
-        // `get_or_default` reads year 0 out of it, and 0000-01-01 UTC is
-        // 719_528 days before the epoch. That is a placeholder, not a release
-        // year, and must not be rendered under a cover.
-        album.date = Date::from_timestamp_ms(-719_528 * 86_400 * 1_000).unwrap();
-        assert_eq!(
-            album.date.as_utc().year(),
-            0,
-            "the placeholder really is year 0"
-        );
-        assert_eq!(album_year(&album), None);
-        assert_eq!(album_ref(&album).year, None);
-    }
-
-    #[test]
-    fn an_artist_portrait_falls_back_to_the_portrait_group() {
-        let mut artist = test_artist("0123456789ABCDEFGHIJKL", "Artist");
-        assert_eq!(artist_portrait(&artist), None, "no artwork at all is None");
-
-        // The live ARTIST_V4 shape: `portrait` empty, sizes in the group.
-        artist.portrait_group = Images(vec![image(ImageSize::DEFAULT, 0xab)]);
-        assert_eq!(
-            artist_portrait(&artist).as_deref(),
-            Some(format!("{COVER_BASE}{}", "ab".repeat(20))).as_deref()
-        );
-
-        // A bare `portrait` still wins where the server does send one.
-        artist.portraits = Images(vec![image(ImageSize::DEFAULT, 0xcd)]);
-        assert_eq!(
-            artist_portrait(&artist).as_deref(),
-            Some(format!("{COVER_BASE}{}", "cd".repeat(20))).as_deref()
-        );
-    }
-
-    #[test]
-    fn visual_identity_prefers_the_largest_dedicated_wide_header() {
-        fn varint(mut value: u64) -> Vec<u8> {
-            let mut out = Vec::new();
-            loop {
-                let byte = (value & 0x7f) as u8;
-                value >>= 7;
-                out.push(if value == 0 { byte } else { byte | 0x80 });
-                if value == 0 {
-                    return out;
-                }
-            }
-        }
-        fn message(field: u8, payload: &[u8]) -> Vec<u8> {
-            let mut out = vec![(field << 3) | 2];
-            out.extend(varint(payload.len() as u64));
-            out.extend(payload);
-            out
-        }
-        fn instance(url: &str, size: u8) -> Vec<u8> {
-            let mut out = message(1, &message(1, url.as_bytes()));
-            out.extend([2 << 3, size]);
-            out
-        }
-        fn group(images: &[(&str, u8)]) -> Vec<u8> {
-            images
-                .iter()
-                .flat_map(|(url, size)| message(1, &instance(url, *size)))
-                .collect()
-        }
-
-        let mut payload = message(1, &group(&[("avatar", 2)]));
-        payload.extend(message(2, &group(&[("biography", 2)])));
-        payload.extend(message(
-            6,
-            &group(&[("header-small", 0), ("header-wide", 2)]),
-        ));
-        let visuals = parse_artist_visual_identity(&payload).unwrap();
-
-        assert_eq!(visuals.header(), Some("header-wide"));
-        assert_eq!(visuals.biography(), Some("biography"));
-        assert_ne!(visuals.header(), visuals.square_cover.as_deref());
-    }
-
-    #[test]
-    fn an_artist_hit_without_a_picture_has_no_portrait() {
-        // The live shape for a picture-less artist: `visuals` is present and
-        // `avatarImage` is an explicit null, so this must not fail the parse.
-        let body = r#"{"data": {"searchV2": {"artists": {"items": [
-            {"data": {"uri": "spotify:artist:4abcdefghijklmnopqrstu", "profile": {"name": "No Picture"},
-                      "visuals": {"avatarImage": null}}},
-            {"data": {"uri": "spotify:artist:5abcdefghijklmnopqrstu", "profile": {"name": "No Visuals"}}}
-        ]}}}}"#;
-        let parsed = parse_search_desktop_payload(body.as_bytes()).unwrap();
-        let artists: Vec<ArtistRef> = parsed
-            .artists
-            .items
-            .iter()
-            .map(|wrapper| artist_ref_from_hit(&wrapper.data))
-            .collect();
-        assert_eq!(artists.len(), 2);
-        assert_eq!(artists[0].name, "No Picture");
-        assert_eq!(artists[0].portrait_url, None);
-        assert_eq!(artists[1].name, "No Visuals");
-        assert_eq!(artists[1].portrait_url, None);
-    }
-
-    #[test]
-    fn hit_images_prefer_the_smallest_source_that_is_big_enough() {
-        fn sources(widths: &[u32]) -> SearchCoverArtJson {
-            SearchCoverArtJson {
-                sources: widths
-                    .iter()
-                    .map(|width| SearchImageSourceJson {
-                        url: Some(format!("https://i.scdn.co/image/w{width}")),
-                        width: Some(*width),
-                        height: Some(*width),
-                    })
-                    .collect(),
-            }
-        }
-
-        // Artist avatars arrive 640/160/320: order must not decide.
-        let avatar = sources(&[640, 160, 320]);
-        assert_eq!(
-            hit_image(Some(&avatar)).as_deref(),
-            Some("https://i.scdn.co/image/w320")
-        );
-        // Album covers already list the 300px source first; unchanged.
-        let cover = sources(&[300, 64, 640]);
-        assert_eq!(
-            hit_image(Some(&cover)).as_deref(),
-            Some("https://i.scdn.co/image/w300")
-        );
-        // Nothing is big enough: the widest available beats a thumbnail.
-        let tiny = sources(&[64, 160]);
-        assert_eq!(
-            hit_image(Some(&tiny)).as_deref(),
-            Some("https://i.scdn.co/image/w160")
-        );
-        // A source with no width at all is still better than no artwork.
-        let unsized_source = SearchCoverArtJson {
-            sources: vec![SearchImageSourceJson {
-                url: Some("https://i.scdn.co/image/unsized".to_owned()),
-                width: None,
-                height: None,
-            }],
-        };
-        assert_eq!(
-            hit_image(Some(&unsized_source)).as_deref(),
-            Some("https://i.scdn.co/image/unsized")
-        );
-        assert_eq!(hit_image(None), None);
-        assert_eq!(hit_image(Some(&sources(&[]))), None);
-    }
-
-    #[test]
-    fn search_desktop_json_tolerates_unknown_shapes() {
-        let body =
-            r#"{"weird": true, "data": {"searchV2": {"tracksV2": {"somethingElse": [1, 2]}}}}"#;
-        let parsed = parse_search_desktop_payload(body.as_bytes()).unwrap();
-        assert!(parsed.tracksV2.items.is_empty());
-        assert!(parsed.albumsV2.items.is_empty());
-        assert!(parsed.artists.items.is_empty());
-
-        // A track with only a URI yields empty strings, never an error.
-        let bare = r#"{"data": {"searchV2": {"tracksV2": {"items": [{"item": {"data": {"uri": "spotify:track:2abcdefghijklmnopqrstu"}}}]}}}}"#;
-        let parsed = parse_search_desktop_payload(bare.as_bytes()).unwrap();
-        let track = track_ref_from_hit(&parsed.tracksV2.items[0].item.data);
-        assert_eq!(track.id, "2abcdefghijklmnopqrstu");
-        assert_eq!(track.name, "");
-        assert!(track.artist_names.is_empty());
-        assert_eq!(track.cover_url, "");
-        assert_eq!(track.duration_ms, 0);
-
-        // GraphQL HTTP-200 rejection and unparseable bodies return Err so
-        // search_browse falls through to the next persisted-query hash.
-        assert!(parse_search_desktop_payload(
-            br#"{"errors":[{"message":"PersistedQueryNotFound"}]}"#
-        ).is_err());
-        assert!(parse_search_desktop_payload(br#"{"data":null,"errors":[{"message":"bad hash"}]}"#).is_err());
-        assert!(parse_search_desktop_payload(br#"{"data":{}}"#).is_err());
-        assert!(parse_search_desktop_payload(b"not json").is_err());
-
-        // Persisted-query 4xx rejections retry next hash; auth & transport errors abort early.
-        assert!(pathfinder_http_retries_next_hash(ErrorKind::FailedPrecondition, Some(400)));
-        assert!(pathfinder_http_retries_next_hash(ErrorKind::NotFound, Some(404)));
-        assert!(!pathfinder_http_retries_next_hash(ErrorKind::Unauthenticated, Some(401)));
-        assert!(!pathfinder_http_retries_next_hash(ErrorKind::PermissionDenied, Some(403)));
-        assert!(!pathfinder_http_retries_next_hash(ErrorKind::Unavailable, Some(503)));
-        assert!(!pathfinder_http_retries_next_hash(ErrorKind::Unavailable, Some(429)));
-        assert!(!pathfinder_http_retries_next_hash(ErrorKind::Unavailable, None));
-
-        // Duration may arrive as a JSON number as well as a string.
-        let duration: SearchDurationJson =
-            serde_json::from_str(r#"{"totalMilliseconds": 184000}"#).unwrap();
-        assert_eq!(parse_millis(duration.totalMilliseconds.as_ref()), 184_000);
-        let bad: SearchDurationJson =
-            serde_json::from_str(r#"{"totalMilliseconds": "not-a-number"}"#).unwrap();
-        assert_eq!(parse_millis(bad.totalMilliseconds.as_ref()), 0);
-    }
-
-    #[test]
-    fn hit_id_takes_the_trailing_uri_segment() {
-        assert_eq!(
-            hit_id(Some("spotify:user:alice:playlist:0123456789ABCDEFGHIJKL")),
-            "0123456789ABCDEFGHIJKL"
-        );
-        assert_eq!(
-            hit_id(Some("spotify:track:1abcdefghijklmnopqrstu")),
-            "1abcdefghijklmnopqrstu"
-        );
-        assert_eq!(hit_id(None), "");
-    }
-
-    #[test]
-    fn search_desktop_body_builds_the_persisted_query_payload() {
-        let body = search_desktop_body("fire & ice?", 10, SEARCH_DESKTOP_HASHES[0]);
-        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(parsed["operationName"], "searchDesktop");
-        assert_eq!(
-            parsed["extensions"]["persistedQuery"]["sha256Hash"],
-            SEARCH_DESKTOP_HASHES[0]
-        );
-        assert_eq!(parsed["extensions"]["persistedQuery"]["version"], 1);
-        assert_eq!(parsed["variables"]["searchTerm"], "fire & ice?");
-        assert_eq!(parsed["variables"]["limit"], 10);
-        assert_eq!(parsed["variables"]["offset"], 0);
-
-        let clamped = search_desktop_body("q", 5000, SEARCH_DESKTOP_HASHES[0]);
-        let parsed: serde_json::Value = serde_json::from_str(&clamped).unwrap();
-        assert_eq!(
-            parsed["variables"]["limit"], 50,
-            "limit clamped to the endpoint bound"
-        );
-
-    }
-
-    #[test]
-    fn backoff_sequence_doubles_and_caps() {
-        assert_eq!(
-            backoff_sequence(3, 250, 2000),
-            vec![250, 500, 1000],
-            "base doubling"
-        );
-        assert_eq!(
-            backoff_sequence(4, 250, 2000),
-            vec![250, 500, 1000, 2000],
-            "capped at the maximum"
-        );
-        assert_eq!(backoff_sequence(0, 250, 2000), Vec::<u64>::new());
-    }
-
-    #[test]
-    fn browse_error_is_transient_only_retries_server_side_failures() {
-        use librespot_core::error::ErrorKind;
-        // Network/timeout failures are always transient (librespot maps
-        // Mercury errors and 500/503 to `Unavailable`).
-        assert!(browse_error_is_transient(ErrorKind::Unavailable, None));
-        assert!(browse_error_is_transient(ErrorKind::DeadlineExceeded, None));
-        // 5xx HTTP statuses are transient: 500/503 arrive as `Unavailable`,
-        // and unmapped ones like 502 Bad Gateway arrive as `Unknown`
-        // wrapping the status.
-        assert!(browse_error_is_transient(ErrorKind::Unknown, Some(502)));
-        assert!(browse_error_is_transient(ErrorKind::Unknown, Some(503)));
-        assert!(browse_error_is_transient(ErrorKind::Unavailable, Some(503)));
-        // Client errors (4xx) and non-HTTP `Unknown`s are permanent.
-        assert!(!browse_error_is_transient(ErrorKind::Unknown, Some(400)));
-        assert!(!browse_error_is_transient(ErrorKind::Unknown, None));
-        assert!(!browse_error_is_transient(ErrorKind::NotFound, None));
-        assert!(!browse_error_is_transient(
-            ErrorKind::ResourceExhausted,
-            None
-        ));
-        assert!(!browse_error_is_transient(ErrorKind::InvalidArgument, None));
-    }
-
-
-    #[test]
-    fn dedupe_uris_keeps_first_appearance_order() {
-        let a = SpotifyUri::from_uri("spotify:track:0123456789ABCDEFGHIJKL").unwrap();
-        let b = SpotifyUri::from_uri("spotify:track:1123456789ABCDEFGHIJKL").unwrap();
-        let c = SpotifyUri::from_uri("spotify:track:2123456789ABCDEFGHIJKL").unwrap();
-        let repeated = vec![&a, &b, &a, &c, &b];
-        let unique = dedupe_uris(repeated.into_iter());
-        assert_eq!(
-            unique.iter().map(uri_of).collect::<Vec<_>>(),
-            vec![
-                "spotify:track:0123456789ABCDEFGHIJKL",
-                "spotify:track:1123456789ABCDEFGHIJKL",
-                "spotify:track:2123456789ABCDEFGHIJKL",
-            ],
-            "first-appearance order, repeats dropped"
-        );
-    }
-
-    #[test]
-    fn uri_index_maps_each_uri_to_its_first_appearance_slot() {
-        let a = SpotifyUri::from_uri("spotify:track:0123456789ABCDEFGHIJKL").unwrap();
-        let b = SpotifyUri::from_uri("spotify:track:1123456789ABCDEFGHIJKL").unwrap();
-        let index = build_uri_index(&[a.clone(), b, a]);
-        assert_eq!(
-            index.get("spotify:track:0123456789ABCDEFGHIJKL"),
-            Some(&0),
-            "first appearance wins, like the scan it replaces"
-        );
-        assert_eq!(index.get("spotify:track:1123456789ABCDEFGHIJKL"), Some(&1));
-        // Every requested URI is addressable; a batch response places each
-        // entry in O(1) instead of scanning the request list.
-        assert_eq!(index.len(), 2);
-    }
-
-    #[test]
-    fn missing_playlist_added_timestamp_is_not_synthesized() {
-        assert_eq!(playlist_added_at(0), None);
-        assert_eq!(playlist_added_at(-1), None);
-        assert_eq!(
-            playlist_added_at(1_725_000_123_456),
-            Some(1_725_000_123_456)
-        );
-    }
-
-    #[test]
-    fn metadata_chunks_split_at_batch_size() {
-        let uris: Vec<SpotifyUri> = (0..85)
-            .map(|i| {
-                let id = format!("{i:0>21}0");
-                SpotifyUri::from_uri(&format!("spotify:track:{id}")).unwrap()
-            })
-            .collect();
-        let chunks = metadata_chunks(&uris, 40);
-        assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks[0].len(), 40);
-        assert_eq!(chunks[1].len(), 40);
-        assert_eq!(chunks[2].len(), 5);
-        assert!(chunks.iter().flat_map(|chunk| chunk.iter()).eq(uris.iter()),
-            "batching must preserve every URI in order");
-        assert_eq!(
-            metadata_chunks(&uris, 0).len(),
-            85,
-            "batch size clamps to 1: every URI gets its own batch"
-        );
-    }
-
-    #[test]
-    fn build_batched_request_carries_one_entity_per_uri_with_the_kind() {
-        let a = SpotifyUri::from_uri("spotify:track:0123456789ABCDEFGHIJKL").unwrap();
-        let b = SpotifyUri::from_uri("spotify:track:1123456789ABCDEFGHIJKL").unwrap();
-        let request = build_batched_request(&[a, b], ExtensionKind::TRACK_V4, "US");
-        assert_eq!(request.header.country, "US");
-        assert_eq!(request.entity_request.len(), 2);
-        assert_eq!(
-            request.entity_request[0].entity_uri,
-            "spotify:track:0123456789ABCDEFGHIJKL"
-        );
-        assert_eq!(
-            request.entity_request[1].entity_uri,
-            "spotify:track:1123456789ABCDEFGHIJKL"
-        );
-        assert_eq!(
-            request.entity_request[0].query[0]
-                .extension_kind
-                .enum_value_or(ExtensionKind::UNKNOWN_EXTENSION),
-            ExtensionKind::TRACK_V4
-        );
-        assert_eq!(
-            request.entity_request[1].query[0]
-                .extension_kind
-                .enum_value_or(ExtensionKind::UNKNOWN_EXTENSION),
-            ExtensionKind::TRACK_V4
-        );
-    }
-
-    #[test]
-    fn collect_extension_payloads_keeps_matching_200_entries_only() {
-        use librespot_protocol::entity_extension_data::{
-            EntityExtensionData, EntityExtensionDataHeader,
-        };
-        use librespot_protocol::extended_metadata::EntityExtensionDataArray;
-        use protobuf::well_known_types::any::Any;
-
-        let mut ok = EntityExtensionData::new();
-        ok.entity_uri = "spotify:track:aaaaaaaaaaaaaaaaaaaaaa".to_owned();
-        ok.header = protobuf::MessageField::some(EntityExtensionDataHeader {
-            status_code: 200,
-            ..Default::default()
-        });
-        ok.extension_data = protobuf::MessageField::some(Any {
-            type_url: "type.googleapis.com/spotify.metadata.Track".to_owned(),
-            value: vec![0xAA, 0xBB],
-            ..Default::default()
-        });
-
-        let mut not_found = EntityExtensionData::new();
-        not_found.entity_uri = "spotify:track:bbbbbbbbbbbbbbbbbbbbbb".to_owned();
-        not_found.header = protobuf::MessageField::some(EntityExtensionDataHeader {
-            status_code: 404,
-            ..Default::default()
-        });
-
-        let mut no_payload = EntityExtensionData::new();
-        no_payload.entity_uri = "spotify:track:cccccccccccccccccccccc".to_owned();
-        no_payload.header = protobuf::MessageField::some(EntityExtensionDataHeader {
-            status_code: 200,
-            ..Default::default()
-        });
-
-        let mut track_array = EntityExtensionDataArray::new();
-        track_array.extension_kind = EnumOrUnknown::new(ExtensionKind::TRACK_V4);
-        track_array.extension_data = vec![ok.clone(), not_found, no_payload];
-
-        let mut album_array = EntityExtensionDataArray::new();
-        album_array.extension_kind = EnumOrUnknown::new(ExtensionKind::ALBUM_V4);
-        album_array.extension_data = vec![ok];
-
-        let response = BatchedExtensionResponse {
-            extended_metadata: vec![track_array, album_array],
-            ..Default::default()
-        };
-
-        let entries = collect_extension_payloads(&response, ExtensionKind::TRACK_V4).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].0, "spotify:track:aaaaaaaaaaaaaaaaaaaaaa");
-        assert_eq!(entries[0].1, vec![0xAA, 0xBB]);
-    }
-    fn radio_test_track(id: &str) -> TrackRef {
-        TrackRef {
-            id: id.to_owned(),
-            uri: format!("spotify:track:{id}"),
-            name: id.to_owned(),
-            ..TrackRef::default()
-        }
-    }
-
-    #[test]
-    fn inspired_by_parser_accepts_ranked_media_items_and_playlist_envelopes() {
-        let direct = parse_inspired_by(
-            br#"{"mediaItems":[
-                {"uri":"spotify:track:0123456789ABCDEFGHIJKL"},
-                {"uri":7},
-                {"uri":"spotify:episode:0123456789ABCDEFGHIJKL"},
-                {"uri":"spotify:track:1123456789ABCDEFGHIJKL"}
-            ],"futureField":true}"#,
-        )
-        .unwrap();
-        let InspiredBySource::Tracks(tracks) = direct else {
-            panic!("mediaItems must win over other response fields");
-        };
-        assert_eq!(
-            tracks.iter().map(uri_of).collect::<Vec<_>>(),
-            [
-                "spotify:track:0123456789ABCDEFGHIJKL",
-                "spotify:track:1123456789ABCDEFGHIJKL",
-            ]
-        );
-
-        let playlist = parse_inspired_by(
-            br#"{"result":{"context":{"uri":"spotify:playlist:2123456789ABCDEFGHIJKL"}}}"#,
-        )
-        .unwrap();
-        let InspiredBySource::Playlist(uri) = playlist else {
-            panic!("nested playlist URI must be accepted");
-        };
-        assert_eq!(uri_of(&uri), "spotify:playlist:2123456789ABCDEFGHIJKL");
-
-        assert!(parse_inspired_by(br#"{"mediaItems":[{"uri":null}]}"#).is_err());
-        assert!(parse_inspired_by(b"not json").is_err());
-    }
-
-    #[test]
-    fn playlist_radio_cover_prefers_picture_file_id_over_picture_sizes() {
-        let attributes = |picture, picture_sizes| PlaylistAttributes {
-            name: String::new(),
-            description: String::new(),
-            picture,
-            is_collaborative: false,
-            pl3_version: String::new(),
-            is_deleted_by_owner: false,
-            client_id: String::new(),
-            format: String::new(),
-            format_attributes: Default::default(),
-            picture_sizes,
-        };
-        let sizes = PictureSizes(vec![PictureSize {
-            target_name: "default".to_owned(),
-            url: "https://i.scdn.co/image/from-size".to_owned(),
-        }]);
-
-        assert_eq!(
-            playlist_attributes_cover(&attributes(vec![0xAB, 0xCD], sizes.clone())),
-            Some("https://i.scdn.co/image/abcd".to_owned())
-        );
-        assert_eq!(
-            playlist_attributes_cover(&attributes(Vec::new(), sizes)),
-            Some("https://i.scdn.co/image/from-size".to_owned())
-        );
-        assert_eq!(
-            playlist_attributes_cover(&attributes(
-                Vec::new(),
-                PictureSizes(vec![PictureSize {
-                    target_name: "default".to_owned(),
-                    url: String::new(),
-                }])
-            )),
-            None
-        );
-    }
-
-    #[test]
-    fn apollo_parser_accepts_original_gid_and_legacy_uri() {
-        let tracks = parse_apollo_tracks(
-            br#"{"tracks":[
-                {"original_gid":"0123456789ABCDEFGHIJKL"},
-                {"original_gid":"00000000000000000000000000000001"},
-                {"uri":"spotify:track:1123456789ABCDEFGHIJKL"},
-                {"original_gid":"bad","uri":"spotify:episode:2123456789ABCDEFGHIJKL"},
-                {"future":"ignored"}
-            ]}"#,
-        )
-        .unwrap();
-        assert_eq!(tracks.len(), 3);
-        assert_eq!(uri_of(&tracks[0]), "spotify:track:0123456789ABCDEFGHIJKL");
-        assert_eq!(uri_of(&tracks[2]), "spotify:track:1123456789ABCDEFGHIJKL");
-        assert!(matches!(tracks[1], SpotifyUri::Track { .. }));
-        assert!(parse_apollo_tracks(br#"{"tracks":"wrong"}"#).is_err());
-    }
-
-    #[test]
-    fn radio_seed_parser_distinguishes_track_and_artist_contexts() {
-        let RadioSeed::Track(track) = parse_radio_seed("0123456789ABCDEFGHIJKL").unwrap() else {
-            panic!("plain ids must remain song-radio seeds");
-        };
-        assert_eq!(uri_of(&track), "spotify:track:0123456789ABCDEFGHIJKL");
-
-        let RadioSeed::Artist(artist) = parse_radio_seed("artist:0123456789ABCDEFGHIJKL").unwrap()
-        else {
-            panic!("artist-prefixed ids must select artist radio");
-        };
-        assert_eq!(uri_of(&artist), "spotify:artist:0123456789ABCDEFGHIJKL");
-        assert!(parse_radio_seed("artist:not-an-id").is_err());
-    }
-
-    #[test]
-    fn radio_seed_is_first_once_and_ranked_recommendations_are_capped() {
-        let seed = radio_test_track("seed");
-        let mut ranked = vec![
-            radio_test_track("first"),
-            radio_test_track("seed"),
-            radio_test_track("first"),
-            radio_test_track("second"),
-        ];
-        ranked.extend((0..60).map(|i| radio_test_track(&format!("rank-{i}"))));
-        let tracks = ranked_radio_tracks(seed, ranked);
-        assert_eq!(tracks.len(), MAX_RADIO_RECOMMENDATIONS + 1);
-        assert_eq!(tracks[0].id, "seed");
-        assert_eq!(tracks[1].id, "first");
-        assert_eq!(tracks[2].id, "second");
-        assert_eq!(tracks.iter().filter(|track| track.id == "seed").count(), 1);
-        assert_eq!(tracks.iter().filter(|track| track.id == "first").count(), 1);
-    }
-}
-
-#[cfg(test)]
-mod file_index_tests {
-    use super::*;
-    use librespot_metadata::track::Tracks;
-    use std::path::{Path, PathBuf};
-
-    /// The index is a process-wide map, so every test in here uses ids of its
-    /// own rather than sharing fixtures.
-    fn uri(id: &str) -> SpotifyUri {
-        SpotifyUri::from_uri(&format!("spotify:track:{id}")).unwrap()
-    }
-
-    #[test]
-    fn old_episode_files_do_not_mark_podcasts_downloaded() {
-        use librespot_metadata::audio::file::{AudioFileFormat, AudioFiles};
-        use librespot_metadata::video::VideoFiles;
-        let root = scratch();
-        let audio_dir = root.join("audio");
-        let cache = Cache::new(None::<&Path>, None::<&Path>, Some(audio_dir.as_path()), None).unwrap();
-        let audio = FileId::from_raw(&[0x7b; 20]);
-        let video = FileId::from_raw(&[0x7c; 20]);
-        let mut audio_files = AudioFiles::default();
-        audio_files.insert(AudioFileFormat::OGG_VORBIS_96, audio);
-        let mut videos = VideoFiles::default();
-        videos.push(video);
-        let episode = Episode {
-            id: SpotifyUri::from_uri("spotify:episode:1123456789ABCDEFGHIJKL").unwrap(),
-            name: "Cached episode".into(), duration: 12_345, audio: audio_files,
-            description: String::new(), number: 1,
-            publish_time: librespot_core::date::Date::from_timestamp_ms(1_700_000_000_000).unwrap(),
-            covers: Default::default(), language: String::new(), is_explicit: false,
-            show_name: "Show".into(), videos,
-            video_previews: Default::default(), audio_previews: Default::default(),
-            restrictions: Default::default(), freeze_frames: Default::default(),
-            keywords: Vec::new(), allow_background_playback: true,
-            availability: Default::default(), external_url: String::new(),
-            episode_type: Default::default(), has_music_and_talk: false,
-            content_rating: Default::default(), is_audiobook_chapter: false,
-        };
-        let policy = AvailabilityPolicy {
-            country: "US".into(), catalogue: "premium".into(), filter_explicit: false,
-        };
-        let reference = episode_ref(&episode, String::new(), &policy);
-        let ids = vec![reference.track.id.clone()];
-        let video_path = cache.file_path(video).unwrap();
-        std::fs::create_dir_all(video_path.parent().unwrap()).unwrap();
-        std::fs::write(video_path, b"video").unwrap();
-        assert!(cached_track_ids(&ids, Some(&cache)).is_empty());
-        let audio_path = cache.file_path(audio).unwrap();
-        std::fs::create_dir_all(audio_path.parent().unwrap()).unwrap();
-        std::fs::write(&audio_path, b"audio").unwrap();
-        assert!(cached_track_ids(&ids, Some(&cache)).is_empty());
-        assert!(!reference.track.cached);
-        let mut tracks = vec![reference.track];
-        // Even a stale memoized badge must be cleared without attempting
-        // song-file resolution for an episode.
-        tracks[0].cached = true;
-        assert!(recompute_cached_marks(&mut tracks, Some(&cache)));
-        assert!(!tracks[0].cached);
-        assert_eq!(std::fs::read(&audio_path).unwrap(), b"audio");
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_substitute_recording_is_remembered_so_it_can_be_followed_later() {
-        let mut track = tests::test_track(
-            "1indexAAAAAAAAAAAAAAAA",
-            "Region locked",
-            1000,
-            tests::test_album(
-                "1indexBBBBBBBBBBBBBBBB",
-                "Album",
-                Vec::new(),
-                Default::default(),
-            ),
-            Vec::new(),
-        );
-        // The shape this exists for: no files of its own, so the only way to
-        // answer honestly is through whatever librespot would substitute.
-        track.alternatives = Tracks(vec![uri("1indexCCCCCCCCCCCCCCCC")]);
-
-        remember_track_files("1indexAAAAAAAAAAAAAAAA", &track);
-
-        let index = FILE_IDS.read().unwrap();
-        let entry = index
-            .get("1indexAAAAAAAAAAAAAAAA")
-            .expect("a parsed track is in the index");
-        assert!(
-            entry.files.is_empty(),
-            "this fixture has no files of its own"
-        );
-        assert_eq!(
-            entry.alternatives,
-            vec!["1indexCCCCCCCCCCCCCCCC".to_owned()],
-            "the substitute must be recorded, or the track reads as uncached forever"
-        );
-    }
-
-    #[test]
-    fn playback_file_mapping_preserves_formats_and_alternatives_without_duplicates() {
-        use librespot_metadata::audio::file::AudioFileFormat;
-        let id = "2indexAAAAAAAAAAAAAAAA";
-        let alternative = "2indexBBBBBBBBBBBBBBBB";
-        let original = FileId::from_raw(&[0xa1; 20]);
-        let selected = FileId::from_raw(&[0xa2; 20]);
-        let mut track = tests::test_track(
-            id, "Region replaced", 1000,
-            tests::test_album("2indexCCCCCCCCCCCCCCCC", "Album", Vec::new(), Default::default()),
-            Vec::new(),
-        );
-        track.files.insert(AudioFileFormat::OGG_VORBIS_96, original);
-        track.alternatives = Tracks(vec![uri(alternative)]);
-        remember_track_files(id, &track);
-        remember_cached_file(id, selected);
-        remember_cached_file(id, selected);
-        remember_cached_file(id, original);
-
-        let index = FILE_IDS.read().unwrap();
-        let entry = index.get(id).unwrap();
-        assert_eq!(entry.files, vec![original, selected]);
-        assert_eq!(entry.alternatives, vec![alternative.to_owned()]);
-    }
-
-    #[test]
-    fn metadata_refresh_keeps_a_played_regional_file_available_for_cache_probes() {
-        let id = "3indexAAAAAAAAAAAAAAAA";
-        let selected = FileId::from_raw(&[0xa3; 20]);
-        let track = tests::test_track(
-            id, "Region replaced", 1000,
-            tests::test_album("3indexBBBBBBBBBBBBBBBB", "Album", Vec::new(), Default::default()),
-            Vec::new(),
-        );
-        let root = scratch();
-        let cache = Cache::new(None::<PathBuf>, None::<PathBuf>, Some(root.clone()), None).unwrap();
-        cache.save_file(selected, &mut std::io::Cursor::new(b"complete regional file")).unwrap();
-        remember_cached_file(id, selected);
-        remember_track_files(id, &track);
-        assert_eq!(cached_track_ids(&[id.to_owned()], Some(&cache)), vec![id.to_owned()]);
-        assert!(missing_cached_track_ids(&[id.to_owned()], &cache).is_empty());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn without_a_cache_nothing_is_reported_as_cached() {
-        let ids = vec!["1indexDDDDDDDDDDDDDDDD".to_owned()];
-        assert!(cached_track_ids(&ids, None).is_empty());
-    }
-
-    /// A scratch `audio` directory for the one test that needs files on disk.
-    fn scratch() -> PathBuf {
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let ordinal = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "renderer-playlist-memo-test-{}-{ordinal}",
-            std::process::id()
-        ))
-    }
-
-    /// The memo is process-wide and holds four entries, so tests that write to
-    /// it take turns: a test that inserts while another is between its insert
-    /// and its lookup could evict the entry the other is about to read.
-    fn memo_guard() -> std::sync::MutexGuard<'static, ()> {
-        static PLAYLIST_MEMO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        PLAYLIST_MEMO_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// The source items a resolve was handed. The guard asks how many items a
-    /// resolve was given, not which, so these are source slots.
-    fn playlist_items(count: usize) -> Vec<(SpotifyUri, Option<i64>)> {
-        let item = || {
-            (
-                SpotifyUri::from_uri("spotify:track:0123456789ABCDEFGHIJKL").unwrap(),
-                None,
-            )
-        };
-        std::iter::repeat_with(item).take(count).collect()
-    }
-
-    /// The memo answers for one revision of one playlist in one session, and
-    /// what it answers with is only the list: the download marks are the one
-    /// field that moves while the playlist does not, so a hit has to re-derive
-    /// them from the filesystem instead of serving what was stored.
-    #[test]
-    fn a_memoized_revision_returns_the_same_tracks_with_re_derived_marks() {
-        let _guard = memo_guard();
-        let root = scratch();
-        let audio = root.join("audio");
-        std::fs::create_dir_all(&audio).unwrap();
-        let cache = Cache::new(None::<&Path>, None::<&Path>, Some(audio.as_path()), None).unwrap();
-
-        // An id no other test uses: FILE_IDS and the memo are process-wide.
-        let track_id = "1memoAAAAAAAAAAAAAAAAA";
-        let file = FileId::from_raw(&[0x5a; 20]);
-        let mut metadata = tests::test_track(
-            track_id,
-            "Memoized",
-            1000,
-            tests::test_album(
-                "1memoBBBBBBBBBBBBBBBBB",
-                "Album",
-                Vec::new(),
-                Default::default(),
-            ),
-            Vec::new(),
-        );
-        metadata
-            .files
-            .insert(librespot_metadata::audio::AudioFileFormat::OGG_VORBIS_96, file);
-        remember_track_files(track_id, &metadata);
-
-        let policy = AvailabilityPolicy {
-            country: "US".to_owned(),
-            catalogue: "premium".to_owned(),
-            filter_explicit: false,
-        };
-        let stored = TrackRef {
-            id: track_id.to_owned(),
-            uri: format!("spotify:track:{track_id}"),
-            name: "Memoized".to_owned(),
-            added_at: Some(1_700_000_000_000),
-            ..TrackRef::default()
-        };
-        let items = playlist_items(1);
-        remember_playlist_tracks(
-            &policy,
-            "memo-user",
-            "1memoPlaylist",
-            "rev-a",
-            &items,
-            &[stored.clone()],
-        );
-
-        let path = cache.file_path(file).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"audio").unwrap();
-
-        let hit = fresh_playlist_tracks(
-            &policy,
-            "memo-user",
-            "1memoPlaylist",
-            "rev-a",
-            Some(&cache),
-        )
-        .expect("the revision was memoized");
-        assert_eq!(hit.len(), 1, "a hit answers with the memoized list");
-        assert_eq!(hit[0].id, track_id);
-        assert_eq!(hit[0].name, "Memoized");
-        assert_eq!(hit[0].added_at, Some(1_700_000_000_000));
-        assert!(
-            hit[0].cached,
-            "the mark comes from the file on disk, not from the memo"
-        );
-
-        std::fs::remove_file(&path).unwrap();
-        let hit = fresh_playlist_tracks(
-            &policy,
-            "memo-user",
-            "1memoPlaylist",
-            "rev-a",
-            Some(&cache),
-        )
-        .expect("the revision is still memoized");
-        assert!(
-            !hit[0].cached,
-            "a memo hit must re-derive the mark, never serve the stored one"
-        );
-
-        // Everything a hit must refuse: another revision, another session
-        // user, an empty revision that no one has vouched for, and a row the
-        // session index cannot answer for.
-        let other_revision = fresh_playlist_tracks(
-            &policy,
-            "memo-user",
-            "1memoPlaylist",
-            "rev-b",
-            Some(&cache),
-        );
-        assert!(other_revision.is_none(), "a moved revision is not a hit");
-        assert!(
-            fresh_playlist_tracks(
-                &policy,
-                "other-user",
-                "1memoPlaylist",
-                "rev-a",
-                Some(&cache)
-            )
-            .is_none(),
-            "availability verdicts are the session's, so the user keys the entry"
-        );
-        remember_playlist_tracks(
-            &policy,
-            "memo-user",
-            "1memoEmptyRevision",
-            "",
-            &items,
-            &[stored],
-        );
-        assert!(
-            fresh_playlist_tracks(
-                &policy,
-                "memo-user",
-                "1memoEmptyRevision",
-                "",
-                Some(&cache)
-            )
-            .is_none(),
-            "an empty revision is not a version and can never key a hit"
-        );
-        let unknown = TrackRef {
-            id: "1memoCCCCCCCCCCCCCCCCC".to_owned(),
-            ..TrackRef::default()
-        };
-        remember_playlist_tracks(
-            &policy,
-            "memo-user",
-            "1memoUnknownTrack",
-            "rev-c",
-            &playlist_items(1),
-            &[unknown],
-        );
-        let unknown_row = fresh_playlist_tracks(
-            &policy,
-            "memo-user",
-            "1memoUnknownTrack",
-            "rev-c",
-            Some(&cache),
-        );
-        assert!(
-            unknown_row.is_none(),
-            "a row the index has never parsed has no mark, so the memo cannot stand in"
-        );
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// A metadata parse that finds a row's file on disk tells the cache index
-    /// which track the file holds, so a file cached before the index existed
-    /// stops keeping it from vouching for marks.
-    #[test]
-    fn a_parse_that_finds_a_cached_file_maps_it_for_the_cache_index() {
-        let root = scratch();
-        let audio = root.join("audio");
-        std::fs::create_dir_all(&audio).unwrap();
-        let cache = Cache::new(None::<&Path>, None::<&Path>, Some(audio.as_path()), None).unwrap();
-        let track_id = "1indexAAAAAAAAAAAAAAAA";
-        let file = FileId::from_raw(&[0x5c; 20]);
-        let mut metadata = tests::test_track(track_id, "Indexed", 1000,
-            tests::test_album("1indexBBBBBBBBBBBBBBBB", "Album", Vec::new(), Default::default()), Vec::new());
-        metadata.files.insert(librespot_metadata::audio::AudioFileFormat::OGG_VORBIS_96, file);
-        let path = cache.file_path(file).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"cached before the index").unwrap();
-
-        crate::cache_index::install(root.join("audio-index.json"), vec![file]);
-        assert_eq!(crate::cache_index::cached_among([track_id], &cache), None, "an unmapped file blocks vouching");
-        assert!(track_is_cached(track_id, &metadata, Some(&cache)));
-        assert_eq!(crate::cache_index::cached_among([track_id], &cache), Some(vec![track_id.to_owned()]));
-        crate::cache_index::uninstall();
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// The key a caller holds rows under names everything the rows depend on,
-    /// as the memo key does: the revision, the account and the policy. Any of
-    /// them moving makes the next read a full one; no revision, no key.
-    #[test]
-    fn a_rows_key_moves_with_the_revision_the_account_and_the_policy() {
-        let policy = AvailabilityPolicy {
-            country: "US".to_owned(),
-            catalogue: "premium".to_owned(),
-            filter_explicit: false,
-        };
-        let key = playlist_rows_key("me", "abc", &policy).expect("a revision keys its rows");
-        assert_eq!(playlist_rows_key("me", "abc", &policy.clone()), Some(key.clone()));
-        assert_ne!(playlist_rows_key("me", "abd", &policy), Some(key.clone()));
-        assert_ne!(playlist_rows_key("you", "abc", &policy), Some(key.clone()));
-        for moved in [
-            AvailabilityPolicy { country: "DE".to_owned(), ..policy.clone() },
-            AvailabilityPolicy { catalogue: "free".to_owned(), ..policy.clone() },
-            AvailabilityPolicy { filter_explicit: true, ..policy.clone() },
-        ] {
-            assert_ne!(playlist_rows_key("me", "abc", &moved), Some(key.clone()));
-        }
-        assert_eq!(playlist_rows_key("me", "", &policy), None);
-    }
-
-    /// A revision proves which items a playlist holds. It does not prove that
-    /// a resolve saw all of them, and a failed metadata batch leaves a list
-    /// that is short a few rows. Served to the open that made it, yes — that
-    /// is what a resolve returning what it could place has always done — but
-    /// never stored: the hit path can only re-check the rows it has, so the
-    /// missing ones would stay missing for as long as the revision stands.
-    #[test]
-    fn a_partial_resolve_is_served_but_never_memoized() {
-        let _guard = memo_guard();
-        let policy = AvailabilityPolicy {
-            country: "US".to_owned(),
-            catalogue: "premium".to_owned(),
-            filter_explicit: false,
-        };
-        let rows: Vec<TrackRef> = ["1partialAAAAAAAAAAAAAAA", "1partialBBBBBBBBBBBBBBB"]
-            .into_iter()
-            .map(|id| TrackRef {
-                id: id.to_owned(),
-                ..TrackRef::default()
-            })
-            .collect();
-        let items = playlist_items(rows.len());
-
-        // Two items, one resolved row: the half that a metadata batch lost.
-        remember_playlist_tracks(
-            &policy,
-            "partial-user",
-            "1partialPlaylist",
-            "rev-a",
-            &items,
-            &rows[..1],
-        );
-        assert!(
-            fresh_playlist_tracks(&policy, "partial-user", "1partialPlaylist", "rev-a", None)
-                .is_none(),
-            "a partial resolve must leave the revision unresolved for the next open"
-        );
-
-        // The same items with every row placed are the revision's list.
-        remember_playlist_tracks(
-            &policy,
-            "partial-user",
-            "1partialPlaylist",
-            "rev-a",
-            &items,
-            &rows,
-        );
-        assert!(
-            fresh_playlist_tracks(&policy, "partial-user", "1partialPlaylist", "rev-a", None)
-                .is_some(),
-            "a resolve that placed every item is what the memo is for"
-        );
-
-        // A playlist repeats tracks, and the resolve restores one row per
-        // source item, so duplicates neither hide a loss nor fake completeness.
-        let duplicated_items = playlist_items(3);
-        let duplicated_rows = vec![rows[0].clone(), rows[0].clone(), rows[1].clone()];
-        remember_playlist_tracks(
-            &policy,
-            "partial-user",
-            "1partialDuplicates",
-            "rev-a",
-            &duplicated_items,
-            &duplicated_rows,
-        );
-        assert!(
-            fresh_playlist_tracks(&policy, "partial-user", "1partialDuplicates", "rev-a", None)
-                .is_some(),
-            "every source item placed is complete however often it repeats"
-        );
-        remember_playlist_tracks(
-            &policy,
-            "partial-user",
-            "1partialDuplicatedLoss",
-            "rev-a",
-            &duplicated_items,
-            &duplicated_rows[..2],
-        );
-        assert!(
-            fresh_playlist_tracks(
-                &policy,
-                "partial-user",
-                "1partialDuplicatedLoss",
-                "rev-a",
-                None
-            )
-            .is_none(),
-            "a duplicate does not stand in for the item that was lost"
-        );
-    }
-
-    /// Availability verdicts are the session's policy, and the policy moves
-    /// under the same username: librespot re-reads the country and the user's
-    /// catalogue attribute on a reconnect, and the explicit filter is an
-    /// account setting. The playlist's revision says nothing about any of it,
-    /// so the policy that produced the verdicts keys the entry too.
-    #[test]
-    fn a_memoized_list_is_only_answered_for_the_policy_that_resolved_it() {
-        let _guard = memo_guard();
-        let policy = |country: &str, catalogue: &str, filter_explicit: bool| AvailabilityPolicy {
-            country: country.to_owned(),
-            catalogue: catalogue.to_owned(),
-            filter_explicit,
-        };
-        let us = policy("US", "premium", false);
-        let rows = [TrackRef {
-            id: "1policyAAAAAAAAAAAAAAA".to_owned(),
-            ..TrackRef::default()
-        }];
-        remember_playlist_tracks(
-            &us,
-            "policy-user",
-            "1policyPlaylist",
-            "rev-a",
-            &playlist_items(1),
-            &rows,
-        );
-        assert!(
-            fresh_playlist_tracks(&us, "policy-user", "1policyPlaylist", "rev-a", None).is_some(),
-            "the policy that resolved the list still answers for it"
-        );
-        for changed in [
-            policy("DE", "premium", false),
-            policy("US", "free", false),
-            policy("US", "premium", true),
-        ] {
-            assert!(
-                fresh_playlist_tracks(
-                    &changed,
-                    "policy-user",
-                    "1policyPlaylist",
-                    "rev-a",
-                    None
-                )
-                .is_none(),
-                "a changed policy is not the one these verdicts were resolved under: \
-                 country {}, catalogue {}, filter {}",
-                changed.country,
-                changed.catalogue,
-                changed.filter_explicit,
-            );
-        }
-    }
-
-    /// The one verdict time alone overturns. A row that is not out yet becomes
-    /// playable with nothing else moving — no revision, no policy change — so
-    /// its list is resolved again rather than answered from here. Every other
-    /// verdict is a property of the metadata and the policy, and the policy is
-    /// in the key.
-    #[test]
-    fn a_list_holding_an_unreleased_row_is_not_memoized() {
-        let _guard = memo_guard();
-        let policy = AvailabilityPolicy {
-            country: "US".to_owned(),
-            catalogue: "premium".to_owned(),
-            filter_explicit: false,
-        };
-        let row = |reason: &str| TrackRef {
-            id: "1embargoAAAAAAAAAAAAAA".to_owned(),
-            unavailable: true,
-            unavailable_reason: Some(reason.to_owned()),
-            ..TrackRef::default()
-        };
-        let embargoed = [row(RELEASE_EMBARGO_REASON)];
-        remember_playlist_tracks(
-            &policy,
-            "embargo-user",
-            "1embargoPlaylist",
-            "rev-a",
-            &playlist_items(1),
-            &embargoed,
-        );
-        assert!(
-            fresh_playlist_tracks(&policy, "embargo-user", "1embargoPlaylist", "rev-a", None)
-                .is_none(),
-            "a row that is not out yet can flip with nothing but the clock"
-        );
-
-        let settled = [row("not available in your country")];
-        remember_playlist_tracks(
-            &policy,
-            "embargo-user",
-            "1embargoSettled",
-            "rev-a",
-            &playlist_items(1),
-            &settled,
-        );
-        assert!(
-            fresh_playlist_tracks(&policy, "embargo-user", "1embargoSettled", "rev-a", None)
-                .is_some(),
-            "a verdict the clock cannot overturn is kept"
-        );
-    }
-}
-
-#[cfg(test)]
-mod membership_tests {
-    use super::{append_playlist_membership_page, parse_playlist_membership_page};
-    use spotifine_common::protocol::PlaylistMembership;
-    use serde_json::json;
-
-    fn page(items: Vec<serde_json::Value>, length: usize, revision: &str) -> super::PlaylistMembershipPage {
-        parse_playlist_membership_page(&serde_json::to_vec(&json!({
-            "revision": revision, "length": length, "contents": { "items": items }
-        })).unwrap()).unwrap()
-    }
-
-    #[test]
-    fn membership_pages_count_source_slots_and_preserve_song_order_and_duplicates() {
         let song = "spotify:track:0123456789ABCDEFGHIJKL";
         let last = "spotify:track:1abcdefghijklmnopqrstu";
-        let mut items = vec![json!({"uri": "spotify:local:artist:album:song:123"}); 1_000];
-        items[0] = json!({"uri": song});
-        items[999] = json!({"uri": song});
+        let mut raw_items = vec![json!({"uri": "spotify:local:artist:album:song:123"}); 1_000];
+        raw_items[0] = json!({"uri": song});
+        raw_items[999] = json!({"uri": song});
         let mut membership = PlaylistMembership::default();
-        let (offset, complete) = append_playlist_membership_page(
-            &mut membership, page(items, 1_002, "AQID"), 0,
-        ).unwrap();
-        assert_eq!(offset, 1_000);
-        assert!(!complete);
-        let (offset, complete) = append_playlist_membership_page(
-            &mut membership,
-            page(vec![json!({"uri": "spotify:episode:0123456789ABCDEFGHIJKL"}), json!({"uri": last})], 1_002, "AQID"),
-            offset,
-        ).unwrap();
-        assert_eq!(offset, 1_002);
-        assert!(complete);
-        assert_eq!(membership.revision, "010203");
-        assert_eq!(membership.uris, [song, song, last]);
-    }
+        assert_eq!(append_playlist_membership_page(&mut membership, page(raw_items, 1_002, "AQID"), 0).unwrap(), (1_000, false));
+        assert_eq!(
+            append_playlist_membership_page(
+                &mut membership,
+                page(vec![json!({"uri": "spotify:episode:0123456789ABCDEFGHIJKL"}), json!({"uri": last})], 1_002, "AQID"),
+                1_000,
+            )
+            .unwrap(),
+            (1_002, true)
+        );
+        assert_eq!((membership.revision.as_str(), membership.uris.as_slice()), ("010203", &[song.into(), song.into(), last.into()][..]));
 
-    #[test]
-    fn membership_does_not_report_mixed_revisions_or_incomplete_pages_as_success() {
-        let mut membership = PlaylistMembership::default();
-        let song = json!({"uri": "spotify:track:0123456789ABCDEFGHIJKL"});
-        append_playlist_membership_page(&mut membership, page(vec![song], 2, "AQID"), 0).unwrap();
-        assert!(append_playlist_membership_page(&mut membership, page(Vec::new(), 2, "AQIE"), 1).is_err());
-        assert!(append_playlist_membership_page(&mut membership, page(Vec::new(), 2, "AQID"), 1).is_err());
+        let mut bad = PlaylistMembership::default();
+        append_playlist_membership_page(&mut bad, page(vec![json!({"uri": song})], 2, "AQID"), 0).unwrap();
+        assert!(append_playlist_membership_page(&mut bad, page(Vec::new(), 2, "AQIE"), 1).is_err());
+        assert!(append_playlist_membership_page(&mut bad, page(Vec::new(), 2, "AQID"), 1).is_err());
         assert!(parse_playlist_membership_page(br#"{"revision":"bad!","length":0,"contents":{"items":[]}}"#).is_err());
         let mut empty = PlaylistMembership::default();
         let omitted = parse_playlist_membership_page(br#"{"revision":"AQID","length":0,"contents":{}}"#).unwrap();
         assert_eq!(append_playlist_membership_page(&mut empty, omitted, 0).unwrap(), (0, true));
         assert!(empty.uris.is_empty());
+    }
+
+    #[test]
+    fn canvas_and_visual_identity_wire_codec() {
+        let mut expected = vec![0x0a, 15];
+        expected.extend_from_slice(b"canvas-disabled");
+        expected.extend_from_slice(&[0x12, 3, 0x22, 1, b'0']);
+        assert_eq!(update_setting_request(CANVAS_DISABLED, "0"), expected);
+
+        let attrs = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        };
+        assert_eq!(account_canvas(&attrs(&[("canvas-disabled", "0")])), AccountCanvas::On);
+        assert_eq!(account_canvas(&attrs(&[("canvas-disabled", "1")])), AccountCanvas::Enable);
+        assert_eq!(account_canvas(&attrs(&[])), AccountCanvas::Enable);
+        assert_eq!(account_canvas(&attrs(&[("canvas-disabled", "1"), ("lock-canvas-disabled", "1")])), AccountCanvas::Locked);
+        assert_eq!(account_canvas(&attrs(&[("canvas-disabled", "0"), ("lock-canvas-disabled", "0")])), AccountCanvas::On);
+
+        let track_uri = "spotify:track:0123456789ABCDEFGHIJKL";
+        let req = canvas_request(track_uri);
+        assert_eq!(req[0], 0x0a);
+        let mut record = canvaz::entity_canvaz_response::Canvaz::new();
+        record.url = "https://canvaz.scdn.co/upload/artist/video.mp4".to_owned();
+        record.entity_uri = track_uri.to_owned();
+        record.type_ = EnumOrUnknown::new(canvaz::Type::VIDEO_LOOPING);
+        let response = wire(|out| out.write_bytes(1, &record.write_to_bytes().unwrap()));
+        let canvas = parse_canvas_response(&response, track_uri).unwrap().unwrap();
+        assert_eq!((canvas.url.as_str(), canvas.canvas_type.as_str()), (record.url.as_str(), "video_looping"));
+        assert!(parse_canvas_response(&response, "spotify:track:other").unwrap().is_none());
+
+        let group = |images: &[(&str, u64)]| -> Vec<u8> {
+            wire(|out| {
+                for &(url, size) in images {
+                    let flat = wire(|o| o.write_string(1, url));
+                    let inst = wire(|o| { o.write_bytes(1, &flat)?; o.write_uint64(2, size) });
+                    out.write_bytes(1, &inst)?;
+                }
+                Ok(())
+            })
+        };
+        let payload = wire(|out| {
+            out.write_bytes(1, &group(&[("avatar", 2)]))?;
+            out.write_bytes(2, &group(&[("biography", 2)]))?;
+            out.write_bytes(6, &group(&[("header-small", 0), ("header-wide", 2)]))
+        });
+        let visuals = parse_artist_visual_identity(&payload).unwrap();
+        assert_eq!((visuals.header(), visuals.biography()), (Some("header-wide"), Some("biography")));
+        assert_ne!(visuals.header(), visuals.square_cover.as_deref());
+    }
+
+    #[test]
+    fn search_desktop_parsing_ranking_and_tolerance() {
+        // Podcast shows, episodes, and top-result ranking.
+        let pod = search_v2(r#"
+            "podcasts":{"items":[{"data":{"uri":"spotify:show:0123456789ABCDEFGHIJKL","name":"A show","publisher":{"name":"A publisher"},"coverArt":{"sources":[{"width":300,"url":"https://i.scdn.co/image/show"}]}}}]},
+            "episodes":{"items":[{"data":{"uri":"spotify:episode:1abcdefghijklmnopqrstu","name":"An episode","duration":{"totalMilliseconds":12000},"description":"A description","podcastV2":{"data":{"uri":"spotify:show:0123456789ABCDEFGHIJKL","name":"A show"}}}}]},
+            "topResultsV2":{"itemsV2":[{"item":{"data":{"__typename":"Episode","uri":"spotify:episode:1abcdefghijklmnopqrstu","name":"An episode"}}}]}
+        "#);
+        let show = podcast_show_hit(pod.podcasts.as_ref().unwrap().items[0].hit().unwrap()).unwrap();
+        assert_eq!((show.publisher.as_str(), show.cover_url.as_str()), ("A publisher", "https://i.scdn.co/image/show"));
+        let ep = podcast_episode_hit(pod.episodes.as_ref().unwrap().items[0].hit().unwrap()).unwrap();
+        assert_eq!((ep.track.album_id.as_str(), ep.track.album_name.as_str(), ep.track.duration_ms), (show.id.as_str(), "A show", 12000));
+        assert!(ep.track.unavailable);
+        assert!(podcast_episode_hit(pod.podcasts.as_ref().unwrap().items[0].hit().unwrap()).is_none());
+        assert!(matches!(search_top_ref("An episode", &pod.topResultsV2), Some(SearchTopRef::Episode { uri }) if uri == ep.track.uri));
+
+        // Top-result name-match ranking & cross-kind selection.
+        let exact = top_match_rank("kygo", "Kygo");
+        let prefix = top_match_rank("taylor", "Taylor Swift");
+        let word = top_match_rank("rhapsody", "Bohemian Rhapsody");
+        let none = top_match_rank("psod", "Bohemian Rhapsody");
+        assert!(exact > prefix && prefix > word && word > none);
+        assert_eq!((top_match_rank("", "Kygo"), top_match_rank("kygo", "")), (none, none));
+
+        let top_section: SearchTopSectionJson = serde_json::from_str(r#"{"itemsV2":[
+            {"item":{"data":{"__typename":"Track","uri":"spotify:track:1abcdefghijklmnopqrstu","name":"Style"}}},
+            {"item":{"data":{"__typename":"Artist","uri":"spotify:artist:2abcdefghijklmnopqrstu","profile":{"name":"Taylor Swift"}}}}
+        ]}"#).unwrap();
+        assert!(matches!(search_top_ref("taylor", &top_section), Some(SearchTopRef::Artist(a)) if a.name == "Taylor Swift"));
+        assert!(matches!(search_top_ref("style", &top_section), Some(SearchTopRef::Track(t)) if t.name == "Style"));
+        assert!(matches!(search_top_ref("zzzz", &top_section), Some(SearchTopRef::Track(t)) if t.name == "Style"));
+
+        let playlist_top = search_v2(r#"
+            "topResultsV2":{"itemsV2":[{"item":{"data":{"__typename":"Playlist","uri":"spotify:playlist:1abcdefghijklmnopqrstu","name":"Top 50 - Deutschland","ownerV2":{"data":{"name":"Spotify","username":"spotify"}}}}}]},
+            "artists":{"items":[{"data":{"__typename":"Artist","uri":"spotify:artist:0123456789ABCDEFGHIJKL","profile":{"name":"Some Artist"}}}]}
+        "#);
+        assert!(matches!(search_top_ref("top 50", &playlist_top.topResultsV2), Some(SearchTopRef::Playlist(p)) if p.id == "1abcdefghijklmnopqrstu"));
+
+        let skip_top = search_v2(r#""topResultsV2":{"itemsV2":[
+            {"item":{"data":{"__typename":"Podcast","uri":"spotify:show:2abcdefghijklmnopqrstu","name":"A Show"}}},
+            {"item":{"data":{"__typename":"Artist","uri":"spotify:artist:0123456789ABCDEFGHIJKL","profile":{"name":"Real Answer"}}}}
+        ]}"#);
+        assert!(matches!(search_top_ref("real answer", &skip_top.topResultsV2), Some(SearchTopRef::Artist(a)) if a.name == "Real Answer"));
+        assert!(search_top_ref("anything", &search_v2("").topResultsV2).is_none());
+
+        // Full tracks, albums, artists mapping + pre-V2 aliases + picture-less artists.
+        let full = search_v2(r#"
+            "tracksV2":{"items":[{"item":{"data":{
+                "__typename":"Track","uri":"spotify:track:2abcdefghijklmnopqrstu","name":"Search Track",
+                "artists":{"items":[{"uri":"spotify:artist:0123456789ABCDEFGHIJKL","profile":{"name":"Search Artist"}}]},
+                "albumOfTrack":{"uri":"spotify:album:0abcdefghijklmnopqrstu","name":"Search Album",
+                    "coverArt":{"sources":[{"width":64,"url":"https://i.scdn.co/image/small"},{"width":300,"url":"https://i.scdn.co/image/mid"}]}},
+                "duration":{"totalMilliseconds":211000}
+            }}}]},
+            "albumsV2":{"items":[{"data":{
+                "uri":"spotify:album:1abcdefghijklmnopqrstu","name":"Album Hit",
+                "artists":{"items":[{"profile":{"name":"Album Artist"}}]},
+                "coverArt":{"sources":[{"url":"https://i.scdn.co/image/tiny","width":64}]},"date":{"year":2014}
+            }}]},
+            "artists":{"items":[
+                {"data":{"uri":"spotify:artist:3abcdefghijklmnopqrstu","profile":{"name":"Artist Hit"},
+                    "visuals":{"avatarImage":{"sources":[
+                        {"width":640,"url":"https://i.scdn.co/image/w640"},
+                        {"width":160,"url":"https://i.scdn.co/image/w160"},
+                        {"width":320,"url":"https://i.scdn.co/image/w320"}
+                    ]}}}},
+                {"data":{"uri":"spotify:artist:4abcdefghijklmnopqrstu","profile":{"name":"No Picture"},"visuals":{"avatarImage":null}}},
+                {"data":{"uri":"spotify:artist:5abcdefghijklmnopqrstu","profile":{"name":"No Visuals"}}}
+            ]}
+        "#);
+        let track = track_ref_from_hit(full.tracksV2.items[0].item.as_ref().unwrap().data.as_ref().unwrap());
+        assert_eq!((track.id.as_str(), track.artist_id.as_str(), track.album_id.as_str(), track.cover_url.as_str(), track.duration_ms),
+            ("2abcdefghijklmnopqrstu", "0123456789ABCDEFGHIJKL", "0abcdefghijklmnopqrstu", "https://i.scdn.co/image/mid", 211_000));
+        let album = album_ref_from_hit(full.albumsV2.items[0].data.as_ref().unwrap());
+        assert_eq!((album.id.as_str(), album.cover_url.as_str(), album.year), ("1abcdefghijklmnopqrstu", "https://i.scdn.co/image/tiny", Some(2014)));
+        for raw in [r#"{"uri":"spotify:album:9abcdefghijklmnopqrstu"}"#, r#"{"uri":"spotify:album:9abcdefghijklmnopqrstu","date":{"year":0}}"#] {
+            assert_eq!(album_ref_from_hit(&serde_json::from_str::<AlbumHitJson>(raw).unwrap()).year, None);
+        }
+        let artists: Vec<_> = full.artists.items.iter().filter_map(|w| w.data.as_ref()).map(artist_ref_from_hit).collect();
+        assert_eq!((artists[0].cover_url.as_str(), artists[1].cover_url.as_str(), artists[2].cover_url.as_str()),
+            ("https://i.scdn.co/image/w320", "", ""));
+
+        let pre_v2 = search_v2(r#"
+            "albums":{"items":[{"data":{"__typename":"Album","uri":"spotify:album:5abcdefghijklmnopqrstu","name":"Old Shape"}}]},
+            "topResults":{"itemsV2":[{"item":{"data":{"__typename":"Artist","uri":"spotify:artist:6abcdefghijklmnopqrstu","profile":{"name":"Old Shape Artist"}}}}]}
+        "#);
+        assert_eq!(album_ref_from_hit(pre_v2.albumsV2.items[0].data.as_ref().unwrap()).name, "Old Shape");
+        assert!(matches!(search_top_ref("old shape artist", &pre_v2.topResultsV2), Some(SearchTopRef::Artist(_))));
+
+        // Playlists metadata, HTML sanitization, junk/duplicate filtering, and openable_by_id.
+        let playlists = search_playlist_section(r#"{"data":{"searchV2":{"playlists":{"items":[
+            {"data":{"__typename":"Playlist","uri":"spotify:playlist:0123456789ABCDEFGHIJKL","name":"Public Mix",
+             "description":"<p>The essential <b>tracks</b>, all in <a href='https://example.invalid'>one playlist</a>.</p>",
+             "ownerV2":{"data":{"name":"Alice Example","username":"alice","uri":"spotify:user:alice"}},
+             "images":{"items":[{"sources":[{"url":"https://i.scdn.co/image/small","width":64},{"url":"https://i.scdn.co/image/cover","width":300}]}]},
+             "content":{"totalCount":"42"}}},
+            {"data":{"__typename":"Playlist","uri":"spotify:playlist:1abcdefghijklmnopqrstu","name":"Owner URI fallback",
+             "ownerV2":{"data":{"uri":"spotify:user:bob"}}}}
+        ]}}}}"#);
+        assert_eq!(playlists.len(), 2);
+        assert_eq!((playlists[0].description.as_str(), playlists[0].owner_id.as_str(), playlists[0].owner.as_str(), playlists[0].tracks_total, playlists[0].cover_url.as_str()),
+            ("The essential tracks, all in one playlist.", "alice", "Alice Example", 42, "https://i.scdn.co/image/cover"));
+        assert_eq!((playlists[1].owner_id.as_str(), playlists[1].tracks_total), ("bob", 0));
+
+        let mixed = search_playlist_section(r#"{"data":{"searchV2":{"playlists":{"items":[
+            {"data":{"__typename":"NotFound"}},
+            {"data":{"__typename":"Playlist"}},
+            {"data":{"__typename":"PseudoPlaylist","uri":"spotify:collection:tracks","name":"Liked Songs"}},
+            {"data":{"__typename":"Playlist","uri":"spotify:playlist:4abcdefghijklmnopqrstu","name":"A Real Playlist"}},
+            {"data":{"__typename":"Playlist","uri":"spotify:playlist:4abcdefghijklmnopqrstu","name":"A Real Playlist"}}
+        ]}}}}"#);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].name, "A Real Playlist");
+        for empty_case in [
+            r#"{"data":{"searchV2":{}}}"#,
+            r#"{"data":{"searchV2":{"playlists":null}}}"#,
+            r#"{"data":{"searchV2":{"playlists":{"items":null}}}}"#,
+            r#"{"data":{"searchV2":{"playlists":{"items":[{"data":null}]}}}}"#,
+            r#"{"data":{"searchV2":{"playlists":{"items":[{"data":{"__typename":"NotFound"}},{"data":{"__typename":"Playlist"}},{"data":{"__typename":"Playlist","uri":"spotify:playlist:x"}}]}}}}"#,
+        ] {
+            assert!(search_playlist_section(empty_case).is_empty());
+        }
+
+        let filtered = search_v2(r#"
+            "albumsV2":{"items":[
+                {"data":{"__typename":"Album","name":"No URI"}},
+                {"data":{"__typename":"Album","uri":"spotify:album:1abcdefghijklmnopqrstu"}},
+                {"data":{"__typename":"Album","uri":"spotify:album:2abcdefghijklmnopqrstu","name":"Real Record"}}
+            ]},
+            "artists":{"items":[
+                {"data":{"__typename":"Artist","profile":{"name":"No URI"}}},
+                {"data":{"__typename":"Artist","uri":"spotify:artist:3abcdefghijklmnopqrstu","profile":{"name":"Real Artist"}}}
+            ]}
+        "#);
+        let albums = openable_by_id(filtered.albumsV2.items.iter().filter_map(|w| w.data.as_ref()).map(album_ref_from_hit).collect(), |a| (a.id.as_str(), a.name.as_str()));
+        let artists = openable_by_id(filtered.artists.items.iter().filter_map(|w| w.data.as_ref()).map(artist_ref_from_hit).collect(), |a| (a.id.as_str(), a.name.as_str()));
+        assert_eq!((albums.len(), albums[0].name.as_str(), artists.len(), artists[0].name.as_str()), (1, "Real Record", 1, "Real Artist"));
+
+        // hit_image selection, hit_id, unknown shapes, error classification, and request body.
+        let mk_img = |widths: &[u32]| ImageSet {
+            sources: widths.iter().map(|w| ImageSourceJson { url: Some(format!("w{w}")), width: Some(*w), height: Some(*w) }).collect(),
+        };
+        assert_eq!(hit_image(Some(&mk_img(&[640, 160, 320]))).as_deref(), Some("w320"));
+        assert_eq!(hit_image(Some(&mk_img(&[300, 64, 640]))).as_deref(), Some("w300"));
+        assert_eq!(hit_image(Some(&mk_img(&[64, 160]))).as_deref(), Some("w160"));
+        let unsized_img = ImageSet { sources: vec![ImageSourceJson { url: Some("unsized".into()), width: None, height: None }] };
+        assert_eq!(hit_image(Some(&unsized_img)).as_deref(), Some("unsized"));
+        assert_eq!((hit_image(None), hit_image(Some(&mk_img(&[])))), (None, None));
+
+        assert_eq!(hit_id(Some("spotify:user:alice:playlist:0123456789ABCDEFGHIJKL")), "0123456789ABCDEFGHIJKL");
+        assert_eq!(hit_id(Some("spotify:track:1abcdefghijklmnopqrstu")), "1abcdefghijklmnopqrstu");
+        assert_eq!(hit_id(None), "");
+
+        let weird = parse_search_desktop_payload(br#"{"weird":true,"data":{"searchV2":{"tracksV2":{"somethingElse":[1,2]}}}}"#).unwrap();
+        assert!(weird.tracksV2.items.is_empty() && weird.albumsV2.items.is_empty() && weird.artists.items.is_empty());
+        let bare = search_v2(r#""tracksV2":{"items":[{"item":{"data":{"uri":"spotify:track:2abcdefghijklmnopqrstu"}}}]}"#);
+        let bare_track = track_ref_from_hit(bare.tracksV2.items[0].item.as_ref().unwrap().data.as_ref().unwrap());
+        assert_eq!((bare_track.id.as_str(), bare_track.name.as_str(), bare_track.duration_ms), ("2abcdefghijklmnopqrstu", "", 0));
+
+        for rejected in [
+            br#"{"errors":[{"message":"PersistedQueryNotFound"}]}"#.as_slice(),
+            br#"{"data":null,"errors":[{"message":"bad hash"}]}"#.as_slice(),
+            br#"{"data":{}}"#.as_slice(),
+            b"not json".as_slice(),
+        ] {
+            assert!(parse_search_desktop_payload(rejected).is_err());
+        }
+        for (kind, status, expected) in [
+            (ErrorKind::FailedPrecondition, Some(400), true),
+            (ErrorKind::NotFound, Some(404), true),
+            (ErrorKind::Unauthenticated, Some(401), false),
+            (ErrorKind::PermissionDenied, Some(403), false),
+            (ErrorKind::Unavailable, Some(503), false),
+            (ErrorKind::Unavailable, Some(429), false),
+            (ErrorKind::Unavailable, None, false),
+        ] {
+            assert_eq!(pathfinder_http_retries_next_hash(kind, status), expected);
+        }
+        assert_eq!(json_u32(serde_json::from_str::<DurationJson>(r#"{"totalMilliseconds":184000}"#).unwrap().totalMilliseconds.as_ref()), Some(184_000));
+        assert_eq!(json_u32(serde_json::from_str::<DurationJson>(r#"{"totalMilliseconds":"bad"}"#).unwrap().totalMilliseconds.as_ref()), None);
+
+        let body: serde_json::Value = serde_json::from_str(&search_desktop_body("fire & ice?", 10, SEARCH_DESKTOP_HASHES[0])).unwrap();
+        assert_eq!((&body["operationName"], &body["extensions"]["persistedQuery"]["sha256Hash"], &body["variables"]["searchTerm"], &body["variables"]["limit"]),
+            (&json!("searchDesktop"), &json!(SEARCH_DESKTOP_HASHES[0]), &json!("fire & ice?"), &json!(10)));
+        let clamped: serde_json::Value = serde_json::from_str(&search_desktop_body("q", 5000, SEARCH_DESKTOP_HASHES[0])).unwrap();
+        assert_eq!(clamped["variables"]["limit"], 50);
+    }
+
+    #[test]
+    fn songwriter_discovery_and_limits() {
+        assert_eq!(normalize_playlist_title(" \u{2003}Written\u{00a0}BY  BÉYONCÉ\u{202f} "), "written by béyoncé");
+        assert_eq!(songwriter_playlist_title("  BÉYONCÉ  ").as_deref(), Some("Written by BÉYONCÉ"));
+
+        let mk = |uri: &str, name: &str, owner_id: &str| PlaylistRef {
+            uri: uri.to_owned(),
+            name: name.to_owned(),
+            owner_id: owner_id.to_owned(),
+            ..PlaylistRef::default()
+        };
+        let official = mk("spotify:user:spotify:playlist:0123456789ABCDEFGHIJKL", " Written\u{00a0}by  BEYONCÉ ", "spotify");
+        let selected = official_songwriter_candidate(&[official.clone()], "Beyoncé").unwrap().unwrap();
+        assert_eq!((selected.id.as_str(), selected.uri.as_str()), ("0123456789ABCDEFGHIJKL", "spotify:user:spotify:playlist:0123456789ABCDEFGHIJKL"));
+        assert_eq!(official_songwriter_candidate(&[official.clone(), official.clone()], "Beyoncé").unwrap().unwrap().id, selected.id);
+        assert!(official_songwriter_candidate(&[
+            mk("spotify:user:alice:playlist:0123456789ABCDEFGHIJKL", "Written by Beyoncé", "alice"),
+            mk("https://open.spotify.com/playlist/not-a-uri", "Written by Beyoncé", "spotify"),
+            mk("spotify:album:0123456789ABCDEFGHIJKL", "Written by Beyoncé", "spotify"),
+        ], "Beyoncé").unwrap().is_none());
+        let second = mk("spotify:user:spotify:playlist:1123456789ABCDEFGHIJKL", "Written by Beyoncé", "spotify");
+        assert!(official_songwriter_candidate(&[official, second], "Beyoncé").unwrap_err().contains("ambiguous"));
+        assert_eq!(official_playlist_owner(&SpotifyUri::from_uri("spotify:user:spotify:playlist:0123456789ABCDEFGHIJKL").unwrap()), Some("spotify"));
+        assert!(official_playlist_owner(&SpotifyUri::from_uri("spotify:user:alice:playlist:0123456789ABCDEFGHIJKL").unwrap()).is_none());
+
+        let ids = [
+            "2abcdefghijklmnopqrstu", "3abcdefghijklmnopqrstu", "4abcdefghijklmnopqrstu",
+            "5abcdefghijklmnopqrstu", "6abcdefghijklmnopqrstu", "7abcdefghijklmnopqrstu",
+            "0abcdefghijklmnopqrstu", "0bcdefghijklmnopqrstuv", "0cdefghijklmnopqrstuvw",
+            "0defghijklmnopqrstuvwx", "0efghijklmnopqrstuvwxy",
+        ];
+        let items: Vec<_> = ids.iter().map(|id| (track_uri_t(id), None)).collect();
+        let resolved: Vec<_> = items.iter().rev().enumerate().map(|(rev_i, (uri, _))| TrackRef {
+            id: id_of(uri),
+            uri: uri_of(uri),
+            name: format!("Song {}", ids.len() - rev_i - 1),
+            ..TrackRef::default()
+        }).collect();
+        let tracks = playlist_tracks_from_resolved(&limited_playlist_items(&items, SONGWRITER_TRACK_LIMIT), resolved);
+        assert_eq!(tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["Song 0", "Song 1", "Song 2", "Song 3", "Song 4", "Song 5", "Song 6", "Song 7", "Song 8", "Song 9"]);
+    }
+
+    #[test]
+    fn track_credits_grouping_and_ids() {
+        let body = r#"{"data":{"trackUnion":{"__typename":"Track","name":"Cruel Summer","creditsTrait":{
+            "contributors":{"items":[
+                {"name":"Taylor Swift","role":"main artist","uri":"spotify:artist:06HL4z0CvFAxyc27GXpf02","roleGroup":{"name":"Performers"}},
+                {"name":"Annie Clark","role":"composer","uri":"spotify:artist:2XecPkCBJp99480lrtKlIp","roleGroup":{"name":"Writers"}},
+                {"name":"Annie Clark","role":"lyricist","uri":"spotify:artist:2XecPkCBJp99480lrtKlIp","url":"https://artists.spotify.com/songwriter/1pTJCipDqvUaFmILQLnMsC","roleGroup":{"name":"Writers"}},
+                {"name":"Annie Clark","role":"composer","uri":"spotify:artist:06HL4z0CvFAxyc27GXpf02","roleGroup":{"name":"Writers"}},
+                {"name":"Uncredited Ghost","role":"composer","roleGroup":{"name":"Writers"}},
+                {"name":"Linked By Reference","role":"producer","reference":{"url":"https://example.invalid/ref"},"roleGroup":{"name":"Producers"}},
+                {"name":"Ungrouped Person","role":"engineer"},
+                {"role":"nameless","roleGroup":{"name":"Writers"}}
+            ]},
+            "sources":{"items":[{"name":"Republic Records"},{"name":"Big Machine"}]}
+        }}}}"#;
+        let parsed: GqlResponse<CreditsDataJson> = serde_json::from_str(body).unwrap();
+        let credits = track_credits_from_query(&parsed, "spotify:track:1BxfuPKGuaTgP7aM0Bbdwr");
+        assert_eq!((credits.track_name.as_str(), credits.source.as_str()), ("Cruel Summer", "Republic Records, Big Machine"));
+        assert_eq!(credits.groups.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Performers", "Writers", "Producers", "Other"]);
+        let writers = &credits.groups[1].contributors;
+        assert_eq!(writers.len(), 3);
+        assert_eq!((writers[0].name.as_str(), writers[0].subroles.as_slice(), writers[0].id.as_str(), writers[0].url.as_str()),
+            ("Annie Clark", &["composer".into(), "lyricist".into()][..], "2XecPkCBJp99480lrtKlIp", "https://artists.spotify.com/songwriter/1pTJCipDqvUaFmILQLnMsC"));
+        assert_eq!((writers[1].id.as_str(), writers[2].id.as_str(), writers[2].url.as_str()), ("06HL4z0CvFAxyc27GXpf02", "", ""));
+        assert_eq!(credits.groups[2].contributors[0].url, "https://example.invalid/ref");
+
+        assert_eq!(credit_artist_id("spotify:artist:2XecPkCBJp99480lrtKlIp"), "2XecPkCBJp99480lrtKlIp");
+        for bad in ["spotify:songwriter:1pTJCipDqvUaFmILQLnMsC", "spotify:artist:x", "spotify:artist:bad/id"] {
+            assert_eq!(credit_artist_id(bad), "");
+        }
+    }
+
+    #[test]
+    fn artist_overview_pick_playcounts_and_catalogue() {
+        // Artist Pick union arms & unknown rejection.
+        let pinned = |comment: &str, item: &str| {
+            let body = format!(r#"{{"data":{{"artistUnion":{{"profile":{{"pinnedItem":{{"comment":{comment},"itemV2":{{"data":{item}}}}}}}}}}}}}"#);
+            parse_artist_overview_payload(body.as_bytes()).unwrap().overview.artist_pick
+        };
+        let track_pick = pinned(r#""  On repeat all summer.  ""#, r#"{
+            "__typename":"Track","uri":"spotify:track:5aAx2yzptFyBCsvcXQqvcc","name":"Salt Flats",
+            "artists":{"items":[{"uri":"spotify:artist:1a2b3c4d5e6f7g8h9i0jkl","profile":{"name":"Mora Vex"}}]},
+            "albumOfTrack":{"uri":"spotify:album:0abcdefghijklmnopqrstu","name":"Salt Flats","coverArt":{"sources":[{"url":"cover","width":640}]}},
+            "duration":{"totalMilliseconds":214000}
+        }"#).unwrap();
+        assert_eq!(track_pick.comment.as_deref(), Some("On repeat all summer."));
+        assert!(matches!(track_pick.item, ArtistPickItem::Track(t) if t.name == "Salt Flats" && t.duration_ms == 214_000 && t.cover_url == "cover"));
+
+        let album_pick = pinned("null", r#"{
+            "__typename":"Album","uri":"spotify:album:0abcdefghijklmnopqrstu","name":"Low Country",
+            "artists":{"items":[{"uri":"spotify:artist:1a2b3c4d5e6f7g8h9i0jkl","profile":{"name":"Mora Vex"}}]},
+            "coverArt":{"sources":[{"url":"sleeve","width":640}]},"date":{"year":2024}
+        }"#).unwrap();
+        assert!(album_pick.comment.is_none());
+        assert!(matches!(album_pick.item, ArtistPickItem::Album(a) if a.name == "Low Country" && a.year == Some(2024)));
+
+        let pl_pick = pinned(r#""""#, r#"{
+            "__typename":"Playlist","uri":"spotify:playlist:0abcdefghijklmnopqrstu","name":"Late Shift",
+            "ownerV2":{"data":{"name":"Mora Vex","uri":"spotify:user:moravex"}},
+            "images":{"items":[{"sources":[{"url":"tile","width":640}]}]},"content":{"totalCount":46}
+        }"#).unwrap();
+        assert!(pl_pick.comment.is_none());
+        assert!(matches!(pl_pick.item, ArtistPickItem::Playlist(p) if p.name == "Late Shift" && p.tracks_total == 46));
+        for drop_item in [r#"{"__typename":"PreRelease","uri":"spotify:prerelease:x"}"#, r#"{"__typename":"Track","name":"No id"}"#, "null"] {
+            assert!(pinned("null", drop_item).is_none());
+        }
+
+        // Album playcount query body, parsing, and null tolerance.
+        let aq: serde_json::Value = serde_json::from_str(&album_tracks_body("spotify:album:abc", 300, 17)).unwrap();
+        assert_eq!((&aq["operationName"], &aq["extensions"]["persistedQuery"]["sha256Hash"], &aq["variables"]["uri"], &aq["variables"]["offset"], &aq["variables"]["limit"]),
+            (&json!("queryAlbumTracks"), &json!(ALBUM_TRACKS_QUERY_HASH), &json!("spotify:album:abc"), &json!(300), &json!(17)));
+        let parsed: GqlResponse<AlbumCountsData> = serde_json::from_str(r#"{"data":{"albumUnion":{"tracksV2":{"items":[
+            {"track":{"uri":"spotify:track:one","playcount":"1234567"}},
+            {"track":{"uri":"spotify:track:two","playcount":42}},
+            {"track":{"uri":"spotify:track:zero","playcount":"0"}},
+            {"track":{"uri":"spotify:track:missing"}},
+            {"track":null}
+        ]}}}}"#).unwrap();
+        let mut counts = HashMap::new();
+        collect_playcount_items(parsed.data.as_ref().unwrap().albumUnion.as_ref().unwrap().tracksV2.as_ref().unwrap(), &mut counts);
+        let mut rows = vec![
+            TrackRef { uri: "spotify:track:one".into(), ..TrackRef::default() },
+            TrackRef { uri: "spotify:track:two".into(), ..TrackRef::default() },
+            TrackRef { uri: "spotify:track:zero".into(), ..TrackRef::default() },
+        ];
+        apply_playcounts(&mut rows, &counts);
+        assert_eq!((rows[0].play_count, rows[1].play_count, rows[2].play_count), (Some(1_234_567), Some(42), None));
+        for null_body in [r#"{"data":null}"#, r#"{"data":{"albumUnion":null}}"#, r#"{"data":{"albumUnion":{"tracksV2":null}}}"#, r#"{"data":{"albumUnion":{"tracksV2":{"items":null}}}}"#] {
+            let p: GqlResponse<AlbumCountsData> = serde_json::from_str(null_body).unwrap();
+            let mut c = HashMap::new();
+            if let Some(items) = p.data.as_ref().and_then(|d| d.albumUnion.as_ref()).and_then(|a| a.tracksV2.as_ref()) {
+                collect_playcount_items(items, &mut c);
+            }
+            assert!(c.is_empty());
+        }
+
+        // Artist overview full parse, gallery zero-dimension degradation, rotation, schemas, and metadata4 fallback.
+        let overview = parse_artist_overview_payload(br#"{"data":{"artistUnion":{
+            "profile":{"biography":{"text":"  A real biography.\nSecond paragraph.  "}},
+            "visuals":{
+                "avatarImage":{"sources":[{"url":"header-small","width":320,"height":320},{"url":"header-large","width":1200,"height":1200}]},
+                "gallery":{"items":[
+                    {"sources":[{"url":"bio-small","width":400,"height":268},{"url":"bio-large","width":1600,"height":1072}]},
+                    {"sources":[{"url":"bio-second","width":1800}]},
+                    {"sources":[{"url":"zeroed","width":0,"height":0}]}
+                ]}
+            },
+            "stats":{"followers":1200,"monthlyListeners":"3400","worldRank":42,"topCities":{"items":[
+                {"city":"London","country":"GB","region":"England","numberOfListeners":900},
+                {"city":"Sparse City","country":null,"numberOfListeners":null},
+                {"city":null,"numberOfListeners":1}
+            ]}},
+            "discography":{
+                "topTracks":{"items":[{"track":{"uri":"spotify:track:first","playcount":"99"}},{"track":null},{"track":{"uri":"spotify:track:zero","playcount":0}}]},
+                "popularReleasesAlbums":{"items":[
+                    {"uri":"spotify:album:first","name":"Album One","date":{"year":2024},
+                     "coverArt":{"sources":[{"url":"small","width":64},{"url":"cover-one","width":300}]},
+                     "artists":{"items":[{"uri":"spotify:artist:owner","profile":{"name":"Owner"}}]}},
+                    {"uri":"spotify:album:second","name":"Album Two"}
+                ]},
+                "popularReleasesSingles":{"items":[{"uri":"spotify:album:single","name":"Single One"}]},
+                "popularReleasesCompilations":null
+            },
+            "relatedContent":{"relatedArtists":{"items":[
+                {"uri":"spotify:artist:related","profile":{"name":"Related"},
+                 "visuals":{"avatarImage":{"sources":[{"url":"related-large","width":640},{"url":"related-right","width":320}]}}},
+                {"uri":null,"profile":{"name":"Not a card"}}
+            ]}}
+        }}}"#).unwrap();
+        assert_eq!(overview.overview.biography.as_deref(), Some("A real biography.\nSecond paragraph."));
+        assert_eq!(overview.overview.header_image_url.as_deref(), Some("header-large"));
+        assert_eq!(overview.overview.biography_images, vec![
+            ArtistImage { url: "bio-large".into(), width: Some(1600), height: Some(1072) },
+            ArtistImage { url: "bio-second".into(), width: Some(1800), height: None },
+            ArtistImage { url: "zeroed".into(), width: None, height: None },
+        ]);
+        assert_eq!((overview.overview.followers, overview.overview.monthly_listeners, overview.overview.world_rank), (Some(1200), Some(3400), Some(42)));
+        assert_eq!((overview.overview.top_cities.len(), overview.overview.top_cities[1].country.as_str(), overview.overview.top_cities[1].listeners), (2, "", None));
+        assert_eq!(overview.overview.popular_releases.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Album One", "Album Two", "Single One"]);
+        assert_eq!((overview.overview.popular_releases[0].cover_url.as_str(), overview.overview.related_artists.len(), overview.overview.related_artists[0].cover_url.as_str()),
+            ("cover-one", 1, "related-right"));
+        assert_eq!((overview.top_playcounts.get("spotify:track:first"), overview.top_playcounts.get("spotify:track:zero")), (Some(&99), None));
+
+        let mut last_error = String::new();
+        assert!(accept_artist_overview_attempt(&mut last_error, Ok(br#"{"errors":[{"message":"PersistedQueryNotFound"}]}"#.to_vec())).is_none());
+        assert!(last_error.contains("rejected"));
+        let sparse = accept_artist_overview_attempt(
+            &mut last_error,
+            Ok(br#"{"data":{"artistUnion":{"profile":null,"stats":null,"discography":{"popularReleasesAlbums":{"items":[{"uri":"spotify:album:sparse","name":null,"coverArt":{"sources":null},"artists":{"items":null}}]}}}}}"#.to_vec()),
+        ).unwrap();
+        assert!(sparse.overview.biography.is_none() && sparse.overview.popular_releases.is_empty() && sparse.top_playcounts.is_empty());
+
+        let bodies: Vec<serde_json::Value> = ARTIST_OVERVIEW_SCHEMAS
+            .iter()
+            .map(|s| serde_json::from_str(&artist_overview_body("spotify:artist:id", *s)).unwrap())
+            .collect();
+        assert_eq!(bodies[0]["variables"], json!({"uri": "spotify:artist:id", "locale": ""}));
+        assert_eq!(bodies[1]["variables"], json!({"uri": "spotify:artist:id", "locale": "", "preReleaseV2": false}));
+        assert_eq!(bodies[2]["variables"], json!({"uri": "spotify:artist:id", "preReleaseV2": false}));
+        assert_eq!(bodies[3]["variables"], json!({"uri": "spotify:artist:id"}));
+
+        let mut artist = test_artist("0123456789ABCDEFGHIJKL", "Artist");
+        artist.popularity = 73;
+        artist.portrait_group = Images(vec![image(ImageSize::SMALL, 0xa1), image(ImageSize::LARGE, 0xa2)]);
+        artist.biographies.0.push(Biography {
+            text: "Metadata biography".into(),
+            portraits: Images(vec![image(ImageSize::SMALL, 0xb1), image(ImageSize::LARGE, 0xb2)]),
+            portrait_group: Vec::new(),
+        });
+        let mut rel = test_artist("1123456789ABCDEFGHIJKL", "Related");
+        rel.portrait_group = Images(vec![image(ImageSize::DEFAULT, 0xef)]);
+        artist.related = Artists(vec![rel]);
+        let fallback = merge_artist_overview(&artist, None, None).unwrap();
+        assert_eq!((fallback.biography.as_deref(), fallback.popularity, fallback.related_artists.len()), (Some("Metadata biography"), Some(73), 1));
+        assert_eq!(fallback.biography_images, vec![ArtistImage { url: format!("{COVER_BASE}{}", "b2".repeat(20)), width: Some(300), height: Some(300) }]);
+
+        // Catalogue release selection, round-robin paging, year sorting, and official discography dates.
+        assert_eq!(selected_release_group_indices(&[]).unwrap(), [0, 1, 2, 3]);
+        assert_eq!(selected_release_group_indices(&["singles".into(), "albums".into()]).unwrap(), [1, 0]);
+        assert!(selected_release_group_indices(&["podcasts".into()]).is_err());
+
+        let groups = [
+            vec![album_uri_t("0abcdefghijklmnopqrst0"), album_uri_t("0abcdefghijklmnopqrst1"), album_uri_t("0abcdefghijklmnopqrst2")],
+            vec![album_uri_t("0abcdefghijklmnopqrst3"), album_uri_t("0abcdefghijklmnopqrst4"), album_uri_t("0abcdefghijklmnopqrst5")],
+            vec![album_uri_t("0abcdefghijklmnopqrst6"), album_uri_t("0abcdefghijklmnopqrst7"), album_uri_t("0abcdefghijklmnopqrst8")],
+            vec![album_uri_t("0abcdefghijklmnopqrst9"), album_uri_t("0abcdefghijklmnopqrstA"), album_uri_t("0abcdefghijklmnopqrstB")],
+        ];
+        let rr = balanced_artist_release_page(&groups, INITIAL_ARTIST_RELEASES);
+        assert_eq!(rr.iter().map(|(_, u)| id_of(u)).collect::<Vec<_>>(), [
+            "0abcdefghijklmnopqrst0", "0abcdefghijklmnopqrst3", "0abcdefghijklmnopqrst6", "0abcdefghijklmnopqrst9",
+            "0abcdefghijklmnopqrst1", "0abcdefghijklmnopqrst4", "0abcdefghijklmnopqrst7", "0abcdefghijklmnopqrstA",
+            "0abcdefghijklmnopqrst2", "0abcdefghijklmnopqrst5", "0abcdefghijklmnopqrst8", "0abcdefghijklmnopqrstB",
+        ]);
+        let sparse_groups = [vec![album_uri_t("0abcdefghijklmnopqrstu"), album_uri_t("1abcdefghijklmnopqrstu")], Vec::new(), vec![album_uri_t("2abcdefghijklmnopqrstu")], Vec::new()];
+        let sp_page = balanced_artist_release_page(&sparse_groups, INITIAL_ARTIST_RELEASES);
+        assert_eq!(sp_page.iter().map(|(g, u)| (*g, id_of(u))).collect::<Vec<_>>(),
+            [(0, "0abcdefghijklmnopqrstu".into()), (2, "2abcdefghijklmnopqrstu".into()), (0, "1abcdefghijklmnopqrstu".into())]);
+
+        let seed = |name: &str, year| CatalogueReleaseSeed {
+            header: AlbumBrowse { album: AlbumRef { name: name.into(), year, ..Default::default() }, ..Default::default() },
+            track_uris: Vec::new(),
+        };
+        let mut releases = vec![seed("old album", Some(2010)), seed("new single", Some(2024)), seed("recent album", Some(2023)), seed("new album", Some(2024)), seed("undated", None)];
+        order_catalogue_manifest(&mut releases, 3);
+        assert_eq!(releases.iter().map(|r| r.header.album.name.as_str()).collect::<Vec<_>>(), ["new single", "new album", "recent album", "old album", "undated"]);
+        let mut single_group = releases.clone();
+        single_group.reverse();
+        let before: Vec<_> = single_group.iter().map(|r| r.header.album.name.clone()).collect();
+        order_catalogue_manifest(&mut single_group, 1);
+        assert_eq!(single_group.iter().map(|r| r.header.album.name.clone()).collect::<Vec<_>>(), before);
+
+        let (albums_p, consumed, total) = parse_artist_discography_page(br#"{"data":{"artistUnion":{"discography":{"albums":{"totalCount":2,"items":[
+            {"releases":{"items":[{"uri":"spotify:album:0abcdefghijklmnopqrstu","date":{"isoString":"2025-10-03T00:00:00Z","year":2025}},{"uri":"spotify:album:1abcdefghijklmnopqrstu","date":{"isoString":"2025-10-03T00:00:00Z","year":2025}}]}},
+            {"releases":{"items":[{"uri":"spotify:album:2abcdefghijklmnopqrstu","date":{"isoString":"2024-04-19T00:00:00Z","year":2024}}]}}
+        ]}}}}}"#, 0).unwrap();
+        assert_eq!((consumed, total), (2, 2));
+        let (singles_p, _, _) = parse_artist_discography_page(br#"{"data":{"artistUnion":{"discography":{"singles":{"totalCount":2,"items":[
+            {"releases":{"items":[{"uri":"spotify:album:3abcdefghijklmnopqrstu","date":{"isoString":"2025-10-03T00:00:00Z","year":2025}}]}},
+            {"releases":{"items":[{"uri":"spotify:album:4abcdefghijklmnopqrstu","date":{"isoString":"2025-09-01T00:00:00Z","year":2025}}]}}
+        ]}}}}}"#, 1).unwrap();
+        assert_eq!(merge_official_discography([albums_p, singles_p]).iter().map(id_of).collect::<Vec<_>>(),
+            ["0abcdefghijklmnopqrstu", "3abcdefghijklmnopqrstu", "4abcdefghijklmnopqrstu", "2abcdefghijklmnopqrstu"]);
+        let disc_body: serde_json::Value = serde_json::from_str(&artist_discography_body("spotify:artist:id", 1, 20, 40).unwrap()).unwrap();
+        assert_eq!((&disc_body["operationName"], &disc_body["variables"]["order"], &disc_body["extensions"]["persistedQuery"]["sha256Hash"]),
+            (&json!("queryArtistDiscographySingles"), &json!("DATE_DESC"), &json!(ARTIST_DISCOGRAPHY_HASH)));
+    }
+
+    #[test]
+    fn radio_and_apollo_parsers() {
+        let InspiredBySource::Tracks(tracks) = parse_inspired_by(br#"{"mediaItems":[
+            {"uri":"spotify:track:0123456789ABCDEFGHIJKL"},{"uri":7},
+            {"uri":"spotify:episode:0123456789ABCDEFGHIJKL"},{"uri":"spotify:track:1123456789ABCDEFGHIJKL"}
+        ],"futureField":true}"#).unwrap() else { panic!("expected tracks") };
+        assert_eq!(tracks.iter().map(uri_of).collect::<Vec<_>>(), ["spotify:track:0123456789ABCDEFGHIJKL", "spotify:track:1123456789ABCDEFGHIJKL"]);
+        let InspiredBySource::Playlist(pl) = parse_inspired_by(br#"{"result":{"context":{"uri":"spotify:playlist:2123456789ABCDEFGHIJKL"}}}"#).unwrap() else { panic!("expected playlist") };
+        assert_eq!(uri_of(&pl), "spotify:playlist:2123456789ABCDEFGHIJKL");
+        assert!(parse_inspired_by(br#"{"mediaItems":[{"uri":null}]}"#).is_err() && parse_inspired_by(b"not json").is_err());
+
+        let attrs = |picture, picture_sizes| PlaylistAttributes {
+            name: String::new(), description: String::new(), picture, is_collaborative: false,
+            pl3_version: String::new(), is_deleted_by_owner: false, client_id: String::new(),
+            format: String::new(), format_attributes: Default::default(), picture_sizes,
+        };
+        let sizes = PictureSizes(vec![PictureSize { target_name: "default".into(), url: "https://i.scdn.co/image/from-size".into() }]);
+        assert_eq!(playlist_attributes_cover(&attrs(vec![0xAB, 0xCD], sizes.clone())).as_deref(), Some("https://i.scdn.co/image/abcd"));
+        assert_eq!(playlist_attributes_cover(&attrs(Vec::new(), sizes)).as_deref(), Some("https://i.scdn.co/image/from-size"));
+        assert_eq!(playlist_attributes_cover(&attrs(Vec::new(), PictureSizes(vec![PictureSize { target_name: "default".into(), url: String::new() }]))), None);
+
+        let apollo = parse_apollo_tracks(br#"{"tracks":[
+            {"original_gid":"0123456789ABCDEFGHIJKL"},
+            {"original_gid":"00000000000000000000000000000001"},
+            {"uri":"spotify:track:1123456789ABCDEFGHIJKL"},
+            {"original_gid":"bad","uri":"spotify:episode:2123456789ABCDEFGHIJKL"},
+            {"future":"ignored"}
+        ]}"#).unwrap();
+        assert_eq!((apollo.len(), uri_of(&apollo[0]).as_str(), uri_of(&apollo[2]).as_str()),
+            (3, "spotify:track:0123456789ABCDEFGHIJKL", "spotify:track:1123456789ABCDEFGHIJKL"));
+        assert!(matches!(apollo[1], SpotifyUri::Track { .. }) && parse_apollo_tracks(br#"{"tracks":"wrong"}"#).is_err());
+
+        assert!(matches!(parse_radio_seed("0123456789ABCDEFGHIJKL").unwrap(), RadioSeed::Track(u) if uri_of(&u) == "spotify:track:0123456789ABCDEFGHIJKL"));
+        assert!(matches!(parse_radio_seed("artist:0123456789ABCDEFGHIJKL").unwrap(), RadioSeed::Artist(u) if uri_of(&u) == "spotify:artist:0123456789ABCDEFGHIJKL"));
+        assert!(parse_radio_seed("artist:not-an-id").is_err());
+
+        let mk = |id: &str| TrackRef { id: id.into(), uri: format!("spotify:track:{id}"), name: id.into(), ..TrackRef::default() };
+        let mut ranked = vec![mk("first"), mk("seed"), mk("first"), mk("second")];
+        ranked.extend((0..60).map(|i| mk(&format!("rank-{i}"))));
+        let list = ranked_radio_tracks(mk("seed"), ranked);
+        assert_eq!((list.len(), list[0].id.as_str(), list[1].id.as_str(), list[2].id.as_str()), (MAX_RADIO_RECOMMENDATIONS + 1, "seed", "first", "second"));
+        assert_eq!(list.iter().filter(|t| t.id == "seed").count(), 1);
+        assert_eq!(list.iter().filter(|t| t.id == "first").count(), 1);
+    }
+
+    #[test]
+    fn bounded_cache_and_eviction_suite() {
+        let now = Instant::now();
+        let mut cache: BoundedCache<String, Option<u32>> = BoundedCache::new(4, option_ttl);
+        cache.insert_at("pos".into(), Some(42), now);
+        assert_eq!(cache.get_at(&"pos".into(), now + Duration::from_secs(60)), Some(Some(42)));
+        assert_eq!(cache.get_at(&"pos".into(), now + ARTIST_OVERVIEW_SUCCESS_TTL), None);
+
+        cache.insert_at("neg".into(), None, now);
+        assert_eq!(cache.get_at(&"neg".into(), now + ARTIST_OVERVIEW_FAILURE_TTL - Duration::from_millis(1)), Some(None));
+        assert_eq!(cache.get_at(&"neg".into(), now + ARTIST_OVERVIEW_FAILURE_TTL), None);
+
+        // Refresh never evicts; fresh key at capacity evicts the stalest resident.
+        let mut bounded: BoundedCache<String, Option<u32>> = BoundedCache::new(4, option_ttl);
+        for i in 0..4u64 {
+            bounded.insert_at(format!("k-{i}"), None, now + Duration::from_millis(i));
+        }
+        bounded.insert_at("k-1".into(), None, now + Duration::from_millis(4));
+        assert_eq!(bounded.entries.len(), 4);
+        assert!(bounded.entries.contains_key("k-0"));
+        bounded.insert_at("k-new".into(), None, now + Duration::from_millis(5));
+        assert_eq!(bounded.entries.len(), 4);
+        assert!(!bounded.entries.contains_key("k-0") && bounded.entries.contains_key("k-new"));
+
+        // Batched stalest-first eviction + batch clamping.
+        let mut batch_map: HashMap<String, Instant> = (0..64)
+            .map(|i| (i.to_string(), now + Duration::from_secs(i as u64)))
+            .collect();
+        evict_oldest_for_fresh_key(&mut batch_map, 64, 8, true, |stamp| *stamp);
+        assert_eq!(batch_map.len(), 56);
+        for i in 0..64 {
+            assert_eq!(batch_map.contains_key(&i.to_string()), i >= 8);
+        }
+        let mut small: HashMap<String, Instant> = [("only".into(), now)].into_iter().collect();
+        evict_oldest_for_fresh_key(&mut small, 1, FILE_IDS_EVICTION_BATCH, true, |stamp| *stamp);
+        assert!(small.is_empty());
+    }
+
+    #[test]
+    fn file_index_and_playlist_memo() {
+        let dir = TempDir::new();
+        let cache = dir.audio_cache();
+
+        // Episodes are never marked downloaded even with files on disk.
+        let (ep_audio, ep_video) = (file_id(0x7b), file_id(0x7c));
+        let mut ep = test_episode("1123456789ABCDEFGHIJKL", "Cached episode");
+        ep.audio.insert(AudioFileFormat::OGG_VORBIS_96, ep_audio);
+        ep.videos.push(ep_video);
+        let mut ep_row = episode_ref(&ep, String::new(), &us_policy(false)).track;
+        for (fid, bytes) in [(ep_video, b"video".as_slice()), (ep_audio, b"audio".as_slice())] {
+            let p = cache.file_path(fid).unwrap();
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, bytes).unwrap();
+        }
+        assert!(cached_track_ids(&[ep_row.id.clone()], Some(&cache)).is_empty() && !ep_row.cached);
+        ep_row.cached = true;
+        assert!(recompute_cached_marks(std::slice::from_mut(&mut ep_row), Some(&cache)) && !ep_row.cached);
+        assert!(cached_track_ids(&["1indexDDDDDDDDDDDDDDDD".into()], None).is_empty());
+
+        // Alternatives and played regional files are preserved across metadata refreshes.
+        let mut region = test_track("1indexAAAAAAAAAAAAAAAA", "Region", 1000, test_album("1indexBBBBBBBBBBBBBBBB", "A", Vec::new(), Default::default()), Vec::new());
+        region.alternatives = Tracks(vec![track_uri_t("1indexCCCCCCCCCCCCCCCC")]);
+        remember_track_files("1indexAAAAAAAAAAAAAAAA", &region);
+        {
+            let idx = FILE_IDS.read().unwrap();
+            let entry = idx.get("1indexAAAAAAAAAAAAAAAA").unwrap();
+            assert!(entry.files.is_empty() && entry.alternatives == ["1indexCCCCCCCCCCCCCCCC"]);
+        }
+
+        let (orig, sel) = (file_id(0xa1), file_id(0xa2));
+        let mut replaced = test_track("2indexAAAAAAAAAAAAAAAA", "Replaced", 1000, test_album("2indexCCCCCCCCCCCCCCCC", "A", Vec::new(), Default::default()), Vec::new());
+        replaced.files.insert(AudioFileFormat::OGG_VORBIS_96, orig);
+        replaced.alternatives = Tracks(vec![track_uri_t("2indexBBBBBBBBBBBBBBBB")]);
+        remember_track_files("2indexAAAAAAAAAAAAAAAA", &replaced);
+        remember_cached_file("2indexAAAAAAAAAAAAAAAA", sel);
+        remember_cached_file("2indexAAAAAAAAAAAAAAAA", sel);
+        remember_cached_file("2indexAAAAAAAAAAAAAAAA", orig);
+        {
+            let idx = FILE_IDS.read().unwrap();
+            let entry = idx.get("2indexAAAAAAAAAAAAAAAA").unwrap();
+            assert_eq!((entry.files.as_slice(), entry.alternatives.as_slice()), (&[orig, sel][..], &["2indexBBBBBBBBBBBBBBBB".to_owned()][..]));
+        }
+
+        let reg_file = file_id(0xa3);
+        let reg_track = test_track("3indexAAAAAAAAAAAAAAAA", "Reg", 1000, test_album("3indexBBBBBBBBBBBBBBBB", "A", Vec::new(), Default::default()), Vec::new());
+        cache.save_file(reg_file, &mut std::io::Cursor::new(b"complete regional file")).unwrap();
+        remember_cached_file("3indexAAAAAAAAAAAAAAAA", reg_file);
+        remember_track_files("3indexAAAAAAAAAAAAAAAA", &reg_track);
+        assert_eq!(cached_track_ids(&["3indexAAAAAAAAAAAAAAAA".into()], Some(&cache)), ["3indexAAAAAAAAAAAAAAAA"]);
+        assert!(missing_cached_track_ids(&["3indexAAAAAAAAAAAAAAAA".into()], &cache).is_empty());
+
+        // track_is_cached records hits into cache_index.
+        let idx_file = file_id(0x5c);
+        let mut idx_track = test_track("4indexAAAAAAAAAAAAAAAA", "Indexed", 1000, test_album("4indexBBBBBBBBBBBBBBBB", "A", Vec::new(), Default::default()), Vec::new());
+        idx_track.files.insert(AudioFileFormat::OGG_VORBIS_96, idx_file);
+        let idx_path = cache.file_path(idx_file).unwrap();
+        std::fs::create_dir_all(idx_path.parent().unwrap()).unwrap();
+        std::fs::write(&idx_path, b"cached before index").unwrap();
+        crate::cache_index::install(dir.0.join("audio-index.json"), vec![idx_file]);
+        assert_eq!(crate::cache_index::cached_among(["4indexAAAAAAAAAAAAAAAA"], &cache), None);
+        assert!(track_is_cached("4indexAAAAAAAAAAAAAAAA", &idx_track, Some(&cache)));
+        assert_eq!(crate::cache_index::cached_among(["4indexAAAAAAAAAAAAAAAA"], &cache), Some(vec!["4indexAAAAAAAAAAAAAAAA".into()]));
+        crate::cache_index::uninstall();
+
+        // Playlist rows key & revision/policy memoization + mark re-derivation.
+        let policy = us_policy(false);
+        let key = playlist_rows_key("me", "abc", &policy).unwrap();
+        assert_eq!(playlist_rows_key("me", "abc", &policy), Some(key.clone()));
+        assert_ne!(playlist_rows_key("me", "abd", &policy), Some(key.clone()));
+        assert_ne!(playlist_rows_key("you", "abc", &policy), Some(key.clone()));
+        assert_eq!(playlist_rows_key("me", "", &policy), None);
+        for moved in [
+            AvailabilityPolicy { country: "DE".into(), ..policy.clone() },
+            AvailabilityPolicy { catalogue: "free".into(), ..policy.clone() },
+            AvailabilityPolicy { filter_explicit: true, ..policy.clone() },
+        ] {
+            assert_ne!(playlist_rows_key("me", "abc", &moved), Some(key.clone()));
+        }
+
+        let memo_id = "1memoAAAAAAAAAAAAAAAAA";
+        let memo_file = file_id(0x5a);
+        let mut memo_meta = test_track(memo_id, "Memoized", 1000, test_album("1memoBBBBBBBBBBBBBBBBB", "A", Vec::new(), Default::default()), Vec::new());
+        memo_meta.files.insert(AudioFileFormat::OGG_VORBIS_96, memo_file);
+        remember_track_files(memo_id, &memo_meta);
+        let stored = TrackRef { id: memo_id.into(), uri: format!("spotify:track:{memo_id}"), name: "Memoized".into(), added_at: Some(1_700_000_000_000), ..TrackRef::default() };
+        let items = |n: usize| vec![(track_uri_t("0123456789ABCDEFGHIJKL"), None); n];
+        remember_playlist_tracks(&policy, "memo-user", "1memoPlaylist", "rev-a", &items(1), &[stored.clone()]);
+
+        let memo_path = cache.file_path(memo_file).unwrap();
+        std::fs::create_dir_all(memo_path.parent().unwrap()).unwrap();
+        std::fs::write(&memo_path, b"audio").unwrap();
+        let hit = fresh_playlist_tracks(&policy, "memo-user", "1memoPlaylist", "rev-a", Some(&cache)).unwrap();
+        assert_eq!((hit.len(), hit[0].added_at, hit[0].cached), (1, Some(1_700_000_000_000), true));
+        std::fs::remove_file(&memo_path).unwrap();
+        assert!(!fresh_playlist_tracks(&policy, "memo-user", "1memoPlaylist", "rev-a", Some(&cache)).unwrap()[0].cached);
+
+        // Refuses moved revision, user, changed policy, empty revision, unknown row, partial resolve, and embargo.
+        assert!(fresh_playlist_tracks(&policy, "memo-user", "1memoPlaylist", "rev-b", Some(&cache)).is_none());
+        assert!(fresh_playlist_tracks(&policy, "other-user", "1memoPlaylist", "rev-a", Some(&cache)).is_none());
+        for changed in [
+            AvailabilityPolicy { country: "DE".into(), ..policy.clone() },
+            AvailabilityPolicy { catalogue: "free".into(), ..policy.clone() },
+            AvailabilityPolicy { filter_explicit: true, ..policy.clone() },
+        ] {
+            assert!(fresh_playlist_tracks(&changed, "memo-user", "1memoPlaylist", "rev-a", None).is_none());
+        }
+        remember_playlist_tracks(&policy, "memo-user", "1memoEmpty", "", &items(1), &[stored]);
+        assert!(fresh_playlist_tracks(&policy, "memo-user", "1memoEmpty", "", Some(&cache)).is_none());
+
+        let unknown = TrackRef { id: "1memoCCCCCCCCCCCCCCCCC".into(), ..TrackRef::default() };
+        remember_playlist_tracks(&policy, "memo-user", "1memoUnknown", "rev-c", &items(1), &[unknown]);
+        assert!(fresh_playlist_tracks(&policy, "memo-user", "1memoUnknown", "rev-c", Some(&cache)).is_none());
+
+        let rows = [
+            TrackRef { id: "1partialAAAAAAAAAAAAAAA".into(), ..TrackRef::default() },
+            TrackRef { id: "1partialBBBBBBBBBBBBBBB".into(), ..TrackRef::default() },
+        ];
+        remember_playlist_tracks(&policy, "partial-user", "1partialPl", "rev-a", &items(2), &rows[..1]);
+        assert!(fresh_playlist_tracks(&policy, "partial-user", "1partialPl", "rev-a", None).is_none());
+        remember_playlist_tracks(&policy, "partial-user", "1partialPl", "rev-a", &items(2), &rows);
+        assert!(fresh_playlist_tracks(&policy, "partial-user", "1partialPl", "rev-a", None).is_some());
+        let dup_rows = [rows[0].clone(), rows[0].clone(), rows[1].clone()];
+        remember_playlist_tracks(&policy, "partial-user", "1partialDup", "rev-a", &items(3), &dup_rows);
+        assert!(fresh_playlist_tracks(&policy, "partial-user", "1partialDup", "rev-a", None).is_some());
+        remember_playlist_tracks(&policy, "partial-user", "1partialDupLoss", "rev-a", &items(3), &dup_rows[..2]);
+        assert!(fresh_playlist_tracks(&policy, "partial-user", "1partialDupLoss", "rev-a", None).is_none());
+
+        let embargoed = [TrackRef { id: "1embargoAAAAAAAAAAAAAA".into(), unavailable: true, unavailable_reason: Some(RELEASE_EMBARGO_REASON.into()), ..TrackRef::default() }];
+        remember_playlist_tracks(&policy, "embargo-user", "1embargoPl", "rev-a", &items(1), &embargoed);
+        assert!(fresh_playlist_tracks(&policy, "embargo-user", "1embargoPl", "rev-a", None).is_none());
+        let settled = [TrackRef { id: "1embargoAAAAAAAAAAAAAA".into(), unavailable: true, unavailable_reason: Some("not available in your country".into()), ..TrackRef::default() }];
+        remember_playlist_tracks(&policy, "embargo-user", "1embargoSettled", "rev-a", &items(1), &settled);
+        assert!(fresh_playlist_tracks(&policy, "embargo-user", "1embargoSettled", "rev-a", None).is_some());
     }
 }

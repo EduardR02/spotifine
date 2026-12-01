@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use spotifine_common::atomic::replace_file_atomically;
-use spotifine_common::protocol::{
+use crate::atomic::write_bytes_atomic;
+use crate::types::{
     LoopRange, TimeRange, TrackEdit, TrackEditDefinition, TrackEditStatus,
 };
 
@@ -18,9 +17,7 @@ struct StoredEdits {
     version: u32,
     definitions: BTreeMap<String, StoredDefinition>,
     playlist_enablement: BTreeMap<String, BTreeSet<String>>,
-    /// Track ids that automatic playback skips for each playlist. This is
-    /// deliberately independent from edit definitions and their enablement:
-    /// exclusions remain meaningful even when a track has no custom edit.
+    /// Track ids skipped by automatic playback per playlist (independent of edit definitions).
     excluded_track_ids: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -51,6 +48,12 @@ impl StoredDefinition {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PlaylistSet {
+    Enablement,
+    Exclusions,
+}
+
 pub struct TrackEditStore {
     path: PathBuf,
     data: StoredEdits,
@@ -78,25 +81,16 @@ impl TrackEditStore {
                         definition.loop_range,
                     )?;
                 }
-                for (playlist_id, track_ids) in &data.playlist_enablement {
-                    validate_identifier("playlist id", playlist_id)?;
-                    for track_id in track_ids {
-                        validate_identifier("track id", track_id)?;
+                for map in [&data.playlist_enablement, &data.excluded_track_ids] {
+                    for (playlist_id, track_ids) in map {
+                        validate_identifier("playlist id", playlist_id)?;
+                        for track_id in track_ids {
+                            validate_identifier("track id", track_id)?;
+                        }
                     }
                 }
-                for (playlist_id, track_ids) in &data.excluded_track_ids {
-                    validate_identifier("playlist id", playlist_id)?;
-                    for track_id in track_ids {
-                        validate_identifier("track id", track_id)?;
-                    }
-                }
-                // Empty sets are not meaningful persisted state. Pruning
-                // them on load also keeps old hand-edited snapshots from
-                // growing entries that can never be queried.
-                data.playlist_enablement
-                    .retain(|_, tracks| !tracks.is_empty());
-                data.excluded_track_ids
-                    .retain(|_, tracks| !tracks.is_empty());
+                data.playlist_enablement.retain(|_, tracks| !tracks.is_empty());
+                data.excluded_track_ids.retain(|_, tracks| !tracks.is_empty());
                 data
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => StoredEdits {
@@ -113,8 +107,8 @@ impl TrackEditStore {
             load_error: None,
         })
     }
-    /// An empty store that never touches the disk: a presentation run starts
-    /// without the stored edits and its own edits end with it.
+
+    /// Empty store that never writes to disk.
     pub fn in_memory() -> Self {
         Self {
             path: PathBuf::new(),
@@ -219,36 +213,9 @@ impl TrackEditStore {
         track_id: &str,
         enabled: bool,
     ) -> Result<(), String> {
-        self.ensure_writable()?;
-        validate_identifier("playlist id", playlist_id)?;
-        validate_identifier("track id", track_id)?;
-        if enabled && !self.data.definitions.contains_key(track_id) {
-            return Err(
-                "cannot enable an edited version before its definition is saved".to_owned(),
-            );
-        }
-        let previous = self.data.playlist_enablement.clone();
-        if enabled {
-            self.data
-                .playlist_enablement
-                .entry(playlist_id.to_owned())
-                .or_default()
-                .insert(track_id.to_owned());
-        } else if let Some(tracks) = self.data.playlist_enablement.get_mut(playlist_id) {
-            tracks.remove(track_id);
-            if tracks.is_empty() {
-                self.data.playlist_enablement.remove(playlist_id);
-            }
-        }
-        if let Err(error) = self.persist() {
-            self.data.playlist_enablement = previous;
-            return Err(error);
-        }
-        Ok(())
+        self.set_playlist_member(PlaylistSet::Enablement, playlist_id, track_id, enabled)
     }
-    /// Returns whether a track is excluded from automatic playback in one
-    /// playlist. The query validates both identifiers so malformed requests
-    /// cannot accidentally address a different persisted entry.
+
     pub fn is_excluded(&self, playlist_id: &str, track_id: &str) -> Result<bool, String> {
         validate_identifier("playlist id", playlist_id)?;
         validate_identifier("track id", track_id)?;
@@ -259,8 +226,6 @@ impl TrackEditStore {
             .is_some_and(|tracks| tracks.contains(track_id)))
     }
 
-    /// Lists excluded track ids in stable order for a playlist browse
-    /// response. A missing playlist has no exclusions.
     pub fn list_excluded_track_ids(&self, playlist_id: &str) -> Result<Vec<String>, String> {
         validate_identifier("playlist id", playlist_id)?;
         Ok(self
@@ -271,32 +236,53 @@ impl TrackEditStore {
             .unwrap_or_default())
     }
 
-    /// Persists one playlist exclusion atomically. Exclusions intentionally do
-    /// not require an edit definition and survive deleting one.
     pub fn set_excluded(
         &mut self,
         playlist_id: &str,
         track_id: &str,
         excluded: bool,
     ) -> Result<(), String> {
+        self.set_playlist_member(PlaylistSet::Exclusions, playlist_id, track_id, excluded)
+    }
+
+    fn set_playlist_member(
+        &mut self,
+        which: PlaylistSet,
+        playlist_id: &str,
+        track_id: &str,
+        present: bool,
+    ) -> Result<(), String> {
         self.ensure_writable()?;
         validate_identifier("playlist id", playlist_id)?;
         validate_identifier("track id", track_id)?;
-        let previous = self.data.excluded_track_ids.clone();
-        if excluded {
-            self.data
-                .excluded_track_ids
-                .entry(playlist_id.to_owned())
+        if matches!(which, PlaylistSet::Enablement)
+            && present
+            && !self.data.definitions.contains_key(track_id)
+        {
+            return Err(
+                "cannot enable an edited version before its definition is saved".to_owned(),
+            );
+        }
+        let map = match which {
+            PlaylistSet::Enablement => &mut self.data.playlist_enablement,
+            PlaylistSet::Exclusions => &mut self.data.excluded_track_ids,
+        };
+        let previous = map.clone();
+        if present {
+            map.entry(playlist_id.to_owned())
                 .or_default()
                 .insert(track_id.to_owned());
-        } else if let Some(tracks) = self.data.excluded_track_ids.get_mut(playlist_id) {
+        } else if let Some(tracks) = map.get_mut(playlist_id) {
             tracks.remove(track_id);
             if tracks.is_empty() {
-                self.data.excluded_track_ids.remove(playlist_id);
+                map.remove(playlist_id);
             }
         }
         if let Err(error) = self.persist() {
-            self.data.excluded_track_ids = previous;
+            match which {
+                PlaylistSet::Enablement => self.data.playlist_enablement = previous,
+                PlaylistSet::Exclusions => self.data.excluded_track_ids = previous,
+            }
             return Err(error);
         }
         Ok(())
@@ -339,32 +325,14 @@ impl TrackEditStore {
         if self.path.as_os_str().is_empty() {
             return Ok(());
         }
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| "track edit store has no parent directory".to_owned())?;
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
         let bytes = serde_json::to_vec_pretty(&self.data)
             .map_err(|error| format!("could not serialize track edits: {error}"))?;
-        let temporary = self.path.with_extension("json.tmp");
-        let mut file = std::fs::File::create(&temporary)
-            .map_err(|error| format!("could not create {}: {error}", temporary.display()))?;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| format!("could not write {}: {error}", temporary.display()))?;
-        replace_file_atomically(&temporary, &self.path, true)
+        write_bytes_atomic(&self.path, &bytes, true)
             .map_err(|error| format!("could not install {}: {error}", self.path.display()))
     }
 }
 
-/// A transport view of one source track. Cut ranges are absent from this
-/// timeline; positions at a cut seam resolve to the first source millisecond
-/// after that cut.
-///
-/// Callers construct this only after [`validate_definition`] has accepted the
-/// cuts, so mapping can stay allocation-free and linear in the usually tiny
-/// edit list.
+/// Transport timeline view over validated cuts; seam positions map after the cut.
 #[derive(Clone, Copy, Debug)]
 pub struct EditTimeline<'a> {
     source_duration_ms: u32,
@@ -486,9 +454,35 @@ fn validate_range(label: &str, range: TimeRange, duration_ms: u32) -> Result<(),
 fn ranges_overlap(left: TimeRange, right: TimeRange) -> bool {
     left.start_ms < right.end_ms && right.start_ms < left.end_ms
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "renderer-{label}-{}-{seq}",
+                std::process::id(),
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            Self(root)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn range(start_ms: u32, end_ms: u32) -> TimeRange {
         TimeRange { start_ms, end_ms }
@@ -503,78 +497,30 @@ mod tests {
     }
 
     #[test]
-    fn validation_rejects_unsorted_overlap_and_out_of_bounds_ranges() {
-        assert!(
-            validate_definition(
-                "track",
-                10_000,
-                &[range(4_000, 6_000), range(2_000, 3_000)],
-                None
-            )
-            .is_err()
-        );
-        assert!(
-            validate_definition(
-                "track",
-                10_000,
-                &[range(2_000, 5_000), range(4_000, 6_000)],
-                None
-            )
-            .is_err()
-        );
-        assert!(validate_definition("track", 10_000, &[range(2_000, 11_000)], None).is_err());
-        assert!(
-            validate_definition("track", 10_000, &[], Some(loop_range(5_000, 5_000, 2))).is_err()
-        );
-        assert!(
-            validate_definition(
-                "track",
-                10_000,
-                &[range(2_000, 4_000)],
-                Some(loop_range(3_000, 6_000, 2))
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn validation_rejects_invalid_loop_play_counts() {
-        for play_count in [0, 1, 33, u32::MAX] {
-            assert!(
-                validate_definition(
-                    "track",
-                    10_000,
-                    &[],
-                    Some(loop_range(2_000, 4_000, play_count)),
-                )
-                .is_err()
-            );
+    fn validation_checks_ranges_play_counts_and_nonempty_remainder() {
+        for (cuts, lp) in [
+            (vec![range(4_000, 6_000), range(2_000, 3_000)], None),
+            (vec![range(2_000, 5_000), range(4_000, 6_000)], None),
+            (vec![range(2_000, 11_000)], None),
+            (vec![], Some(loop_range(5_000, 5_000, 2))),
+            (vec![range(2_000, 4_000)], Some(loop_range(3_000, 6_000, 2))),
+            (vec![range(0, 10_000)], None),
+            (vec![range(0, 4_000), range(4_000, 10_000)], None),
+        ] {
+            assert!(validate_definition("track", 10_000, &cuts, lp).is_err());
         }
-        assert!(
-            validate_definition("track", 10_000, &[], Some(loop_range(2_000, 4_000, 2))).is_ok()
-        );
-        assert!(
-            validate_definition("track", 10_000, &[], Some(loop_range(2_000, 4_000, 32))).is_ok()
-        );
-    }
-
-    #[test]
-    fn validation_rejects_cuts_that_remove_the_entire_track() {
-        assert!(validate_definition("track", 10_000, &[range(0, 10_000)], None).is_err());
-        assert!(
-            validate_definition(
-                "track",
-                10_000,
-                &[range(0, 4_000), range(4_000, 10_000)],
-                None,
-            )
-            .is_err()
-        );
         assert!(validate_definition("track", 10_000, &[range(0, 9_999)], None).is_ok());
+
+        for play_count in [0, 1, 33, u32::MAX] {
+            assert!(validate_definition("track", 10_000, &[], Some(loop_range(2_000, 4_000, play_count))).is_err());
+        }
+        for play_count in [2, 32] {
+            assert!(validate_definition("track", 10_000, &[], Some(loop_range(2_000, 4_000, play_count))).is_ok());
+        }
     }
 
     #[test]
-    fn edit_timeline_maps_identity_seams_and_multiple_cuts() {
+    fn edit_timeline_maps_identity_seams_multiple_cuts_and_monotonicity() {
         let identity = EditTimeline::new(10_000, &[]);
         assert_eq!(identity.compiled_duration_ms(), 10_000);
         for position in [0, 1, 4_999, 10_000, u32::MAX] {
@@ -591,70 +537,38 @@ mod tests {
         ];
         let timeline = EditTimeline::new(10_000, &cuts);
         assert_eq!(timeline.compiled_duration_ms(), 5_000);
-        assert_eq!(
-            timeline.source_to_compiled(500),
-            0,
-            "inside a cut maps to its seam"
-        );
-        assert_eq!(
-            timeline.compiled_to_source(0),
-            1_000,
-            "a seam maps after its cut"
-        );
+        assert_eq!(timeline.source_to_compiled(500), 0);
+        assert_eq!(timeline.compiled_to_source(0), 1_000);
         assert_eq!(timeline.source_to_compiled(4_000), 2_000);
-        assert_eq!(
-            timeline.compiled_to_source(2_000),
-            6_000,
-            "adjacent cuts at one seam are crossed together"
-        );
-        assert_eq!(
-            timeline.compiled_to_source(5_000),
-            10_000,
-            "an ending cut is skipped"
-        );
-
+        assert_eq!(timeline.compiled_to_source(2_000), 6_000);
+        assert_eq!(timeline.compiled_to_source(5_000), 10_000);
         for source in [1_000, 1_500, 2_999, 6_000, 7_500, 8_999, 10_000] {
-            assert_eq!(
-                timeline.compiled_to_source(timeline.source_to_compiled(source)),
-                source
-            );
+            assert_eq!(timeline.compiled_to_source(timeline.source_to_compiled(source)), source);
         }
-    }
 
-    #[test]
-    fn edit_timeline_is_monotonic_and_handles_an_all_but_one_ms_cut() {
-        let cuts = [range(0, 9_999)];
-        let timeline = EditTimeline::new(10_000, &cuts);
-        assert_eq!(timeline.compiled_duration_ms(), 1);
-        assert_eq!(timeline.compiled_to_source(0), 9_999);
-        assert_eq!(timeline.compiled_to_source(1), 10_000);
-
-        let mut previous = 0;
+        let almost_all_cuts = [range(0, 9_999)];
+        let almost_all = EditTimeline::new(10_000, &almost_all_cuts);
+        assert_eq!(almost_all.compiled_duration_ms(), 1);
+        assert_eq!(almost_all.compiled_to_source(0), 9_999);
+        assert_eq!(almost_all.compiled_to_source(1), 10_000);
+        let mut prev = 0;
         for source in 0..=10_000 {
-            let compiled = timeline.source_to_compiled(source);
-            assert!(compiled >= previous);
-            previous = compiled;
+            let compiled = almost_all.source_to_compiled(source);
+            assert!(compiled >= prev);
+            prev = compiled;
         }
-        let mut previous = 0;
-        for compiled in 0..=timeline.compiled_duration_ms() {
-            let source = timeline.compiled_to_source(compiled);
-            assert!(source >= previous);
-            previous = source;
+        prev = 0;
+        for compiled in 0..=almost_all.compiled_duration_ms() {
+            let source = almost_all.compiled_to_source(compiled);
+            assert!(source >= prev);
+            prev = source;
         }
     }
 
     #[test]
     fn only_an_enabled_playlist_context_resolves_an_edit() {
-        let root = std::env::temp_dir().join(format!(
-            "renderer-track-edit-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let mut store = TrackEditStore::load(&root).unwrap();
+        let dir = TempDir::new("track-edit");
+        let mut store = TrackEditStore::load(dir.path()).unwrap();
         store
             .save_definition("track".to_owned(), 10_000, vec![range(1_000, 2_000)], None)
             .unwrap();
@@ -665,122 +579,24 @@ mod tests {
         assert!(store.resolve("track", 10_000, "album:one").is_none());
         store.delete_definition("track").unwrap();
         assert!(!store.status("track", Some("one")).enabled);
-        let _ = std::fs::remove_dir_all(root);
     }
+
     #[test]
-    fn unreadable_snapshot_fails_closed_without_destroying_it() {
-        let root = std::env::temp_dir().join(format!(
-            "renderer-track-edit-corrupt-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join(STORE_FILE);
+    fn unreadable_and_invalid_snapshots_fail_closed_without_destroying_them() {
+        let dir = TempDir::new("track-edit-corrupt");
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let path = dir.path().join(STORE_FILE);
         let corrupt = b"{not valid json";
         std::fs::write(&path, corrupt).unwrap();
 
-        let mut store = TrackEditStore::load_or_empty(&root);
-        let save_error = store
-            .save_definition("track".to_owned(), 10_000, vec![range(1_000, 2_000)], None)
-            .unwrap_err();
-        assert!(save_error.contains("read-only"));
-        assert!(
-            store
-                .set_enabled("playlist", "track", true)
-                .unwrap_err()
-                .contains("read-only")
-        );
-        assert!(
-            store
-                .delete_definition("track")
-                .unwrap_err()
-                .contains("read-only")
-        );
+        let mut store = TrackEditStore::load_or_empty(dir.path());
+        assert!(store.save_definition("track".to_owned(), 10_000, vec![range(1_000, 2_000)], None).unwrap_err().contains("read-only"));
+        assert!(store.set_enabled("playlist", "track", true).unwrap_err().contains("read-only"));
+        assert!(store.delete_definition("track").unwrap_err().contains("read-only"));
         assert_eq!(std::fs::read(&path).unwrap(), corrupt);
 
-        let _ = std::fs::remove_dir_all(root);
-    }
-    #[test]
-    fn playlist_exclusions_round_trip_and_stay_independent() {
-        let root = std::env::temp_dir().join(format!(
-            "renderer-playlist-exclusion-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let mut store = TrackEditStore::load(&root).unwrap();
-        store.set_excluded("one", "track-a", true).unwrap();
-        store.set_excluded("two", "track-a", true).unwrap();
-        store.set_excluded("one", "track-b", true).unwrap();
-
-        assert!(store.is_excluded("one", "track-a").unwrap());
-        assert!(!store.is_excluded("two", "track-b").unwrap());
-        assert_eq!(
-            store.list_excluded_track_ids("one").unwrap(),
-            vec!["track-a".to_owned(), "track-b".to_owned()]
-        );
-        assert!(
-            store
-                .status("track-a", Some("one"))
-                .excluded_from_automatic_playback
-        );
-        assert!(
-            !store
-                .status("track-a", None)
-                .excluded_from_automatic_playback
-        );
-
-        let loaded = TrackEditStore::load(&root).unwrap();
-        assert_eq!(
-            loaded.list_excluded_track_ids("two").unwrap(),
-            vec!["track-a".to_owned()]
-        );
-        let json: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(root.join(STORE_FILE)).unwrap()).unwrap();
-        assert_eq!(
-            json["excluded_track_ids"]["one"],
-            serde_json::json!(["track-a", "track-b"])
-        );
-
-        let mut loaded = loaded;
-        loaded.set_excluded("one", "track-a", false).unwrap();
-        assert!(!loaded.is_excluded("one", "track-a").unwrap());
-        assert_eq!(
-            loaded.list_excluded_track_ids("one").unwrap(),
-            vec!["track-b".to_owned()]
-        );
-        loaded.set_excluded("one", "track-b", false).unwrap();
-        let json: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(root.join(STORE_FILE)).unwrap()).unwrap();
-        assert!(
-            json["excluded_track_ids"]
-                .as_object()
-                .is_some_and(|entries| !entries.contains_key("one"))
-        );
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn invalid_persisted_playlist_exclusion_identifiers_fail_closed() {
-        let root = std::env::temp_dir().join(format!(
-            "renderer-playlist-exclusion-invalid-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
-            root.join(STORE_FILE),
+            &path,
             serde_json::json!({
                 "version": STORE_VERSION,
                 "definitions": {},
@@ -790,11 +606,36 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let error = match TrackEditStore::load(&root) {
-            Ok(_) => panic!("invalid persisted exclusion should fail"),
-            Err(error) => error,
-        };
+        let error = TrackEditStore::load(dir.path()).err().expect("invalid exclusion should fail");
         assert_eq!(error, "track id cannot be empty");
-        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn playlist_exclusions_round_trip_and_stay_independent() {
+        let dir = TempDir::new("playlist-exclusion");
+        let mut store = TrackEditStore::load(dir.path()).unwrap();
+        store.set_excluded("one", "track-a", true).unwrap();
+        store.set_excluded("two", "track-a", true).unwrap();
+        store.set_excluded("one", "track-b", true).unwrap();
+
+        assert!(store.is_excluded("one", "track-a").unwrap());
+        assert!(!store.is_excluded("two", "track-b").unwrap());
+        assert_eq!(store.list_excluded_track_ids("one").unwrap(), vec!["track-a", "track-b"]);
+        assert!(store.status("track-a", Some("one")).excluded_from_automatic_playback);
+        assert!(!store.status("track-a", None).excluded_from_automatic_playback);
+
+        let mut loaded = TrackEditStore::load(dir.path()).unwrap();
+        assert_eq!(loaded.list_excluded_track_ids("two").unwrap(), vec!["track-a"]);
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(STORE_FILE)).unwrap()).unwrap();
+        assert_eq!(json["excluded_track_ids"]["one"], serde_json::json!(["track-a", "track-b"]));
+
+        loaded.set_excluded("one", "track-a", false).unwrap();
+        assert!(!loaded.is_excluded("one", "track-a").unwrap());
+        assert_eq!(loaded.list_excluded_track_ids("one").unwrap(), vec!["track-b"]);
+        loaded.set_excluded("one", "track-b", false).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(STORE_FILE)).unwrap()).unwrap();
+        assert!(json["excluded_track_ids"].as_object().is_some_and(|e| !e.contains_key("one")));
     }
 }

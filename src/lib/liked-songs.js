@@ -1,12 +1,5 @@
-/*
- * Liked Songs as an immutable list. The view keeps `collection.tracks` in
- * `$state.raw` — a deep proxy over thousands of rows made every Play pay for
- * serializing through it — so nothing here edits the array it is handed: a
- * change assigns a new one, and every row that stays keeps its identity.
- */
+/* Immutable Liked Songs helpers for `$state.raw` track lists (preserves unchanged row identities). */
 
-/** A cursor page or newly saved rows, each merged in once: a new array, or
-    `rows` itself when nothing in `incoming` is new. */
 export function mergeLikedRows(rows, incoming, removed = new Set(), prepend = false) {
   const seen = new Set(rows.map((row) => row.uri));
   const additions = [];

@@ -1,14 +1,7 @@
 <script>
   import { untrack } from "svelte";
 
-  /**
-   * Pointer-driven slider for seek and volume. Holds a local value while
-   * dragging; callers choose live drag updates or a release-only commit.
-   *
-   * During steady playback the seek fill and lit head run via compositor-only
-   * WAAPI animations (`motion`), eliminating main-thread style/paint churn on
-   * every tick; paused, dragged, and volume/speed sliders use `--p` transforms.
-   */
+  // Pointer slider with compositor-only WAAPI seek motion during steady playback.
   let {
     min = 0,
     max = 100,

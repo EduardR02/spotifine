@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
+import { installStateStub } from "./test-tauri-mock.js";
 
-globalThis.$state = Object.assign((value) => value, { raw: (value) => value });
-globalThis.window = { __TAURI_INTERNALS__: { invoke: () => new Promise(() => {}) } };
+installStateStub();
 const { library, setLibrary, promotePlaylist, libraryRailEntries } = await import("./state.svelte.js");
 
 const playlist = (id, last_activity = null, name = id) => ({ id, name, last_activity, last_played: null });

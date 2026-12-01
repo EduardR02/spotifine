@@ -1,17 +1,4 @@
 <script>
-  /**
-   * A listbox that belongs to the design system.
-   *
-   * A native <select> on a dark theme paints its button and — unavoidably —
-   * its popup with OS chrome: light grey on Windows, its own font, its own
-   * radius, ignoring every token in the app. This is the smallest replacement
-   * that keeps what the native control is actually good at: it is a real
-   * button, it is labelled, it moves with the arrow keys, Escape and Tab close
-   * it, and the selected option is announced.
-   *
-   * Deliberately not a general combobox — no typeahead, no async, no portal.
-   * The app has one dropdown and it has five options.
-   */
   import Icon from "./Icon.svelte";
 
   let {

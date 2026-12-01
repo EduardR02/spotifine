@@ -1,19 +1,13 @@
 import { beforeAll, expect, test } from "bun:test";
+import { installStateStub, installTauriMock } from "./test-tauri-mock.js";
 
-globalThis.$state ??= Object.assign((value) => value, { raw: (value) => value });
+installStateStub();
 let applyPlayback, library, setLibrary, hydrateLibraryCovers;
 beforeAll(async () => {
   ({ applyPlayback, library, setLibrary, hydrateLibraryCovers } = await import("./state.svelte.js"));
 });
 
-function bridge() {
-  const previous = globalThis.window;
-  const requests = [];
-  globalThis.window = { __TAURI_INTERNALS__: { invoke(command, args) {
-    return new Promise((resolve, reject) => requests.push({ command, args, resolve, reject }));
-  } } };
-  return { requests, restore() { globalThis.window = previous; } };
-}
+const bridge = () => installTauriMock();
 const row = (id, extra = {}) => ({ id, name: id, cover_url: "", cover_urls: [], last_activity: null, ...extra });
 
 test("visible cover hydration fills missing artwork without browsing or changing row identity/order", async () => {

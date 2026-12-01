@@ -3,7 +3,6 @@
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,30 +15,34 @@ use crate::app::{
     save_playlist_list_fast, save_playlist_tracks_entry,
     touch_playlist_activity as stamp_playlist_activity, touch_playlist_played, update_app_settings,
     update_app_settings_async, upsert_membership, upsert_playlist, upsert_tracks_index,
-    AppSettings, AppState, CacheStatsRead, MembershipEntry, PlaylistListCache,
-    PlaylistRefreshOwner, PlaylistTracksEntry, PlaylistTracksIndexEntry, RefreshCause,
+    AppSettings, AppState, MembershipEntry, PlaylistListCache, PlaylistRefreshOwner,
+    PlaylistTracksEntry, PlaylistTracksIndexEntry, RefreshCause, CACHE_STATS_TTL_SECS,
     LIBRARY_PAGE_SIZE, LIKED_MEMBERSHIP_ID,
 };
-use crate::engine_client::{unmark_cached_rows, EngineClient, PositionHeartbeat, RestoreSnapshot, StateLine};
+use crate::engine_host::{unmark_cached_rows, EngineHost, RestoreSnapshot, StateLine};
 use crate::log;
 use crate::media_keys;
 use crate::personal_api::{
-    Authorization as PersonalAuthorization, PersonalApi,
-    Status as PersonalStatus,
+    Authorization as PersonalAuthorization, PersonalApi, Status as PersonalStatus,
 };
 use crate::playback_router::{Action as PlaybackAction, DeviceDiscovery, PlaybackRouter};
 use crate::presentation;
 use crate::types::{
-    AlbumDetail, AppState as AppStateSnapshot, Artist, ArtistCataloguePageDetail, ArtistDetail, CacheStats, EpisodeDetail, HistoryPageDetail, LibraryNodeDetail, LikedSongsDetail, PlaybackEvent, PlaybackState, Playlist, PlaylistDetail, PlaylistRecommendationsDetail, ProfileDetail, RadioDetail, SearchResult, Show, ShowDetail, SongwriterPlaylist, Track, TrackCreditsDetail, TrackPlaylistRef, TrackWaveform
+    default_history_page_size, AlbumDetail, AppState as AppStateSnapshot, Artist,
+    ArtistCataloguePage, ArtistDetail, CacheStats, Canvas, EpisodeDetail, HistoryPage,
+    HistoryQuery, HistorySort, LibraryItem, LibraryNodeDetail, LikedSongsPage, LoopRange,
+    PlaybackEvent, PlaybackState, Playlist, PlaylistDetail, PlaylistRead, PlaylistRecommendations,
+    PlaylistRows, PlaylistUnchanged, PositionHeartbeat, RadioDetail, SearchResult, Show,
+    ShowDetail, SongwriterPlaylist, TimeRange, Track, TrackCredits, TrackEditDefinition,
+    TrackEditStatus, TrackPlaylistRef, UserProfile, METADATA_BATCH_SIZE,
 };
 use parking_lot::Mutex;
-use spotifine_common::protocol::{LibraryItem, PlaylistRead};
-use serde_json::{Value, json};
+use renderer_engine::{browse, collection, edits, follow};
+use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-/// The Windows updater exits the process directly after starting the installer.
-/// Its hook also runs on launch failure, so only checkpoint there; don't shut
-/// down the engine or destroy the windows and updater resource.
+/// The Windows updater exits directly after starting the installer; checkpoint
+/// playback state there without shutting down the engine or destroying windows.
 #[tauri::command]
 pub async fn check_for_update(webview: tauri::Webview) -> Result<Option<Value>, String> {
     use tauri_plugin_updater::UpdaterExt;
@@ -48,7 +51,7 @@ pub async fn check_for_update(webview: tauri::Webview) -> Result<Option<Value>, 
     let updater = {
         let app = webview.app_handle().clone();
         updater.on_before_exit(move || {
-            if let Some(client) = app.try_state::<Arc<EngineClient>>() {
+            if let Some(client) = app.try_state::<Arc<EngineHost>>() {
                 client.checkpoint_for_update();
             }
         })
@@ -182,7 +185,7 @@ pub async fn play_queue(
 pub async fn play_playlist_row(
     app: AppHandle,
     router: State<'_, Arc<PlaybackRouter>>,
-    selection: spotifine_common::protocol::PlaylistRows<Vec<Track>>,
+    selection: PlaylistRows<Vec<Track>>,
     index: usize,
     context: String,
     automatic_start: Option<bool>,
@@ -197,8 +200,8 @@ pub async fn preview_track_edit(
     app: AppHandle,
     router: State<'_, Arc<PlaybackRouter>>,
     track: Track,
-    cuts: Vec<spotifine_common::protocol::TimeRange>,
-    loop_range: Option<spotifine_common::protocol::LoopRange>,
+    cuts: Vec<TimeRange>,
+    loop_range: Option<LoopRange>,
     position_ms: u32,
     preview_lease_id: u64,
 ) -> Result<(), String> {
@@ -262,147 +265,42 @@ pub async fn move_queue(
     router.run(&app, PlaybackAction::Move(from, to)).await
 }
 
-/// One page of the listening archive. The filter and the order are the
-/// engine's to apply: it holds the archive, and the view holds a window.
 #[tauri::command]
 pub async fn get_history(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     offset: Option<usize>,
     limit: Option<usize>,
     query: Option<String>,
     sort: Option<String>,
-) -> Result<HistoryPageDetail, String> {
-    Ok(HistoryPageDetail::from(
-        client
-            .get_history(
-                offset.unwrap_or(0),
-                limit.unwrap_or_else(spotifine_common::protocol::default_history_page_size),
-                query.as_deref().unwrap_or_default(),
-                sort.as_deref().unwrap_or("recent"),
-            )
-            .await?,
-    ))
+) -> Result<HistoryPage, String> {
+    let sort = HistorySort::parse(sort.as_deref().unwrap_or("recent"))?;
+    client
+        .get_history(HistoryQuery {
+            offset: offset.unwrap_or(0),
+            limit: limit.unwrap_or_else(default_history_page_size),
+            query: query.unwrap_or_default(),
+            sort,
+        })
+        .await
 }
 
 #[tauri::command]
-pub async fn clear_history(client: State<'_, Arc<EngineClient>>) -> Result<(), String> {
+pub async fn clear_history(client: State<'_, Arc<EngineHost>>) -> Result<(), String> {
     client.clear_history().await
-}
-
-const WAVEFORM_ARTIFACT_HEADER_LEN: usize = 28;
-const WAVEFORM_ARTIFACT_VERSION: u16 = 2;
-const WAVEFORM_MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
-const WAVEFORM_IPC_MAGIC: &[u8; 4] = b"SFWF";
-
-fn read_waveform_artifact_peaks(
-    state_dir: &Path,
-    file_id: &str,
-    expected_duration_ms: u32,
-    expected_interval_ms: u16,
-    expected_bin_count: u32,
-) -> Result<Vec<u8>, String> {
-    if file_id.is_empty()
-        || file_id.len() > 64
-        || !file_id.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err("waveform artifact key is invalid".to_owned());
-    }
-    let path = state_dir
-        .join("waveforms")
-        .join("v1")
-        .join(format!("{file_id}.wfm"));
-    let bytes = std::fs::read(&path)
-        .map_err(|error| format!("could not read waveform cache artifact: {error}"))?;
-    if bytes.len() < WAVEFORM_ARTIFACT_HEADER_LEN || bytes.len() > WAVEFORM_MAX_ARTIFACT_BYTES {
-        return Err("waveform cache artifact has an invalid size".to_owned());
-    }
-    let le_u16 = |slice: &[u8]| u16::from_le_bytes([slice[0], slice[1]]);
-    let le_u32 = |slice: &[u8]| u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
-    if &bytes[0..4] != b"WFM1"
-        || le_u16(&bytes[4..6]) != WAVEFORM_ARTIFACT_VERSION
-        || usize::from(le_u16(&bytes[6..8])) != WAVEFORM_ARTIFACT_HEADER_LEN
-    {
-        return Err("waveform cache artifact header is invalid".to_owned());
-    }
-    let duration_ms = le_u32(&bytes[8..12]);
-    let interval_ms = le_u16(&bytes[12..14]);
-    let reserved = le_u16(&bytes[14..16]);
-    let stored_bins = le_u32(&bytes[16..20]);
-    let payload_len = usize::try_from(le_u32(&bytes[20..24]))
-        .map_err(|_| "waveform payload length overflowed".to_owned())?;
-    let expected_payload_len = usize::try_from(expected_bin_count)
-        .ok()
-        .and_then(|bins| bins.checked_mul(4))
-        .ok_or_else(|| "waveform bin count overflowed".to_owned())?;
-    if duration_ms != expected_duration_ms
-        || interval_ms != expected_interval_ms
-        || reserved != 0
-        || stored_bins != expected_bin_count
-        || payload_len != expected_payload_len
-        || WAVEFORM_ARTIFACT_HEADER_LEN + payload_len != bytes.len()
-    {
-        return Err("waveform cache artifact metadata does not match".to_owned());
-    }
-    Ok(bytes[WAVEFORM_ARTIFACT_HEADER_LEN..].to_vec())
-}
-
-fn encode_waveform_ipc_frame(waveform: &TrackWaveform, peaks: &[u8]) -> Result<Vec<u8>, String> {
-    let expected_len = usize::try_from(waveform.bin_count)
-        .ok()
-        .and_then(|bins| bins.checked_mul(4))
-        .ok_or_else(|| "waveform bin count overflowed".to_owned())?;
-    if peaks.len() != expected_len {
-        return Err("waveform peak buffer length mismatch".to_owned());
-    }
-    let track_id_bytes = waveform.track_id.as_bytes();
-    let track_id_len = u16::try_from(track_id_bytes.len())
-        .map_err(|_| "waveform track id is too long".to_owned())?;
-    let header_unaligned = 16 + track_id_bytes.len();
-    let peaks_offset = (header_unaligned + 3) & !3;
-    let mut frame = Vec::with_capacity(peaks_offset + peaks.len());
-    frame.extend_from_slice(WAVEFORM_IPC_MAGIC);
-    frame.extend_from_slice(&waveform.duration_ms.to_le_bytes());
-    frame.extend_from_slice(&waveform.bin_count.to_le_bytes());
-    frame.extend_from_slice(&waveform.interval_ms.to_le_bytes());
-    frame.extend_from_slice(&track_id_len.to_le_bytes());
-    frame.extend_from_slice(track_id_bytes);
-    frame.resize(peaks_offset, 0);
-    frame.extend_from_slice(peaks);
-    Ok(frame)
 }
 
 #[tauri::command]
 pub async fn get_track_waveform(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     track_id: String,
 ) -> Result<tauri::ipc::Response, String> {
-    let waveform = client.get_track_waveform(&track_id).await?;
-    let state_dir = client.state_dir().to_path_buf();
-    let frame = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let peaks = if let Some(file_id) = waveform.file_id.as_deref() {
-            read_waveform_artifact_peaks(
-                &state_dir,
-                file_id,
-                waveform.duration_ms,
-                waveform.interval_ms,
-                waveform.bin_count,
-            )?
-        } else {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD
-                .decode(&waveform.peaks_base64)
-                .map_err(|error| format!("invalid waveform base64 payload: {error}"))?
-        };
-        encode_waveform_ipc_frame(&waveform, &peaks)
-    })
-    .await
-    .map_err(|error| format!("waveform IPC worker failed: {error}"))??;
+    let frame = client.get_track_waveform_sfwf(&track_id).await?;
     Ok(tauri::ipc::Response::new(frame))
 }
 
 #[tauri::command]
 pub async fn cancel_track_waveform(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     track_id: String,
 ) -> Result<(), String> {
     client.cancel_track_waveform(&track_id).await
@@ -410,10 +308,10 @@ pub async fn cancel_track_waveform(
 
 #[tauri::command]
 pub async fn get_track_edit(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     track_id: String,
     playlist_id: Option<String>,
-) -> Result<spotifine_common::protocol::TrackEditStatus, String> {
+) -> Result<TrackEditStatus, String> {
     client
         .track_edit_status(&track_id, playlist_id.as_deref())
         .await
@@ -421,12 +319,12 @@ pub async fn get_track_edit(
 
 #[tauri::command]
 pub async fn save_track_edit(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     track_id: String,
     duration_ms: u32,
-    cuts: Vec<spotifine_common::protocol::TimeRange>,
-    loop_range: Option<spotifine_common::protocol::LoopRange>,
-) -> Result<spotifine_common::protocol::TrackEditDefinition, String> {
+    cuts: Vec<TimeRange>,
+    loop_range: Option<LoopRange>,
+) -> Result<TrackEditDefinition, String> {
     client
         .save_track_edit(&track_id, duration_ms, &cuts, loop_range)
         .await
@@ -434,7 +332,7 @@ pub async fn save_track_edit(
 
 #[tauri::command]
 pub async fn delete_track_edit(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     track_id: String,
 ) -> Result<(), String> {
     client.delete_track_edit(&track_id).await
@@ -442,7 +340,7 @@ pub async fn delete_track_edit(
 
 #[tauri::command]
 pub async fn set_playlist_track_edit_enabled(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     playlist_id: String,
     track_id: String,
     enabled: bool,
@@ -456,17 +354,18 @@ pub async fn set_playlist_track_edit_enabled(
 pub async fn set_playlist_track_excluded(
     app: AppHandle,
     router: State<'_, Arc<PlaybackRouter>>,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     playlist_id: String,
     track_id: String,
     excluded: bool,
 ) -> Result<(), String> {
-    let account_generation = library_account_generation(&app);
-    client.set_playlist_track_excluded(&playlist_id, &track_id, excluded).await?;
-    record_playlist_edit(&app, &playlist_id, account_generation).await?;
-    spawn_refresh_playlist(app.clone(), playlist_id, RefreshCause::Edit);
-    // The exclusion is saved. A Spotify device that could not take the new
-    // order is the router's to report and retry; it is not a failed save.
+    run_playlist_edit(&app, playlist_id.clone(), async {
+        client
+            .set_playlist_track_excluded(&playlist_id, &track_id, excluded)
+            .await
+    })
+    .await?;
+    // Exclusion is saved; remote eligibility update is best-effort.
     router.eligibility_changed(&app).await;
     Ok(())
 }
@@ -477,13 +376,13 @@ pub async fn set_playlist_track_excluded(
 
 #[tauri::command]
 pub async fn search(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     query: String,
     limit: Option<usize>,
 ) -> Result<SearchResult, String> {
     let limit = limit.unwrap_or(10).clamp(1, 50);
-    let browse = client.browse_search(&query, limit).await?;
-    Ok(SearchResult::from(browse))
+    let session = client.session().await?;
+    browse::search_browse(&session, &query, limit).await
 }
 
 /// Awaits completion of the current account's asynchronous startup disk load
@@ -509,16 +408,21 @@ fn cached_playlist_detail(state: &AppState, id: &str) -> Option<((u64, u64), Pla
         playlist_detail_from_cache(state, entry)))
 }
 
+fn superseded_playlist_error(guard: &AppState, id: &str) -> String {
+    if guard.playlists.iter().any(|playlist| playlist.id == id) {
+        "playlist detail request was superseded by a newer library generation".to_owned()
+    } else {
+        "playlist not found".to_owned()
+    }
+}
+
 /// Opens a followed playlist from the per-playlist disk cache on demand and
-/// refreshes it in the background; otherwise fetches from the engine. Public
-/// playlist entries deliberately carry tracks only in the bounded cache, not
-/// library metadata, so serving one as a followed-cache hit would blank its
-/// name/owner/cover.
+/// refreshes it in the background; otherwise fetches from the engine.
 #[tauri::command]
 pub async fn browse_playlist(
     app: AppHandle,
     state: State<'_, Mutex<AppState>>,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
 ) -> Result<PlaylistDetail, String> {
     wait_account_disk_load(&state).await;
@@ -562,12 +466,7 @@ pub async fn browse_playlist(
                     guard.active_tracks = Some(entry.clone());
                     Some(((generation, playlist_generation), playlist_detail_from_cache(&guard, entry)))
                 } else {
-                    let exists = guard.playlists.iter().any(|playlist| playlist.id == id);
-                    return Err(if exists {
-                        "playlist detail request was superseded by a newer library generation".to_owned()
-                    } else {
-                        "playlist not found".to_owned()
-                    });
+                    return Err(superseded_playlist_error(&guard, &id));
                 }
             } else {
                 None
@@ -576,134 +475,115 @@ pub async fn browse_playlist(
         CacheLookup::Miss => None,
     };
     if let Some(((generation, playlist_generation), detail)) = cached {
-        let current = {
-            let guard = state.lock();
-            library_generation_is_current(&guard, generation)
-                && guard.playlist_read_is_current(&id, playlist_generation)
-        };
-        if !current {
-            let exists = state
-                .lock()
-                .playlists
-                .iter()
-                .any(|playlist| playlist.id == id);
-            return Err(if exists {
-                "playlist detail request was superseded by a newer library generation".to_owned()
-            } else {
-                "playlist not found".to_owned()
-            });
+        let guard = state.lock();
+        if !library_generation_is_current(&guard, generation)
+            || !guard.playlist_read_is_current(&id, playlist_generation)
+        {
+            return Err(superseded_playlist_error(&guard, &id));
         }
+        drop(guard);
         spawn_refresh_playlist(app, id, RefreshCause::Reopen);
         return Ok(detail);
     }
-    // No rows are held here, so the read is always a full one.
     let PlaylistFetched::Changed(mut result) = fetch_playlist(&app, &state, &client, &id, None, false).await? else {
         return Err("the engine vouched for rows that were never offered".to_owned());
     };
-    let current = {
-        let guard = state.lock();
-        result.applied && library_generation_is_current(&guard, result.generation)
-            && guard.playlist_read_is_current(&id, result.playlist_generation)
-    };
-    if current {
+    let guard = state.lock();
+    if result.applied
+        && library_generation_is_current(&guard, result.generation)
+        && guard.playlist_read_is_current(&id, result.playlist_generation)
+    {
+        drop(guard);
         client.reconcile_cached_rows(Arc::make_mut(&mut result.detail.tracks), result.cache_generation);
         Ok(result.detail)
     } else {
-        let exists = state
-            .lock()
-            .playlists
-            .iter()
-            .any(|playlist| playlist.id == id);
-        Err(if exists {
-            "playlist detail request was superseded by a newer library generation".to_owned()
-        } else {
-            "playlist not found".to_owned()
-        })
+        Err(superseded_playlist_error(&guard, &id))
     }
 }
 
 #[tauri::command]
 pub async fn browse_radio(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
 ) -> Result<RadioDetail, String> {
-    Ok(client.browse_radio(&id).await?.into())
+    let session = client.session().await?;
+    browse::radio_browse(&session, &id).await
 }
 
-/// Optional and strictly on-demand: this command is never called from
-/// `browse_playlist`, cached, emitted, or allowed to affect playback state.
+/// Optional and strictly on-demand: never called from `browse_playlist` or cached.
 #[tauri::command]
 pub async fn browse_playlist_recommendations(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
-) -> Result<PlaylistRecommendationsDetail, String> {
-    Ok(client.browse_playlist_recommendations(&id).await?.into())
+) -> Result<PlaylistRecommendations, String> {
+    let session = client.session().await?;
+    browse::playlist_recommendations_browse(&session, &id).await
 }
 
 #[tauri::command]
 pub async fn browse_track(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
 ) -> Result<Track, String> {
-    Ok(client.browse_track(&id).await?.into())
+    let session = client.session().await?;
+    browse::track_browse(&session, &id).await
 }
 
 #[tauri::command]
 pub async fn browse_album(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
 ) -> Result<AlbumDetail, String> {
-    Ok(AlbumDetail::from(client.browse_album(&id).await?))
+    let session = client.session().await?;
+    browse::album_browse(&session, &id).await
 }
 
 #[tauri::command]
 pub async fn browse_artist(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
 ) -> Result<ArtistDetail, String> {
-    Ok(ArtistDetail::from(client.browse_artist(&id).await?))
+    let session = client.session().await?;
+    browse::artist_browse(&session, &id).await
 }
 
 #[tauri::command]
 pub async fn browse_artist_songwriter(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
     name: String,
 ) -> Result<Option<SongwriterPlaylist>, String> {
-    Ok(client
-        .browse_artist_songwriter(&id, &name)
-        .await?
-        .map(SongwriterPlaylist::from))
+    let session = client.session().await?;
+    browse::artist_songwriter_browse(&session, &id, &name).await
 }
 
 #[tauri::command]
 pub async fn browse_artist_catalogue(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
     release_types: Option<Vec<String>>,
     offset: Option<usize>,
     limit: Option<usize>,
-) -> Result<ArtistCataloguePageDetail, String> {
-    Ok(ArtistCataloguePageDetail::from(
-        client
-            .browse_artist_catalogue(
-                &id,
-                release_types.as_deref().unwrap_or_default(),
-                offset.unwrap_or(0),
-                limit.unwrap_or(4).clamp(1, 7),
-            )
-            .await?,
-    ))
+) -> Result<ArtistCataloguePage, String> {
+    let session = client.session().await?;
+    browse::artist_catalogue_browse(
+        &session,
+        &id,
+        release_types.as_deref().unwrap_or_default(),
+        offset.unwrap_or(0),
+        limit.unwrap_or(4).clamp(1, 7),
+        false,
+    )
+    .await
 }
 
 #[tauri::command]
 pub async fn browse_liked_songs(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     cursor: Option<String>,
-) -> Result<LikedSongsDetail, String> {
-    Ok(LikedSongsDetail::from(
-        client.browse_liked_songs(cursor.as_deref()).await?,
-    ))
+) -> Result<LikedSongsPage, String> {
+    let session = client.session().await?;
+    browse::liked_songs_browse(&session, cursor.as_deref()).await
 }
 
 /// One immutable browse result, owned by the webview that opened the show.
@@ -760,27 +640,39 @@ fn show_json(value: &impl serde::Serialize) -> Result<tauri::ipc::Response, Stri
 }
 
 #[tauri::command]
-pub async fn browse_show(webview: tauri::Webview, client: State<'_, Arc<EngineClient>>, id: String) -> Result<ShowDetail, String> {
+pub async fn browse_show(
+    webview: tauri::Webview,
+    client: State<'_, Arc<EngineHost>>,
+    id: String,
+) -> Result<ShowDetail, String> {
     let generation = library_account_generation(webview.app_handle());
-    let header = client.browse_show(&id).await?;
+    let session = client.session().await?;
+    let header = browse::show_browse(&session, &id).await?;
     webview.state::<Mutex<AppState>>().lock().check_account_generation(generation)?;
     let episode_count = header.episode_ids.len();
     let rid = webview.resources_table().add(OpenShow {
-        id, generation, episode_ids: header.episode_ids, rows: Default::default(), search: Default::default(),
+        id,
+        generation,
+        episode_ids: header.episode_ids,
+        rows: Default::default(),
+        search: Default::default(),
     });
-    Ok(ShowDetail { show: header.show.into(), episode_count, rid })
+    Ok(ShowDetail { show: header.show, episode_count, rid })
 }
 
 #[tauri::command]
-pub async fn show_episode_index(webview: tauri::Webview, client: State<'_, Arc<EngineClient>>, rid: u32) -> Result<tauri::ipc::Response, String> {
+pub async fn show_episode_index(
+    webview: tauri::Webview,
+    client: State<'_, Arc<EngineHost>>,
+    rid: u32,
+) -> Result<tauri::ipc::Response, String> {
     let page = open_show(&webview, rid)?;
     let rows = page.rows.get_or_try_init(|| async {
         let mut rows = Vec::with_capacity(page.episode_ids.len());
-        // Each command owns one network batch. Leaving the page stops the
-        // walk before the next batch, rather than running through the archive.
-        for ids in page.episode_ids.chunks(spotifine_common::protocol::METADATA_BATCH_SIZE) {
+        let session = client.session().await?;
+        for ids in page.episode_ids.chunks(METADATA_BATCH_SIZE) {
             open_show(&webview, rid)?;
-            rows.extend(client.browse_show_episodes(&page.id, ids).await?);
+            rows.extend(browse::show_episodes(&session, &page.id, ids).await?);
         }
         Ok::<_, String>(rows)
     }).await?;
@@ -820,34 +712,32 @@ pub async fn close_show(webview: tauri::Webview, rid: u32) -> Result<(), String>
 }
 
 #[tauri::command]
-pub async fn browse_episode(client: State<'_, Arc<EngineClient>>, id: String) -> Result<EpisodeDetail, String> {
-    client.browse_episode(&id).await.map(EpisodeDetail::from)
+pub async fn browse_episode(client: State<'_, Arc<EngineHost>>, id: String) -> Result<EpisodeDetail, String> {
+    let session = client.session().await?;
+    browse::episode_browse(&session, &id).await
 }
 
 #[tauri::command]
 pub async fn browse_profile(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     state: State<'_, Mutex<AppState>>,
     username: String,
-) -> Result<ProfileDetail, String> {
-    // The account's own profile is its name, picture and playlists.
+) -> Result<UserProfile, String> {
     if presentation::active() && username == state.lock().me_id {
         return Err(presentation::REFUSAL.to_owned());
     }
-    let known_playlists = ProfileDetail::library_artwork_refs(&state.lock().playlists);
-    let mut profile = ProfileDetail::from(client.browse_profile(&username, &known_playlists).await?);
+    let known_playlists = UserProfile::library_artwork_refs(&state.lock().playlists);
+    let session = client.session().await?;
+    let mut profile = browse::user_profile_browse(&session, &username, &known_playlists).await?;
     profile.enrich_library_metadata(&state.lock().playlists);
     Ok(profile)
 }
 
-/// Visible rootlist rows reuse the profile header resolver. This needs only the
-/// playback login, not a personal Web API grant, and never browses full tracks.
-/// The covers are returned only, never emitted: the caller that asked patches
-/// the rows itself.
+/// Hydrates missing covers for up to 32 visible rootlist rows and coalesces disk writes.
 #[tauri::command]
 pub async fn hydrate_library_covers(
     app: AppHandle,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     state: State<'_, Mutex<AppState>>,
     ids: Vec<String>,
 ) -> Result<Vec<Playlist>, String> {
@@ -857,28 +747,32 @@ pub async fn hydrate_library_covers(
     let (generation, references) = {
         let guard = state.lock();
         let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        let references: Vec<_> = guard.playlists.iter()
+        let references: Vec<_> = guard
+            .playlists
+            .iter()
             .filter(|playlist| wanted.contains(playlist.id.as_str()))
-            .map(Playlist::artwork_ref).collect();
+            .cloned()
+            .collect();
         (guard.library_generation, references)
     };
     if references.is_empty() {
         return Ok(Vec::new());
     }
-    let resolved = client.browse_playlist_covers(&references).await?;
+    let session = client.session().await?;
+    let resolved = browse::playlist_covers_browse(&session, references).await?;
     let (schedule_flush, account_generation, summaries) = {
         let mut guard = state.lock();
         if !library_generation_is_current(&guard, generation) {
             return Ok(Vec::new());
         }
-        let by_id: std::collections::HashMap<_, _> = resolved.iter()
-            .map(|playlist| (playlist.id.as_str(), playlist)).collect();
+        let by_id: std::collections::HashMap<_, _> = resolved
+            .iter()
+            .map(|playlist| (playlist.id.as_str(), playlist))
+            .collect();
         let mut summaries = Vec::new();
         let mut changed = false;
         for playlist in &mut guard.playlists {
             let Some(metadata) = by_id.get(playlist.id.as_str()) else { continue };
-            // A full browse or rootlist update may have supplied newer artwork
-            // while this header was in flight. Hydration fills gaps only.
             changed |= playlist.fill_artwork(metadata);
             summaries.push(playlist.clone());
         }
@@ -891,8 +785,6 @@ pub async fn hydrate_library_covers(
         (schedule_flush, guard.account_generation, summaries)
     };
     if schedule_flush {
-        // Coalesce rapid scroll-driven cover hydration batches into one fast
-        // atomic write instead of firing an fsync per 32-playlist batch.
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let state = app.state::<Mutex<AppState>>();
@@ -912,114 +804,74 @@ pub async fn hydrate_library_covers(
     Ok(summaries)
 }
 
-/// Songwriter/producer/performer credits for one track.
-///
-/// Returned only, never emitted: credits are opened for one track at a time
-/// from an overflow menu, so the caller that asked is the only consumer and a
-/// broadcast would just be a second copy of the payload crossing IPC.
-///
-/// One ~1 KB request per invocation, and nothing prefetches it — this is the
-/// only endpoint here whose cost scales per track rather than per page, so it
-/// must stay strictly on demand.
 #[tauri::command]
 pub async fn browse_track_credits(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
-) -> Result<TrackCreditsDetail, String> {
-    Ok(TrackCreditsDetail::from(
-        client.browse_track_credits(&id).await?,
-    ))
+) -> Result<TrackCredits, String> {
+    let session = client.session().await?;
+    browse::track_credits_browse(&session, &id).await
 }
 
-/// Resolves one official Spotify Canvas video for the currently playing track.
-/// The engine caches positive/negative answers in memory; errors stay errors so
-/// a later panel open can retry without inventing a fallback URL.
 #[tauri::command]
 pub async fn browse_canvas(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
-) -> Result<Option<spotifine_common::protocol::Canvas>, String> {
-    client.browse_canvas(&id).await
+) -> Result<Option<Canvas>, String> {
+    let session = client.session().await?;
+    browse::canvas_browse(&session, &id).await
 }
 
-/// Turns Canvas on for the account, as the official "Videos and Canvas"
-/// setting does, when the account has it off. Asked for only when the
-/// listener turns Canvas on in Settings; turning it off stays local.
 #[tauri::command]
-pub async fn enable_account_canvas(client: State<'_, Arc<EngineClient>>) -> Result<bool, String> {
-    client.enable_account_canvas().await
+pub async fn enable_account_canvas(client: State<'_, Arc<EngineHost>>) -> Result<bool, String> {
+    let session = client.session().await?;
+    browse::enable_account_canvas(&session).await
 }
 
 // ---------------------------------------------------------------------------
 // Follow commands
 // ---------------------------------------------------------------------------
 
-/// Every artist the signed-in account follows. Read-only: this app has no way
-/// to change who you follow — the engine's `follow` module records why — so
-/// the rail shows the collection and the official client edits it.
-///
-/// Deliberately uncached. The rail asks for it the first time the library
-/// switches to artists, and following is mutable from every other Spotify
-/// client, so a stale list held on disk would be a worse answer than a round
-/// trip nobody pays for unless they look.
 #[tauri::command]
 pub async fn browse_followed_artists(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
 ) -> Result<Vec<Artist>, String> {
     if let Some(presentation) = presentation::get() {
         return presentation.artists(&client).await;
     }
-    Ok(client
-        .browse_followed_artists()
-        .await?
-        .into_iter()
-        .map(Artist::from)
-        .collect())
+    let session = client.session().await?;
+    follow::followed_artists(&session).await
 }
 
-/// Every podcast the account follows, newest first. Read through the engine
-/// from Spotify's collection service, so it needs no developer app; like the
-/// followed artists it is uncached and asked for only when the rail opens its
-/// Podcasts tab.
 #[tauri::command]
 pub async fn browse_saved_shows(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
 ) -> Result<Vec<Show>, String> {
-    // A presentation library holds no podcasts.
     if presentation::active() {
         return Ok(Vec::new());
     }
-    Ok(client
-        .browse_saved_shows()
-        .await?
-        .into_iter()
-        .map(Show::from)
-        .collect())
+    let session = client.session().await?;
+    collection::saved_shows(&session).await
 }
 
+// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // Playlist edit commands
 // ---------------------------------------------------------------------------
 
-/// Creates a playlist and installs it at the head of the library immediately.
-///
-/// The engine already answers with a fully populated reference — the name is
-/// the one we just posted — so nothing here waits on the rootlist to learn
-/// it. Installing the row before the refresh is what keeps the caller's
-/// optimistic insert and the refresh's answer in agreement: the stamp put on
-/// it here survives the refetch via `carry_local_fields`, so the row does not
-/// appear on top and then sink a second later when the rootlist event lands.
 #[tauri::command]
 pub async fn create_playlist(
     app: AppHandle,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     name: String,
 ) -> Result<Playlist, String> {
     let account_generation = library_account_generation(&app);
-    let reference = client.create_playlist(&name).await?;
+    let session = client.session().await?;
+    let reference = edits::create_playlist(&session, &name).await?;
     let playlist = commit_library_edit(&app, account_generation, |guard| {
-        insert_created_playlist(&mut guard.playlists, Playlist::from(&reference), now_secs())
-    }).await?;
+        insert_created_playlist(&mut guard.playlists, reference, now_secs())
+    })
+    .await?;
     spawn_refresh_library(app);
     Ok(playlist)
 }
@@ -1027,43 +879,40 @@ pub async fn create_playlist(
 #[tauri::command]
 pub async fn rename_playlist(
     app: AppHandle,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
     name: String,
 ) -> Result<(), String> {
     let account_generation = library_account_generation(&app);
-    client.rename_playlist(&id, &name).await?;
+    let session = client.session().await?;
+    edits::rename_playlist(&session, &id, &name).await?;
     commit_library_edit(&app, account_generation, |guard| {
         guard.record_playlist_rename(&id, &name);
-    }).await?;
+    })
+    .await?;
     spawn_refresh_library(app);
     Ok(())
 }
 
-/// Deletes a playlist you made, or removes someone else's from your library:
-/// on the wire both are the same rootlist REM, which is all the official
-/// client sends for either.
 #[tauri::command]
 pub async fn delete_playlist(
     app: AppHandle,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
 ) -> Result<(), String> {
     let account_generation = library_account_generation(&app);
-    client.delete_playlist(&id).await?;
+    let session = client.session().await?;
+    edits::delete_playlist(&session, &id).await?;
     forget_library_playlists(&app, account_generation, |tree| {
         remove_tree_playlist(tree, &id);
         vec![id.clone()]
-    }).await?;
+    })
+    .await?;
     spawn_refresh_library(app);
     Ok(())
 }
 
-/// Drops playlists that just left the library from every local store in one
-/// critical section, together with the tree edit that removed them (which
-/// answers with their ids), and puts all of it on disk before a concurrent
-/// older refresh can persist — or the removed rows reappear on the next
-/// start.
+/// Drops removed playlists from every local store and disk under the persistence fence.
 async fn forget_library_playlists(
     app: &AppHandle,
     account_generation: u64,
@@ -1076,7 +925,6 @@ async fn forget_library_playlists(
     let (dir, list_cache, removed_tracks, membership) = {
         let mut guard = state.lock();
         guard.check_account_generation(account_generation)?;
-        guard.finish_library_import()?;
         guard.library_generation = guard.library_generation.wrapping_add(1);
         let ids = edit_tree(&mut guard.playlist_tree);
         let gone: HashSet<&str> = ids.iter().map(String::as_str).collect();
@@ -1092,9 +940,6 @@ async fn forget_library_playlists(
         }
         let removed_tracks = (!removed_track_ids.is_empty())
             .then(|| (removed_track_ids, guard.tracks_index.clone()));
-        // The index must forget the container in the same critical section,
-        // or the next lookup could still light the mark for a playlist that
-        // no longer exists.
         let mut removed = false;
         for id in &ids {
             removed |= remove_membership(&mut guard.memberships, id);
@@ -1130,7 +975,13 @@ fn library_list_cache(state: &AppState) -> PlaylistListCache {
     }
 }
 
-async fn record_playlist_edit(app: &AppHandle, id: &str, account_generation: u64) -> Result<(), String> {
+async fn run_playlist_edit(
+    app: &AppHandle,
+    id: String,
+    edit: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let account_generation = library_account_generation(app);
+    edit.await?;
     let state = app.state::<Mutex<AppState>>();
     wait_account_disk_load(&state).await;
     let persistence = state.lock().playlist_persistence.clone();
@@ -1138,8 +989,8 @@ async fn record_playlist_edit(app: &AppHandle, id: &str, account_generation: u64
     let (dir, remove) = {
         let mut guard = state.lock();
         guard.check_account_generation(account_generation)?;
-        let changed = guard.record_playlist_edit(id);
-        (guard.library_dir(), changed.then(|| (id.to_owned(), guard.tracks_index.clone())))
+        let changed = guard.record_playlist_edit(&id);
+        (guard.library_dir(), changed.then(|| (id.clone(), guard.tracks_index.clone())))
     };
     if let Some((removed_id, index)) = remove {
         let _ = tokio::task::spawn_blocking(move || {
@@ -1147,6 +998,7 @@ async fn record_playlist_edit(app: &AppHandle, id: &str, account_generation: u64
         })
         .await;
     }
+    spawn_refresh_playlist(app.clone(), id, RefreshCause::Edit);
     Ok(())
 }
 
@@ -1154,10 +1006,7 @@ fn library_account_generation(app: &AppHandle) -> u64 {
     app.state::<Mutex<AppState>>().lock().account_generation
 }
 
-/// Writes a landed library edit into the shell's copy and to disk at once,
-/// fenced like a delete: a rootlist read that was already in flight predates
-/// the edit and must not install over it. The refresh that follows brings
-/// the account's own answer.
+/// Applies a landed library edit to memory and disk under the persistence fence.
 async fn commit_library_edit<R>(
     app: &AppHandle,
     account_generation: u64,
@@ -1169,7 +1018,6 @@ async fn commit_library_edit<R>(
     let (dir, cache, result) = {
         let mut guard = state.lock();
         guard.check_account_generation(account_generation)?;
-        guard.finish_library_import()?;
         guard.library_generation = guard.library_generation.wrapping_add(1);
         let result = edit(&mut guard);
         (guard.library_dir(), library_list_cache(&guard), result)
@@ -1178,37 +1026,34 @@ async fn commit_library_edit<R>(
     Ok(result)
 }
 
-/// Puts someone else's playlist back in your library, at the top, and
-/// answers with the library row. The row is the one the playlist's page
-/// already holds; following it is library activity, so it is stamped the way
-/// a created playlist is and the next refresh keeps it first.
 #[tauri::command]
 pub async fn follow_playlist(
     app: AppHandle,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     playlist: Playlist,
 ) -> Result<Playlist, String> {
     let account_generation = library_account_generation(&app);
-    client.follow_playlist(&playlist.id).await?;
+    let session = client.session().await?;
+    edits::follow_playlist(&session, &playlist.id).await?;
     let row = commit_library_edit(&app, account_generation, |guard| {
         insert_created_playlist(&mut guard.playlists, playlist, now_secs())
-    }).await?;
+    })
+    .await?;
     spawn_refresh_library(app);
     Ok(row)
 }
 
-/// Creates an empty folder first in the library, or first in `parent`, and
-/// answers with the folder as the tree holds it.
 #[tauri::command]
 pub async fn create_folder(
     app: AppHandle,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     name: String,
     parent: Option<String>,
 ) -> Result<LibraryNodeDetail, String> {
     let account_generation = library_account_generation(&app);
     let name = name.trim().to_owned();
-    let id = client.create_folder(&name, parent.as_deref()).await?;
+    let session = client.session().await?;
+    let id = edits::create_folder(&session, &name, parent.as_deref()).await?;
     let folder = LibraryNodeDetail::Folder {
         id,
         name,
@@ -1217,7 +1062,8 @@ pub async fn create_folder(
     };
     commit_library_edit(&app, account_generation, |guard| {
         LibraryNodeDetail::insert_first(&mut guard.playlist_tree, parent.as_deref(), folder.clone());
-    }).await?;
+    })
+    .await?;
     spawn_refresh_library(app);
     Ok(folder)
 }
@@ -1225,59 +1071,61 @@ pub async fn create_folder(
 #[tauri::command]
 pub async fn rename_folder(
     app: AppHandle,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
     name: String,
 ) -> Result<(), String> {
     let account_generation = library_account_generation(&app);
     let name = name.trim().to_owned();
-    client.rename_folder(&id, &name).await?;
+    let session = client.session().await?;
+    edits::rename_folder(&session, &id, &name).await?;
     commit_library_edit(&app, account_generation, |guard| {
         if let Some(LibraryNodeDetail::Folder { name: current, .. }) =
             LibraryNodeDetail::folder_mut(&mut guard.playlist_tree, &id)
         {
             *current = name;
         }
-    }).await?;
+    })
+    .await?;
     spawn_refresh_library(app);
     Ok(())
 }
 
-/// Deletes a folder and everything in it, as the official client does: the
-/// playlists inside leave the library with it.
 #[tauri::command]
 pub async fn delete_folder(
     app: AppHandle,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
 ) -> Result<(), String> {
     let account_generation = library_account_generation(&app);
-    client.delete_folder(&id).await?;
+    let session = client.session().await?;
+    edits::delete_folder(&session, &id).await?;
     forget_library_playlists(&app, account_generation, |tree| {
         let mut inside = Vec::new();
         if let Some(folder) = LibraryNodeDetail::take(tree, &LibraryItem::Folder { id }) {
             folder.playlist_ids(&mut inside);
         }
         inside
-    }).await?;
+    })
+    .await?;
     spawn_refresh_library(app);
     Ok(())
 }
 
-/// Moves a playlist or a folder to the top of `folder`, or out of every
-/// folder when there is none.
 #[tauri::command]
 pub async fn move_library_item(
     app: AppHandle,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     item: LibraryItem,
     folder: Option<String>,
 ) -> Result<(), String> {
     let account_generation = library_account_generation(&app);
-    client.move_library_item(&item, folder.as_deref()).await?;
+    let session = client.session().await?;
+    edits::move_library_item(&session, &item, folder.as_deref()).await?;
     commit_library_edit(&app, account_generation, |guard| {
         LibraryNodeDetail::move_to(&mut guard.playlist_tree, &item, folder.as_deref());
-    }).await?;
+    })
+    .await?;
     spawn_refresh_library(app);
     Ok(())
 }
@@ -1285,46 +1133,46 @@ pub async fn move_library_item(
 #[tauri::command]
 pub async fn add_playlist_tracks(
     app: AppHandle,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
     uris: Vec<String>,
 ) -> Result<(), String> {
-    let account_generation = library_account_generation(&app);
-    client.add_playlist_tracks(&id, &uris).await?;
-    record_playlist_edit(&app, &id, account_generation).await?;
-    spawn_refresh_playlist(app, id, RefreshCause::Edit);
-    Ok(())
+    run_playlist_edit(&app, id.clone(), async {
+        let session = client.session().await?;
+        edits::add_tracks(&session, &id, &uris).await
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn remove_playlist_tracks(
     app: AppHandle,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
     uris: Vec<String>,
     expected_snapshot_id: Option<String>,
 ) -> Result<(), String> {
-    let account_generation = library_account_generation(&app);
-    client.remove_playlist_tracks(&id, &uris, expected_snapshot_id.as_deref()).await?;
-    record_playlist_edit(&app, &id, account_generation).await?;
-    spawn_refresh_playlist(app, id, RefreshCause::Edit);
-    Ok(())
+    run_playlist_edit(&app, id.clone(), async {
+        let session = client.session().await?;
+        edits::remove_tracks(&session, &id, &uris, expected_snapshot_id.as_deref()).await
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn reorder_playlist_tracks(
     app: AppHandle,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     id: String,
     from: usize,
     to: usize,
     row_count: usize,
 ) -> Result<(), String> {
-    let account_generation = library_account_generation(&app);
-    client.reorder_playlist_tracks(&id, from, to, row_count).await?;
-    record_playlist_edit(&app, &id, account_generation).await?;
-    spawn_refresh_playlist(app, id, RefreshCause::Edit);
-    Ok(())
+    run_playlist_edit(&app, id.clone(), async {
+        let session = client.session().await?;
+        edits::reorder_tracks(&session, &id, from, to, row_count).await
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1332,17 +1180,13 @@ pub async fn reorder_playlist_tracks(
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn login(client: State<'_, Arc<EngineClient>>) -> Result<(), String> {
+pub async fn login(client: State<'_, Arc<EngineHost>>) -> Result<(), String> {
     client.login().await
 }
 
-/// Persists the volume-normalisation preference and applies it to the live
-/// engine. The preference is saved first: if the engine request fails (engine
-/// momentarily down), the supervisor respawns it with the saved flag, so the
-/// setting converges either way — but the UI still hears about the failure.
 #[tauri::command]
 pub async fn set_normalisation(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     enabled: bool,
 ) -> Result<AppSettings, String> {
     let settings = update_app_settings_async(move |settings| settings.normalisation = enabled).await?;
@@ -1356,10 +1200,9 @@ pub struct ListeningPreferenceUpdate {
     apply_error: Option<String>,
 }
 
-/// Saves the listening preference and applies it without rebuilding playback.
 #[tauri::command]
 pub async fn set_spotify_listening_enabled(
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     enabled: bool,
 ) -> Result<ListeningPreferenceUpdate, String> {
     let settings = update_app_settings_async(move |settings| settings.spotify_listening_enabled = enabled).await?;
@@ -1372,7 +1215,7 @@ pub async fn set_spotify_listening_enabled(
 #[tauri::command]
 pub async fn logout(
     app: AppHandle,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     personal: State<'_, Arc<PersonalApi>>,
 ) -> Result<(), String> {
     app.state::<Arc<PlaybackRouter>>().disconnect(&app).await;
@@ -1476,7 +1319,7 @@ pub async fn select_output(
 #[tauri::command]
 pub async fn get_state(
     state: State<'_, Mutex<AppState>>,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
     router: State<'_, Arc<PlaybackRouter>>,
 ) -> Result<AppStateSnapshot, String> {
     let wait_preview = {
@@ -1489,8 +1332,6 @@ pub async fn get_state(
         client.wait_for_startup_restore().await;
     }
     let guard = state.lock();
-    // A cache selected during held playback restoration must not be paired
-    // with the previous account's still-published transport identity.
     let library_visible = guard.library_visible();
     let mut playback = router
         .snapshot()
@@ -1512,30 +1353,23 @@ pub async fn get_state(
     })
 }
 
-/// The name a presentation run shows for the account, or nothing in an
-/// ordinary run. The window asks once, before it applies any identity.
 #[tauri::command]
 pub fn get_presentation() -> Option<String> {
     presentation::get().map(|presentation| presentation.name.clone())
 }
 
-/// Records that a successful playback started *from* playlist `id`.
-///
-/// The frontend calls this because only it knows the answer. A play command
-/// carries track URIs, and the same track sits in any number of playlists, so
-/// the backend cannot infer the source. `touch_playlist` updates both
-/// `last_played` (Home listening history) and `last_activity` (library order).
-///
-/// Browsing or editing a playlist deliberately does not count as playback.
-#[tauri::command]
-pub async fn touch_playlist(state: State<'_, Mutex<AppState>>, id: String) -> Result<(), String> {
+async fn stamp_playlist(state: &Mutex<AppState>, id: &str, played: bool) -> Result<(), String> {
     let persistence = state.lock().playlist_persistence.clone();
     let _serialize = persistence.lock().await;
     let (dir, cache) = {
         let mut guard = state.lock();
-        if !touch_playlist_played(&mut guard.playlists, &id, now_secs()) {
-            // Playback started somewhere that is not a followed playlist (an
-            // album, an artist page): no local timestamp should be invented.
+        let now = now_secs();
+        let updated = if played {
+            touch_playlist_played(&mut guard.playlists, id, now)
+        } else {
+            stamp_playlist_activity(&mut guard.playlists, id, now)
+        };
+        if !updated {
             return Ok(());
         }
         (guard.library_dir(), library_list_cache(&guard))
@@ -1544,27 +1378,17 @@ pub async fn touch_playlist(state: State<'_, Mutex<AppState>>, id: String) -> Re
     Ok(())
 }
 
-/// Records a successful add-to-playlist for playlist `id`.
-///
-/// This is intentionally separate from [`touch_playlist`]: adding a track
-/// promotes sidebar/library activity but must not create a Home
-/// "Recently played" item. Failed add commands never reach this command.
+#[tauri::command]
+pub async fn touch_playlist(state: State<'_, Mutex<AppState>>, id: String) -> Result<(), String> {
+    stamp_playlist(&state, &id, true).await
+}
+
 #[tauri::command]
 pub async fn touch_playlist_activity(
     state: State<'_, Mutex<AppState>>,
     id: String,
 ) -> Result<(), String> {
-    let persistence = state.lock().playlist_persistence.clone();
-    let _serialize = persistence.lock().await;
-    let (dir, cache) = {
-        let mut guard = state.lock();
-        if !stamp_playlist_activity(&mut guard.playlists, &id, now_secs()) {
-            return Ok(());
-        }
-        (guard.library_dir(), library_list_cache(&guard))
-    };
-    let _ = tokio::task::spawn_blocking(move || save_playlist_list(&dir, &cache)).await;
-    Ok(())
+    stamp_playlist(&state, &id, false).await
 }
 
 /// Which of the user's own containers hold `uri` — the data behind the
@@ -1700,14 +1524,7 @@ pub async fn set_devices_enabled(
     Ok(settings)
 }
 
-/// File count and total bytes of the audio cache and the cover cache.
-///
-/// Two guards keep a Settings visit from costing anything noticeable. The
-/// walk runs on the blocking pool, so counting thousands of files never
-/// occupies an async worker (and never the UI thread, which only ever awaits
-/// the IPC reply); and the result is memoised for [`CACHE_STATS_TTL_SECS`],
-/// so a Settings page that re-invokes on every render still walks the disk at
-/// most once a minute.
+/// File count and total bytes of the audio and cover caches, memoized for [`CACHE_STATS_TTL_SECS`].
 #[tauri::command]
 pub async fn get_cache_stats(state: State<'_, Mutex<AppState>>) -> Result<CacheStats, String> {
     measure_caches(&state, scan_caches).await
@@ -1719,134 +1536,101 @@ async fn scan_caches() -> Result<CacheStats, String> {
         .map_err(|error| format!("could not measure the caches: {error}"))
 }
 
-/// Register before inspecting metadata so a clear completing between the
-/// inspection and await cannot strand a reader. A superseded scan retries
-/// against the current generation; it must not return its old payload either.
 async fn measure_caches<F, Fut>(state: &Mutex<AppState>, mut scan: F) -> Result<CacheStats, String>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<CacheStats, String>>,
 {
-    let changed = state.lock().cache_stats.changed.clone();
-    loop {
-        let notified = changed.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let read = state.lock().cache_stats.read(now_secs());
-        let generation = match read {
-            CacheStatsRead::Fresh(stats) => return Ok(stats),
-            CacheStatsRead::Scan(generation) => generation,
-            CacheStatsRead::Clearing => {
-                notified.await;
-                continue;
-            }
-        };
-        let stats = scan().await?;
-        if let Some(stats) = state.lock().cache_stats.publish(generation, now_secs(), stats) {
+    let lock = state.lock().cache_stats.lock();
+    let mut memo = lock.lock().await;
+    if let Some((at, stats)) = *memo {
+        if now_secs() - at < CACHE_STATS_TTL_SECS {
             return Ok(stats);
         }
     }
+    let stats = scan().await?;
+    *memo = Some((now_secs(), stats));
+    Ok(stats)
 }
 
 async fn clear_and_measure_caches<F, S, Fut>(
     state: &Mutex<AppState>,
     clear: F,
-    scan: S,
+    mut scan: S,
 ) -> Result<CacheStats, String>
 where
     F: Future<Output = Result<(), String>>,
     S: FnMut() -> Fut,
     Fut: Future<Output = Result<CacheStats, String>>,
 {
-    state.lock().cache_stats.begin_clear();
-    let result = clear.await;
-    // Failures can leave partially deleted directories. Invalidate the old
-    // memo on either outcome and only report measured, never assumed, sizes.
-    state.lock().cache_stats.finish_clear();
-    result?;
-    measure_caches(state, scan).await
+    let lock = state.lock().cache_stats.lock();
+    let mut memo = lock.lock().await;
+    *memo = None;
+    clear.await?;
+    let stats = scan().await?;
+    *memo = Some((now_secs(), stats));
+    Ok(stats)
 }
 
-/// Clears one cache after an explicit Settings confirmation. Clearing audio
-/// first stops playback and empties the queue so no decoder/download task can
-/// keep a cache file open while Windows removes it. Credentials, volume,
-/// playlist metadata, and diagnostic logs are outside both target directories.
 #[tauri::command]
 pub async fn clear_cache(
     app: AppHandle,
     kind: String,
-    client: State<'_, Arc<EngineClient>>,
+    client: State<'_, Arc<EngineHost>>,
 ) -> Result<CacheStats, String> {
     if !matches!(kind.as_str(), "audio" | "covers") {
         return Err("cache kind must be 'audio' or 'covers'".to_owned());
     }
     let client = client.inner().clone();
-    // Dropping the IPC waiter must not retire ownership while an engine ACK
-    // or blocking directory removal is still outstanding. The owned task
-    // survives that cancellation and completes the generation fence.
+    // Owned task survives IPC waiter cancellation so the cache mutex is held until deletion finishes.
     tauri::async_runtime::spawn(async move {
         let state = app.state::<Mutex<AppState>>();
-        clear_and_measure_caches(&state, async move {
-            match kind.as_str() {
-                "audio" => {
-                    // Native retirement, producer fencing and durable deletion
-                    // still complete before the engine acknowledges.
-                    client.clear_audio_cache().await
-                }
-                _ => {
-                    let root = data_dir().join("covers");
-                    let result = tauri::async_runtime::spawn_blocking(move || clear_cache_directory(&root, &[]))
+        clear_and_measure_caches(
+            &state,
+            async move {
+                match kind.as_str() {
+                    "audio" => client.clear_audio_cache().await,
+                    _ => {
+                        let root = data_dir().join("covers");
+                        let result = tauri::async_runtime::spawn_blocking(move || {
+                            clear_cache_directory(&root, &[])
+                        })
                         .await
                         .map_err(|error| format!("could not clear the covers cache: {error}"))?;
-                    crate::covers::reset_cache_size_estimate(result.is_ok());
-                    result
+                        crate::covers::reset_cache_size_estimate(result.is_ok());
+                        result
+                    }
                 }
-            }
-        }, scan_caches).await
-    }).await.map_err(|error| format!("could not complete cache clearing: {error}"))?
+            },
+            scan_caches,
+        )
+        .await
+    })
+    .await
+    .map_err(|error| format!("could not complete cache clearing: {error}"))?
 }
 
 // ---------------------------------------------------------------------------
 // Background tasks
 // ---------------------------------------------------------------------------
 
-fn apply_cached_ids(snapshot: &mut AppState, ids: &[String]) {
+fn apply_cache_marks(snapshot: &mut AppState, ids: &[String], cached: bool) {
     if ids.is_empty() {
         return;
     }
     let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
-    // The rows are shared with the engine client's copies; only a mark that
-    // actually changes pays for a private copy.
-    let queue = &mut snapshot.playback.queue;
-    if queue.iter().any(|track| !track.cached && ids.contains(track.id.as_str())) {
-        for track in Arc::make_mut(queue) {
-            track.cached |= ids.contains(track.id.as_str());
-        }
-    }
-    if let Some(entry) = snapshot.active_tracks.as_mut() {
-        if entry.tracks.iter().any(|track| !track.cached && ids.contains(track.id.as_str())) {
-            for track in Arc::make_mut(&mut entry.tracks) {
-                track.cached |= ids.contains(track.id.as_str());
+    let patch = |rows: &mut Arc<[Track]>| {
+        if rows.iter().any(|track| track.cached != cached && ids.contains(track.id.as_str())) {
+            for track in Arc::make_mut(rows) {
+                if ids.contains(track.id.as_str()) {
+                    track.cached = cached;
+                }
             }
         }
-    }
-}
-
-fn apply_uncached_ids(snapshot: &mut AppState, ids: &[String]) {
-    if ids.is_empty() { return; }
-    let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
-    let queue = &mut snapshot.playback.queue;
-    if queue.iter().any(|track| track.cached && ids.contains(track.id.as_str())) {
-        for track in Arc::make_mut(queue) {
-            if ids.contains(track.id.as_str()) { track.cached = false; }
-        }
-    }
+    };
+    patch(&mut snapshot.playback.queue);
     if let Some(entry) = snapshot.active_tracks.as_mut() {
-        if entry.tracks.iter().any(|track| track.cached && ids.contains(track.id.as_str())) {
-            for track in Arc::make_mut(&mut entry.tracks) {
-                if ids.contains(track.id.as_str()) { track.cached = false; }
-            }
-        }
+        patch(&mut entry.tracks);
     }
 }
 
@@ -1859,164 +1643,33 @@ fn reset_cache_marks(snapshot: &mut AppState) {
     }
 }
 
-/// Applies a scalar position heartbeat to the shared snapshot: only the two
-/// playhead scalars change, in place. The engine already distinguishes
-/// heartbeats from real changes, so this never clones or compares the
-/// queue — the cost is O(1) in queue length. Full states replace the whole
-/// snapshot as before.
 fn apply_position_heartbeat(snapshot: &mut AppState, heartbeat: PositionHeartbeat) {
     snapshot.playback.position_ms = heartbeat.position_ms;
     snapshot.playback.duration_ms = heartbeat.duration_ms;
 }
 
-/// Applies a scalar volume line to the shared snapshot: the one number, in
-/// place, with the queue and the playhead untouched — `get_state`/`status`
-/// then report the volume the engine actually has.
 fn apply_volume_line(snapshot: &mut AppState, volume: u8) {
     snapshot.playback.volume = volume;
 }
 
-/// The window's event for a scalar volume line: a partial `state` carrying the
-/// one key that changed.
-///
-/// The frontend's `applyPlayback` applies whatever keys are present, so this
-/// reaches the slider's confirmed value without a queue payload, without
-/// touching the playing authority and without re-anchoring the playhead —
-/// which is what the full-state path there is for. A full state remains what a
-/// real transport change emits.
 fn volume_state_payload(volume: u8) -> Value {
     json!({ "volume": volume })
 }
 
-/// A failed restore may re-arm its plan immediately, but a ready state must
-/// not start the next attempt until the returned backoff expires. The
-/// consumer continues to receive scalar and lifecycle lines in the meantime.
-#[derive(Default)]
-struct RestoreRetry {
-    deadline: Option<tokio::time::Instant>,
-    generation: u64,
-    username: String,
-}
-
-impl RestoreRetry {
-    fn schedule(
-        &mut self,
-        delay: Duration,
-        now: tokio::time::Instant,
-        generation: u64,
-        username: &str,
-    ) {
-        self.deadline = Some(now + delay);
-        self.generation = generation;
-        self.username.clear();
-        self.username.push_str(username);
-    }
-
-    fn waiting(&self, now: tokio::time::Instant) -> bool {
-        self.deadline.is_some_and(|deadline| now < deadline)
-    }
-
-    fn take_due(&mut self, now: tokio::time::Instant) -> Option<(u64, String)> {
-        if self.waiting(now) {
-            return None;
-        }
-        self.deadline.take()?;
-        Some((self.generation, std::mem::take(&mut self.username)))
-    }
-
-    fn cancel(&mut self) {
-        self.deadline = None;
-        self.username.clear();
-    }
-}
-
-fn request_restore_state(client: Arc<EngineClient>) {
-    tauri::async_runtime::spawn(async move {
-        if let Err(error) = client.status().await {
-            log::warn(&format!(
-                "could not re-request engine state for restore: {error}"
-            ));
-        }
-    });
-}
-
-fn restore_frame_is_publishable(settled: &mut Option<PlaybackState>, state: &PlaybackState) -> bool {
-    let Some(target) = settled.as_ref() else { return true; };
-    if state.auth_state == "ready" && state != target { return false; }
-    *settled = None;
-    true
-}
-
-async fn run_restore_attempt(
-    app: &AppHandle,
-    client: &Arc<EngineClient>,
-    snapshot: &RestoreSnapshot,
-    generation: u64,
-    username: &str,
-    restore_retry: &mut RestoreRetry,
-    restore_error: &mut Option<(String, String)>,
-) -> Option<PlaybackState> {
-    let result = async {
-        restore_playback(client, snapshot).await?;
-        // Replies precede their state lines. A subsequent scalar-free command
-        // is the wire barrier proving every restore state has reached the reader.
-        client.queue_metadata(None).await?;
-        client.complete_pending_restore(generation)
-            .ok_or_else(|| "the engine changed session before restoration settled".to_owned())
-    }.await;
-    let error = match result {
-        Ok(state) => return Some(state),
-        Err(error) => error,
-    };
-    log::warn(&format!("could not restore playback: {error}"));
-    match client.retry_pending_restore_for_generation(generation) {
-        Ok(Some(delay)) => {
-            restore_retry.schedule(delay, tokio::time::Instant::now(), generation, username);
-        }
-        Ok(None) => {
-            let message = format!("could not restore the previous session: {error}");
-            *restore_error = Some((username.to_owned(), message.clone()));
-            let _ = app.emit(
-                "session",
-                json!({
-                    "auth_state": "ready",
-                    "username": username,
-                    "error": message,
-                }),
-            );
-            // With the plan disarmed, publish the engine's actual state.
-            request_restore_state(client.clone());
-        }
-        Err(()) => {} // An exited engine or cleared plan owns no retry or error.
-    }
-    None
-}
-
 /// Lifecycle hooks dispatched off `consume_states` onto one serialized worker
-/// so keyring/network awaits never stall engine state forwarding or overflow
-/// the broadcast channel.
+/// so keyring/network awaits never stall engine state forwarding.
 enum LifecycleHook {
     SessionChanged {
         disconnect_router: bool,
         username: String,
     },
-    EngineRecovered(PlaybackState),
     PauseLocalWhileRemote,
 }
 
-/// Consumes engine state lines, mirrors them into `AppState`, and emits the
-/// `state`/`position`/`session` events. The scalar lanes are forwarded in the
-/// shape the window already applies: a position heartbeat goes out as the
-/// `position` number, and a volume step as a partial `state` carrying only the
-/// volume — the playhead is projected in the frontend between heartbeats and a
-/// drag is optimistic there, so neither needs the queue.
-///
-/// `lines` was subscribed before the engine was spawned (see
-/// [`EngineClient::start`]), so the engine's own startup state is the first
-/// thing it hears; nothing here asks for one.
+/// Consumes in-process engine state events, mirrors them into `AppState`, and
+/// emits `state`/`position`/`session` events to the frontend.
 pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::Receiver<StateLine>) {
-    // Owned handle so spawned tasks do not borrow the AppHandle.
-    let client = app.state::<Arc<EngineClient>>().inner().clone();
+    let client = app.state::<Arc<EngineHost>>().inner().clone();
     let (lifecycle_tx, mut lifecycle_rx) = tokio::sync::mpsc::unbounded_channel::<LifecycleHook>();
     {
         let app = app.clone();
@@ -2033,11 +1686,6 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
                         }
                         app.state::<Arc<PersonalApi>>()
                             .account_changed(&app, &username)
-                            .await;
-                    }
-                    LifecycleHook::EngineRecovered(state) => {
-                        app.state::<Arc<PlaybackRouter>>()
-                            .engine_recovered(&app, &state)
                             .await;
                     }
                     LifecycleHook::PauseLocalWhileRemote => {
@@ -2058,39 +1706,10 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
     let mut published_queue: Option<u64> = None;
     let mut published_order: Option<u64> = None;
     let mut last_remote_generation = app.state::<Arc<PlaybackRouter>>().remote_generation();
-    // The first authenticated line may be held while the playback queue is
-    // restored. Rootlist browse is independent of those transport setters.
     let mut library_refresh_during_restore = false;
-    let mut restore_retry = RestoreRetry::default();
-    let mut restore_started_at = None;
-    let mut settled_restore: Option<PlaybackState> = None;
 
     loop {
-        let retry_deadline = restore_retry.deadline;
-        let state = match tokio::select! {
-            line = lines.recv() => line,
-            _ = async {
-                tokio::time::sleep_until(retry_deadline.expect("retry is scheduled")).await
-            }, if retry_deadline.is_some() => {
-                if let Some((generation, username)) =
-                    restore_retry.take_due(tokio::time::Instant::now())
-                {
-                    if let Some(snapshot) = client.begin_pending_retry(generation) {
-                        settled_restore = run_restore_attempt(
-                            &app,
-                            &client,
-                            &snapshot,
-                            generation,
-                            &username,
-                            &mut restore_retry,
-                            &mut restore_error,
-                        )
-                        .await;
-                    }
-                }
-                continue;
-            }
-        } {
+        let mut state = match lines.recv().await {
             Ok(StateLine::State(mut state)) => {
                 app.state::<Mutex<AppState>>().lock().present_account(&mut state);
                 state
@@ -2102,28 +1721,24 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
                 continue;
             }
             Ok(StateLine::UncachedIds(ids)) => {
-                apply_uncached_ids(&mut app.state::<Mutex<AppState>>().lock(), &ids);
+                apply_cache_marks(&mut app.state::<Mutex<AppState>>().lock(), &ids, false);
                 app.state::<Arc<PlaybackRouter>>().apply_cache_marks(false, &ids, &[]);
                 let _ = app.emit("state", json!({"uncached_ids": ids}));
                 continue;
             }
             Ok(StateLine::CachedIds(ids)) => {
-                let state = app.state::<Mutex<AppState>>();
-                apply_cached_ids(&mut state.lock(), &ids);
+                apply_cache_marks(&mut app.state::<Mutex<AppState>>().lock(), &ids, true);
                 app.state::<Arc<PlaybackRouter>>().apply_cache_marks(false, &[], &ids);
                 let _ = app.emit("state", json!({"cached_ids": ids}));
                 continue;
             }
             Ok(StateLine::Position(heartbeat)) => {
-                if client.restore_is_pending() || settled_restore.is_some() { continue; }
-                // A heartbeat only moved the playhead: freshen the snapshot
-                // scalars in place and forward the existing scalar `position`
-                // event unchanged (a number, no queue payload) — unless the
-                // window is minimized, which hears it once on restore.
+                if client.restore_is_pending() {
+                    continue;
+                }
                 if !app.state::<Arc<PlaybackRouter>>().is_remote() {
                     let managed = app.state::<Mutex<AppState>>();
-                    let forward = forward_position_heartbeat(&mut managed.lock(), heartbeat, std::time::Instant::now());
-                    if forward {
+                    if forward_position_heartbeat(&mut managed.lock(), heartbeat, std::time::Instant::now()) {
                         let _ = app.emit("position", heartbeat.position_ms);
                     }
                     media_keys::update_position(heartbeat.position_ms);
@@ -2133,70 +1748,17 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
                 continue;
             }
             Ok(StateLine::Volume(volume)) => {
-                if client.restore_is_pending() || settled_restore.is_some() { continue; }
-                // A volume step is one number: freshen the cached snapshot in
-                // place — never the queue — and forward it as a partial state,
-                // which `applyPlayback` applies as a volume-only update.
-                let managed = app.state::<Mutex<AppState>>();
-                let mut guard = managed.lock();
-                apply_volume_line(&mut guard, volume);
-                drop(guard);
+                if client.restore_is_pending() {
+                    continue;
+                }
+                apply_volume_line(&mut app.state::<Mutex<AppState>>().lock(), volume);
                 if !app.state::<Arc<PlaybackRouter>>().is_remote() {
                     let _ = app.emit("state", volume_state_payload(volume));
                 }
                 continue;
             }
-            Ok(StateLine::Disconnected) => {
-                settled_restore = None;
-                restore_retry.cancel();
-                restore_error = None;
-                let disconnected = {
-                    let managed = app.state::<Mutex<AppState>>();
-                    let persistence = managed.lock().playlist_persistence.clone();
-                    let _serialize = persistence.lock().await;
-                    let mut guard = managed.lock();
-                    guard.fence_library_reads();
-                    guard.playback.playing = false;
-                    guard.playback.auth_state = "disconnected".to_owned();
-                    guard.playback.error = "playback engine disconnected".to_owned();
-                    guard.playback.clone()
-                };
-                let router = app.state::<Arc<PlaybackRouter>>();
-                if router.is_remote() {
-                    router.engine_disconnected(&app, &disconnected.error);
-                } else {
-                    let _ = app.emit("state", PlaybackEvent::new(&disconnected, false, false));
-                    media_keys::update_disconnected();
-                }
-                let _ = app.emit(
-                    "session",
-                    json!({
-                        "auth_state": "disconnected",
-                        "username": &disconnected.username,
-                        "error": &disconnected.error,
-                    }),
-                );
-                previous_identity =
-                    Some(("disconnected".to_owned(), disconnected.username.clone()));
-                last_error = disconnected.error;
-                continue;
-            }
-            // The engine out-ran this consumer. A skipped full state re-emits
-            // itself with the next real change and a skipped heartbeat is one
-            // projection step, but a skipped *volume* line is that change gone:
-            // the lane is change-driven, the window reads the volume from it
-            // and nowhere else, and a slider drag writes twenty of them a
-            // second while this loop is awaiting inside a state arm. Ask for a
-            // full state instead of hoping some later line carries the number.
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                settled_restore = None;
-                log::warn(&format!(
-                    "engine lines skipped ({skipped}); re-requesting state"
-                ));
-                // Lifecycle and negative lanes may have been skipped too.
-                reset_cache_marks(&mut app.state::<Mutex<AppState>>().lock());
-                app.state::<Arc<PlaybackRouter>>().apply_cache_marks(true, &[], &[]);
-                let _ = app.emit("state", json!({"cache_marks_reset": true}));
+                log::warn(&format!("engine events skipped ({skipped}); re-requesting state"));
                 if let Err(error) = client.status().await {
                     log::warn(&format!("could not re-request engine state: {error}"));
                 }
@@ -2204,88 +1766,61 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         };
-        app.state::<Arc<PlaybackRouter>>().apply_cache_marks(false,
+
+        app.state::<Arc<PlaybackRouter>>().apply_cache_marks(
+            false,
             state.uncached_ids.as_deref().unwrap_or_default(),
-            state.cached_ids.as_deref().unwrap_or_default());
+            state.cached_ids.as_deref().unwrap_or_default(),
+        );
         if let Some(ids) = &state.uncached_ids {
-            apply_uncached_ids(&mut app.state::<Mutex<AppState>>().lock(), ids);
-            // The one delivery of these invalidations: they reach off-queue
-            // pages while transport is hidden, and the full state below leaves
-            // them out. Its rows already carry the cleared marks.
+            apply_cache_marks(&mut app.state::<Mutex<AppState>>().lock(), ids, false);
             let _ = app.emit("state", json!({"uncached_ids": ids}));
         }
         if let Some(ids) = &state.cached_ids {
-            let managed = app.state::<Mutex<AppState>>();
-            apply_cached_ids(&mut managed.lock(), ids);
+            apply_cache_marks(&mut app.state::<Mutex<AppState>>().lock(), ids, true);
             if client.restore_is_pending() || app.state::<Arc<PlaybackRouter>>().is_remote() {
-                // Suppressing a local transport frame must not suppress a
-                // cache addition for a visible row outside that queue.
                 let _ = app.emit("state", json!({"cached_ids": ids}));
             }
         }
-        // The consumer awaited the commands while the reader kept running.
-        // Publish only after reaching the exact settled frame in wire order.
-        if !restore_frame_is_publishable(&mut settled_restore, &state) { continue; }
 
-        // A fresh child reports an authenticated but empty state before its
-        // queue/settings are restored. Ensure the startup `playback_state.json`
-        // load has settled before evaluating `restore_pending`.
         if state.auth_state == "ready" {
             client.wait_for_startup_restore().await;
-        }
-        if state.auth_state == "ready" && !state.username.is_empty() {
-            select_library_account(&app, &state.username).await;
-        } else if matches!(state.auth_state.as_str(), "logged_out" | "needs_login") {
-            select_library_account(&app, "").await;
-        }
-        if state.auth_state != "ready"
-            && app.state::<Mutex<AppState>>().lock().playback.auth_state == "ready"
-        {
-            let managed = app.state::<Mutex<AppState>>();
-            let persistence = managed.lock().playlist_persistence.clone();
-            let _serialize = persistence.lock().await;
-            managed.lock().fence_library_reads();
-        }
-        if state.auth_state != "ready" {
-            library_refresh_during_restore = false;
-            restore_started_at = None;
-            restore_retry.cancel();
-            restore_error = None;
-            if matches!(state.auth_state.as_str(), "logged_out" | "needs_login") {
-                app.state::<Mutex<AppState>>().lock().library_fresh = false;
+            if !state.username.is_empty() {
+                select_library_account(&app, &state.username).await;
             }
-        }
-        if state.auth_state == "ready" && client.restore_is_pending() {
-            if !library_refresh_during_restore {
-                // Playback restoration hides intermediate transport states,
-                // but rootlist browse can run beside those sequential setters.
+            if let Some(snapshot) = client.begin_startup_restore(&state) {
+                let started = std::time::Instant::now();
                 spawn_session_refresh(&app);
                 library_refresh_during_restore = true;
-                restore_started_at = Some(std::time::Instant::now());
+                if let Err(error) = restore_playback(&client, &snapshot).await {
+                    log::warn(&format!("could not restore playback: {error}"));
+                    restore_error = Some((
+                        state.username.clone(),
+                        format!("could not restore the previous session: {error}"),
+                    ));
+                }
+                if let Some(mut settled) = client.finish_startup_restore().await {
+                    app.state::<Mutex<AppState>>().lock().present_account(&mut settled);
+                    log::info(&format!(
+                        "playback restore held ready state for {} ms",
+                        started.elapsed().as_millis()
+                    ));
+                    state = settled;
+                }
             }
-        }
-        if !client.restore_is_pending() {
-            restore_retry.cancel();
-        }
-        if state.auth_state == "ready" && restore_retry.waiting(tokio::time::Instant::now()) {
-            continue;
-        }
-        restore_retry.cancel();
-        if let Some((snapshot, generation)) = client.begin_pending_restore_with_generation(&state) {
-            settled_restore = run_restore_attempt(
-                &app,
-                &client,
-                &snapshot,
-                generation,
-                &state.username,
-                &mut restore_retry,
-                &mut restore_error,
-            )
-            .await;
-            continue;
-        }
-        if client.restore_is_pending() && state.auth_state == "ready" {
-            continue;
+        } else {
+            if matches!(state.auth_state.as_str(), "logged_out" | "needs_login") {
+                select_library_account(&app, "").await;
+                app.state::<Mutex<AppState>>().lock().library_fresh = false;
+            }
+            if app.state::<Mutex<AppState>>().lock().playback.auth_state == "ready" {
+                let managed = app.state::<Mutex<AppState>>();
+                let persistence = managed.lock().playlist_persistence.clone();
+                let _serialize = persistence.lock().await;
+                managed.lock().fence_library_reads();
+            }
+            library_refresh_during_restore = false;
+            restore_error = None;
         }
 
         let (became_ready, session_changed, auth_changed) = match &previous_identity {
@@ -2309,12 +1844,6 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
             log::error(&format!("engine error: {}", state.error));
         }
 
-        // Restoration is handled before identity and AppState projection
-        // above, so no blank-ready state reaches either consumer. While the
-        // engine is still authenticating on cold start, keep the cached
-        // playback preview visible instead of blanking the bar with an empty
-        // authenticating frame.
-        let mut state = state;
         if state.auth_state == "authenticating" && state.queue.is_empty() {
             let visible = app.state::<Mutex<AppState>>().lock().library_visible();
             if visible {
@@ -2324,12 +1853,9 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
         }
 
         {
-            let guard = app.state::<Mutex<AppState>>();
-            let mut guard = guard.lock();
-            // The mark lanes are one-shot: forwarded with this line, never
-            // replayed from the snapshot by `get_state` or a later publish.
+            let managed = app.state::<Mutex<AppState>>();
+            let mut guard = managed.lock();
             guard.playback = PlaybackState { cached_ids: None, uncached_ids: None, ..state.clone() };
-            // A full state carries the exact playhead, minimized or not.
             guard.withheld_heartbeat_at = None;
         }
         if session_changed && (state.auth_state == "ready" || state.auth_state == "logged_out") {
@@ -2347,12 +1873,7 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
                 username,
             });
         }
-        if state.auth_state == "ready" && app.state::<Arc<PlaybackRouter>>().awaits_engine_recovery() {
-            let _ = lifecycle_tx.send(LifecycleHook::EngineRecovered(state.clone()));
-        }
 
-        // Full states are reserved for real changes; the scalar lanes were
-        // already forwarded above as their own events.
         let router = app.state::<Arc<PlaybackRouter>>();
         let remote_generation = router.remote_generation();
         if remote_generation != last_remote_generation {
@@ -2368,14 +1889,9 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
             published_order = Some(state.order_revision);
             media_keys::update_state(&state);
         } else {
-            // While remote output owns the frontend's queue/order, clear local
-            // delta tracking so remote->local handback cannot collide on
-            // `order_revision` and omit `upcoming`.
             published_queue = None;
             published_order = None;
             if state.playing {
-                // An engine recovery or an un-routed internal action must not
-                // restore local audio underneath an external output.
                 let _ = lifecycle_tx.send(LifecycleHook::PauseLocalWhileRemote);
             }
         }
@@ -2392,33 +1908,31 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
             );
         }
         publish_library_account(&app).await;
-        if became_ready {
-            if let Some(started) = restore_started_at.take() {
-                log::info(&format!(
-                    "playback restore held ready state for {} ms",
-                    started.elapsed().as_millis()
-                ));
-            }
-            if !std::mem::take(&mut library_refresh_during_restore) {
-                spawn_session_refresh(&app);
-            }
+        if became_ready && !std::mem::take(&mut library_refresh_during_restore) {
+            spawn_session_refresh(&app);
         }
 
         previous_identity = Some((state.auth_state, state.username));
     }
 }
 
-/// Applies settings, then restores queue and crash-only resume intent in one
-/// engine command. A normal startup remains paused.
-async fn restore_playback(client: &EngineClient, snapshot: &RestoreSnapshot) -> Result<(), String> {
-    client.set_volume(snapshot.volume).await?;
-    client.set_shuffle(snapshot.shuffle).await?;
-    client.set_repeat(&snapshot.repeat).await?;
-    client.set_playback_speeds(snapshot.track_speed, snapshot.episode_speed).await?;
-    let index = snapshot.current_index.unwrap_or(0);
+/// Applies settings, then restores queue and resume intent in one engine command.
+async fn restore_playback(client: &EngineHost, snapshot: &RestoreSnapshot) -> Result<(), String> {
+    let t = &snapshot.transport;
+    client.set_volume(t.volume).await?;
+    client.set_shuffle(t.shuffle).await?;
+    client.set_repeat(&t.repeat).await?;
+    client.set_playback_speeds(t.track_speed, t.episode_speed).await?;
+    let index = t.current_index.unwrap_or(0);
     client
-        .restore_queue(&snapshot.queue, index, snapshot.position_ms, "", false,
-            snapshot.resume_playing && snapshot.current_index.is_some())
+        .restore_queue(
+            &snapshot.queue,
+            index,
+            t.position_ms,
+            "",
+            false,
+            snapshot.resume_playing && t.current_index.is_some(),
+        )
         .await?;
     Ok(())
 }
@@ -2537,17 +2051,13 @@ async fn publish_library_account(app: &AppHandle) {
     let _ = app.emit("memberships_changed", json!({"saved_tracks": true}));
 }
 
-/// One coalesced background library refresh. The engine owns classified read
-/// retries; the shell must not multiply them with another retry stack.
 fn spawn_refresh_library(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let client = app.state::<Arc<EngineClient>>();
+        let client = app.state::<Arc<EngineHost>>();
         let state = app.state::<Mutex<AppState>>();
         {
             let mut guard = state.lock();
             if guard.library_fetching {
-                // Keep a trigger that landed during the fetch: it may describe
-                // a committed edit newer than that fetch's snapshot.
                 guard.library_refresh_queued = true;
                 return;
             }
@@ -2566,10 +2076,9 @@ fn spawn_refresh_library(app: AppHandle) {
     });
 }
 
-/// Keep cached rows on a failed read; publish only a fenced, complete rootlist.
 async fn refresh_library(
     state: &Mutex<AppState>,
-    client: &Arc<EngineClient>,
+    client: &Arc<EngineHost>,
     app: &AppHandle,
 ) -> Result<(), String> {
     let result = fetch_library(state, client).await?;
@@ -2584,17 +2093,11 @@ async fn refresh_library(
     Ok(())
 }
 
-/// Pause between sequential reconciliation fetches. The chain runs after the
-/// user-facing library refresh has finished; pacing keeps it background
-/// traffic even for a large owned library.
 const MEMBERSHIP_RECONCILE_GAP: Duration = Duration::from_millis(300);
 
-/// One background membership-reconciliation chain, mirroring the library
-/// chain's coalescing shape: triggers arriving mid-pass re-run once instead
-/// of being dropped.
 fn spawn_membership_reconcile(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let client = app.state::<Arc<EngineClient>>();
+        let client = app.state::<Arc<EngineHost>>();
         let state = app.state::<Mutex<AppState>>();
         {
             let mut guard = state.lock();
@@ -2622,14 +2125,7 @@ fn membership_refresh_work(qualifying: Vec<(String, String)>, memberships: &[Mem
     }).map(|(id, _)| id).collect()
 }
 
-/// Brings the membership index in line with the current library: drops
-/// containers that no longer qualify (deleted, unfollowed, or no longer
-/// owned), refetches stale ones sequentially, and — when a session asked for
-/// it — re-walks Liked Songs, which has no revision and must be re-asked to
-/// see external likes and unlikes. Failures keep the previous entry rather than
-/// corrupting a good index with an empty one. Whatever the pass changed is
-/// saved and announced once, when it ends.
-async fn reconcile_memberships(app: &AppHandle, state: &Mutex<AppState>, client: &EngineClient) {
+async fn reconcile_memberships(app: &AppHandle, state: &Mutex<AppState>, client: &EngineHost) {
     wait_account_disk_load(state).await;
     let (mut playlists, mut liked) = (false, false);
     refresh_memberships(state, client, &mut playlists, &mut liked).await;
@@ -2646,11 +2142,7 @@ async fn reconcile_memberships(app: &AppHandle, state: &Mutex<AppState>, client:
     let _ = app.emit("memberships_changed", json!({"saved_tracks": liked}));
 }
 
-/// One pass over the index, in memory: `playlists` and `liked` report what it
-/// changed, also when a newer library generation cuts it short.
-async fn refresh_memberships(state: &Mutex<AppState>, client: &EngineClient, playlists: &mut bool, liked: &mut bool) {
-    // Snapshot the work list and its fence before any network request. The
-    // persistence lock keeps this snapshot ordered with a successful delete.
+async fn refresh_memberships(state: &Mutex<AppState>, client: &EngineHost, playlists: &mut bool, liked: &mut bool) {
     let persistence = state.lock().playlist_persistence.clone();
     let (work, generation) = {
         let _serialize = persistence.lock().await;
@@ -2667,8 +2159,6 @@ async fn refresh_memberships(state: &Mutex<AppState>, client: &EngineClient, pla
             entry.id == LIKED_MEMBERSHIP_ID || qualifying_ids.contains(entry.id.as_str())
         });
         *playlists = before != guard.memberships.len();
-        // Unknown is not unchanged. Revalidate source URI membership only,
-        // sequentially paced below; never resolve full playlist track metadata.
         let work = membership_refresh_work(qualifying, &guard.memberships);
         (work, guard.library_generation)
     };
@@ -2686,11 +2176,16 @@ async fn refresh_memberships(state: &Mutex<AppState>, client: &EngineClient, pla
             }
             guard.playlist_generation(id)
         };
-        match client.browse_playlist_membership(id).await {
+        let result = match client.session().await {
+            Ok(session) => browse::playlist_membership_browse(&session, id).await,
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(membership) => {
                 let mut guard = state.lock();
                 if !library_generation_is_current(&guard, generation)
-                    || !guard.playlist_read_is_current(id, playlist_generation) {
+                    || !guard.playlist_read_is_current(id, playlist_generation)
+                {
                     guard.membership_refresh_queued = true;
                     return;
                 }
@@ -2703,20 +2198,14 @@ async fn refresh_memberships(state: &Mutex<AppState>, client: &EngineClient, pla
                     },
                 );
             }
-            Err(error) => log::warn(&format!(
-                "membership reconcile of playlist {id} failed: {error}"
-            )),
+            Err(error) => log::warn(&format!("membership reconcile of playlist {id} failed: {error}")),
         }
         if !library_generation_is_current(&state.lock(), generation) {
             return;
         }
         tokio::time::sleep(MEMBERSHIP_RECONCILE_GAP).await;
     }
-    // Liked Songs: one context walk, only when a session asked for it. Library
-    // edits reconcile playlists but cannot change likes, and likes made here
-    // are already in the index. A page failure mid-walk keeps the previously
-    // indexed set — a partial liked list would silently unmark tracks that
-    // are still saved — and leaves the walk wanted for the next pass.
+
     let liked_generation = {
         let guard = state.lock();
         if !library_generation_is_current(&guard, generation) || !guard.liked_walk_wanted {
@@ -2734,24 +2223,17 @@ async fn refresh_memberships(state: &Mutex<AppState>, client: &EngineClient, pla
                 .commit_liked_read(liked_generation, uris, std::time::Instant::now())
                 .unwrap_or(false);
         }
-        Err(error) => log::warn(&format!(
-            "membership reconcile of liked songs failed: {error}"
-        )),
+        Err(error) => log::warn(&format!("membership reconcile of liked songs failed: {error}")),
     }
 }
 
-/// Walks every Saved Tracks page into one deduplicated URI set. Pages are
-/// bare URI payloads; only a truncated context needs more than one request.
-async fn browse_all_liked_uris(client: &EngineClient) -> Result<HashSet<String>, String> {
+async fn browse_all_liked_uris(client: &EngineHost) -> Result<HashSet<String>, String> {
+    let session = client.session().await?;
     let mut all = HashSet::new();
     let mut cursor = None;
     loop {
-        let page = client.browse_liked_uris(cursor.as_deref()).await?;
-        all.extend(
-            page.uris
-                .into_iter()
-                .filter(|uri| uri.starts_with("spotify:track:")),
-        );
+        let page = browse::liked_song_uris_browse(&session, cursor.as_deref()).await?;
+        all.extend(page.uris.into_iter().filter(|uri| uri.starts_with("spotify:track:")));
         match page.next_cursor.filter(|next| !next.is_empty()) {
             Some(next) => cursor = Some(next),
             None => return Ok(all),
@@ -2759,11 +2241,6 @@ async fn browse_all_liked_uris(client: &EngineClient) -> Result<HashSet<String>,
     }
 }
 
-/// Refreshes one playlist in the background, repeating once when an edit
-/// landed behind the fetch that just finished. `cause` describes why the
-/// caller is asking; a re-open that meets a fetch already out is dropped by
-/// [`AppState::start_playlist_refresh`] rather than queued, because that fetch
-/// is about to emit exactly the payload a second pass would fetch.
 fn spawn_refresh_playlist(app: AppHandle, id: String, cause: RefreshCause) {
     let owner = {
         let state = app.state::<Mutex<AppState>>();
@@ -2771,30 +2248,22 @@ fn spawn_refresh_playlist(app: AppHandle, id: String, cause: RefreshCause) {
         owner
     };
     tauri::async_runtime::spawn(async move {
-        let client = app.state::<Arc<EngineClient>>();
+        let client = app.state::<Arc<EngineHost>>();
         let state = app.state::<Mutex<AppState>>();
         loop {
-            // The rows already held name themselves, so an unchanged playlist
-            // costs its header and no rows, here or in the engine.
             let Some((result, again)) = playlist_refresh_pass(
-                &state, &id, owner,
+                &state,
+                &id,
+                owner,
                 fetch_playlist(&app, &state, &client, &id, Some(owner.library_generation), true),
-            ).await else { return; };
+            )
+            .await
+            else {
+                return;
+            };
 
             match result {
-                /* Tell the window, do not just warm the cache.
-                This refresh used to update the caches and stop there, so the
-                fresh payload was only ever seen the NEXT time the playlist was
-                opened. Download marks made that obvious: `cached` is stripped
-                when the track cache is loaded from disk, deliberately, since
-                a pruned audio cache must not leave phantom marks behind — so
-                a cache-served open showed none, the refresh quietly learned
-                the real ones, and they appeared on the second open. An
-                unchanged read publishes those marks as it adopts them. */
                 Ok(PlaylistFetched::Changed(mut result)) if result.applied => {
-                    // A trigger landed while this fetch was out, so what we
-                    // just read may predate the newest committed edit; the
-                    // queued pass below speaks instead of this payload.
                     let persistence = state.lock().playlist_persistence.clone();
                     let _serialize = persistence.lock().await;
                     let current = {
@@ -2820,14 +2289,9 @@ fn spawn_refresh_playlist(app: AppHandle, id: String, cause: RefreshCause) {
                     }
                 }
                 Ok(_) => {}
-                Err(error) => log::error(&format!(
-                    "background refresh of playlist {id} failed: {error}"
-                )),
+                Err(error) => log::error(&format!("background refresh of playlist {id} failed: {error}")),
             }
 
-            // An edit committed while this fetch was out queued one more
-            // pass above; running it keeps the emitted payload from standing
-            // stale until the next open.
             if !again {
                 return;
             }
@@ -2894,11 +2358,30 @@ struct HeldPlaylistUpdate {
     exclusions_changed: bool,
 }
 
-/// Applies an unchanged read to the entry it vouched for. `None` when that
-/// read is no longer the current one — a newer library or playlist read, or
-/// an entry whose rows were replaced while it was out (another key). The
-/// marks are positive only, already fenced: withdrawing one is the removal
-/// lanes' job, and an id the engine did not name may simply be unknown to it.
+/// Applies positive cache marks and exclusion/completeness updates to a held entry.
+fn reconcile_held_entry(
+    entry: &mut PlaylistTracksEntry,
+    cached_ids: &[String],
+    excluded_track_ids: Vec<String>,
+    rows_complete: bool,
+) -> (HeldPlaylistUpdate, bool) {
+    let cached: HashSet<&str> = cached_ids.iter().map(String::as_str).collect();
+    let mut marked: Vec<String> = entry
+        .tracks
+        .iter()
+        .filter(|track| !track.cached && cached.contains(track.id.as_str()))
+        .map(|track| track.id.clone())
+        .collect();
+    marked.sort_unstable();
+    marked.dedup();
+    let exclusions_changed = entry.excluded_track_ids != excluded_track_ids;
+    let detail_changed = exclusions_changed || entry.rows_complete != rows_complete;
+    entry.excluded_track_ids = excluded_track_ids;
+    entry.rows_complete = rows_complete;
+    (HeldPlaylistUpdate { marked, exclusions_changed }, detail_changed)
+}
+
+#[cfg(test)]
 fn adopt_held_playlist(
     state: &mut AppState,
     id: &str,
@@ -2909,20 +2392,18 @@ fn adopt_held_playlist(
     excluded_track_ids: Vec<String>,
 ) -> Option<HeldPlaylistUpdate> {
     if !library_generation_is_current(state, generation)
-        || !state.playlist_read_is_current(id, playlist_generation) { return None; }
-    let entry = state.active_tracks.as_mut()
+        || !state.playlist_read_is_current(id, playlist_generation)
+    {
+        return None;
+    }
+    let entry = state
+        .active_tracks
+        .as_mut()
         .filter(|entry| entry.id == id && entry.tracks_key.as_deref() == Some(tracks_key))?;
-    let cached: HashSet<&str> = cached_ids.iter().map(String::as_str).collect();
-    let mut marked: Vec<String> = entry.tracks.iter()
-        .filter(|track| !track.cached && cached.contains(track.id.as_str()))
-        .map(|track| track.id.clone())
-        .collect();
-    marked.sort_unstable();
-    marked.dedup();
-    let exclusions_changed = entry.excluded_track_ids != excluded_track_ids;
-    entry.excluded_track_ids = excluded_track_ids;
-    apply_cached_ids(state, &marked);
-    Some(HeldPlaylistUpdate { marked, exclusions_changed })
+    let rows_complete = entry.rows_complete;
+    let (update, _) = reconcile_held_entry(entry, cached_ids, excluded_track_ids, rows_complete);
+    apply_cache_marks(state, &update.marked, true);
+    Some(update)
 }
 
 fn library_generation_is_current(state: &AppState, generation: u64) -> bool {
@@ -2931,21 +2412,26 @@ fn library_generation_is_current(state: &AppState, generation: u64) -> bool {
 
 async fn fetch_library(
     state: &Mutex<AppState>,
-    client: &Arc<EngineClient>,
+    client: &Arc<EngineHost>,
 ) -> Result<LibraryFetchResult, String> {
     let mut generation = state.lock().library_generation;
     let (mut playlists, mut playlist_tree) = match presentation::get() {
-        // The configured library stands where the rootlist would, flat and in
-        // the file's order; the account's rootlist is never read.
         Some(presentation) => {
             let account = state.lock().me_id.clone();
             let playlists = presentation.library(client, &account).await?;
-            let tree = playlists.iter().map(|row| LibraryNodeDetail::Playlist { id: row.id.clone() }).collect();
+            let tree = playlists
+                .iter()
+                .map(|row| LibraryNodeDetail::Playlist { id: row.id.clone() })
+                .collect();
             (playlists, tree)
         }
         None => {
+            let session = client.session().await?;
             let mut playlists = Vec::new();
-            let tree = LibraryNodeDetail::split(client.browse_playlist_tree(LIBRARY_PAGE_SIZE).await?, &mut playlists);
+            let tree = LibraryNodeDetail::split(
+                browse::playlist_tree_browse(&session, LIBRARY_PAGE_SIZE).await?,
+                &mut playlists,
+            );
             (playlists, tree)
         }
     };
@@ -2962,10 +2448,6 @@ async fn fetch_library(
                 applied: false,
             });
         }
-        guard.finish_library_import()?;
-        // A detail refresh may have enriched the current row while the
-        // rootlist request was in flight. Carry and install in the same
-        // serialized completion so sparse metadata cannot overwrite it.
         carry_local_fields(&guard.playlists, &mut playlists);
         LibraryNodeDetail::carry_folder_activity(&guard.playlist_tree, &mut playlist_tree);
         order_by_last_activity(&mut playlists);
@@ -3009,7 +2491,10 @@ fn adopt_playlist_detail(
     fetched_at: i64,
 ) -> Option<AdoptedPlaylistDetail> {
     if !library_generation_is_current(state, generation)
-        || !state.playlist_read_is_current(id, playlist_generation) { return None; }
+        || !state.playlist_read_is_current(id, playlist_generation)
+    {
+        return None;
+    }
     let entry = PlaylistTracksEntry {
         id: detail.playlist.id.clone(),
         fetched_at: Some(fetched_at),
@@ -3034,25 +2519,25 @@ fn adopt_playlist_detail(
     let library_changed = is_followed_playlist(&state.playlists, id)
         && upsert_playlist(&mut state.playlists, detail.playlist.clone());
     let membership_changed = playlist_qualifies(&detail.playlist, &state.me_id)
-        && upsert_membership(&mut state.memberships, MembershipEntry {
-            id: detail.playlist.id.clone(),
-            revision: detail.playlist.snapshot_id.clone(),
-            uris: Arc::new(detail.tracks.iter().map(|track| track.uri.clone()).collect()),
-        });
+        && upsert_membership(
+            &mut state.memberships,
+            MembershipEntry {
+                id: detail.playlist.id.clone(),
+                revision: detail.playlist.snapshot_id.clone(),
+                uris: Arc::new(detail.tracks.iter().map(|track| track.uri.clone()).collect()),
+            },
+        );
     Some(AdoptedPlaylistDetail {
         tracks_write,
         library_changed,
         membership_changed,
     })
 }
-/// Engine round-trip for one playlist; always updates the bounded per-playlist
-/// tracks cache, and — for a playlist the user created — the membership index
-/// the saved mark reads. Only a playlist already present in the rootlist-backed
-/// library also updates and persists the library entry.
+
 async fn fetch_playlist(
     app: &AppHandle,
     state: &Mutex<AppState>,
-    client: &EngineClient,
+    client: &EngineHost,
     id: &str,
     refresh_generation: Option<u64>,
     held: bool,
@@ -3060,8 +2545,6 @@ async fn fetch_playlist(
     wait_account_disk_load(state).await;
     let (generation, playlist_generation, held_key) = {
         let guard = state.lock();
-        // Followed only: an unchanged read is answered from the cached rows
-        // plus the library's metadata, which only a followed playlist has.
         let held_key = if held && is_followed_playlist(&guard.playlists, id) {
             guard
                 .active_tracks
@@ -3081,12 +2564,17 @@ async fn fetch_playlist(
         (refresh_generation.unwrap_or(guard.library_generation), guard.playlist_generation(id), held_key)
     };
     let cache_generation = client.cache_generation();
-    let browse = match client.browse_playlist(id, held_key.as_deref()).await? {
-        PlaylistRead::Changed(browse) => browse,
-        PlaylistRead::Unchanged(read) => {
+    let (session, excluded) = client.session_and_exclusions(id).await?;
+    let mut detail = match browse::playlist_browse(&session, id, held_key.as_deref()).await? {
+        PlaylistRead::Changed(mut detail) => {
+            detail.excluded_track_ids = excluded;
+            detail
+        }
+        PlaylistRead::Unchanged(mut read) => {
             let Some(held_key) = held_key else {
                 return Err("the engine vouched for rows that were never offered".to_owned());
             };
+            read.excluded_track_ids = excluded;
             return Ok(PlaylistFetched::Unchanged(
                 adopt_unchanged_playlist(
                     app, state, client, id, generation, playlist_generation, cache_generation, &held_key, read,
@@ -3095,8 +2583,7 @@ async fn fetch_playlist(
             ));
         }
     };
-    let tracks_key = browse.tracks_key.clone();
-    let mut detail = PlaylistDetail::from(browse);
+    let tracks_key = detail.tracks_key.clone();
     if let Some(presentation) = presentation::get() {
         presentation.mask_owner(&mut detail.playlist, &state.lock().me_id);
     }
@@ -3105,7 +2592,6 @@ async fn fetch_playlist(
     let _serialize = persistence.lock().await;
     let (dir, list_cache, tracks_write, membership) = {
         let mut guard = state.lock();
-        guard.finish_library_import()?;
         client.reconcile_cached_rows(Arc::make_mut(&mut detail.tracks), cache_generation);
         let Some(adopted) =
             adopt_playlist_detail(&mut guard, id, generation, playlist_generation, &detail, tracks_key, fetched_at)
@@ -3128,8 +2614,6 @@ async fn fetch_playlist(
     };
     let emit_membership = membership.is_some();
     if tracks_write.is_some() || list_cache.is_some() || membership.is_some() {
-        // Serialize and write ONLY the 1 changed playlist off-lock on the
-        // blocking pool while holding the async persistence mutex.
         let _ = tokio::task::spawn_blocking(move || {
             if let Some((entry, index, evicted)) = tracks_write {
                 save_playlist_tracks_entry(&dir, &entry, &index, &evicted);
@@ -3144,8 +2628,6 @@ async fn fetch_playlist(
         .await;
     }
     if emit_membership {
-        // Hovering the mark must not wait for the next track change: an add
-        // to the playing playlist lights it up within one event round trip.
         let _ = app.emit("memberships_changed", json!({"saved_tracks": false}));
     }
     let _ = app.emit("playlist_summary", &detail.playlist);
@@ -3158,31 +2640,23 @@ async fn fetch_playlist(
     }))
 }
 
-/// An unchanged read, adopted under the same serialization as a full one:
-/// its marks are fenced like a browse's rows, published at once on the marks
-/// lane (as a `CachedIds` line would be), and the exclusions — which no
-/// revision covers — are persisted when they moved. Nothing else is written
-/// or emitted: the rows, the library entry and the membership all stand.
 #[allow(clippy::too_many_arguments)]
 async fn adopt_unchanged_playlist(
     app: &AppHandle,
     state: &Mutex<AppState>,
-    client: &EngineClient,
+    client: &EngineHost,
     id: &str,
     generation: u64,
     playlist_generation: u64,
     cache_generation: u64,
     tracks_key: &str,
-    read: spotifine_common::protocol::PlaylistUnchanged,
+    read: PlaylistUnchanged,
 ) -> Option<HeldPlaylistDetail> {
     let mut cached_ids = read.cached_ids;
     client.reconcile_cached_ids(&mut cached_ids, cache_generation);
     let persistence = state.lock().playlist_persistence.clone();
     let _serialize = persistence.lock().await;
 
-    // If another playlist replaced `active_tracks` while this refresh was in
-    // flight, load the single playlist file off-lock so exclusion/completeness
-    // changes can still be reconciled cleanly.
     let disk_load = {
         let guard = state.lock();
         let active_matches = guard
@@ -3218,63 +2692,41 @@ async fn adopt_unchanged_playlist(
 
     let (update, dir, tracks_write, detail) = {
         let mut guard = state.lock();
-        if let Err(error) = guard.finish_library_import() {
-            log::warn(&format!("could not adopt the unchanged read of playlist {id}: {error}"));
-            return None;
-        }
         if !library_generation_is_current(&guard, generation)
             || !guard.playlist_read_is_current(id, playlist_generation)
         {
             return None;
         }
-        if let Some(mut entry) = loaded_from_disk {
-            // Reconcile off-active disk entry without evicting the user's
-            // currently open playlist from `active_tracks`.
-            let cached: HashSet<&str> = cached_ids.iter().map(String::as_str).collect();
-            let mut marked: Vec<String> = entry
-                .tracks
-                .iter()
-                .filter(|track| !track.cached && cached.contains(track.id.as_str()))
-                .map(|track| track.id.clone())
-                .collect();
-            marked.sort_unstable();
-            marked.dedup();
-            let exclusions_changed = entry.excluded_track_ids != read.excluded_track_ids;
-            let detail_changed = exclusions_changed || entry.rows_complete != read.rows_complete;
-            entry.excluded_track_ids = read.excluded_track_ids;
-            entry.rows_complete = read.rows_complete;
-            apply_cached_ids(&mut guard, &marked);
-            if detail_changed {
-                if let Some(index_entry) = guard.tracks_index.iter_mut().find(|item| item.id == id) {
-                    index_entry.rows_complete = read.rows_complete;
-                }
-            }
-            let tracks_write = detail_changed.then(|| (entry.clone(), guard.tracks_index.clone()));
-            let detail = detail_changed.then(|| playlist_detail_from_cache(&guard, entry));
-            (
-                HeldPlaylistUpdate { marked, exclusions_changed },
-                guard.library_dir(),
-                tracks_write,
-                detail,
-            )
+        let (update, entry_clone) = if let Some(mut entry) = loaded_from_disk {
+            let (update, detail_changed) = reconcile_held_entry(
+                &mut entry,
+                &cached_ids,
+                read.excluded_track_ids,
+                read.rows_complete,
+            );
+            (update, detail_changed.then_some(entry))
         } else {
-            let update = adopt_held_playlist(&mut guard, id, generation, playlist_generation,
-                tracks_key, &cached_ids, read.excluded_track_ids)?;
-            let entry = guard.active_tracks.as_mut()
-                .filter(|entry| entry.id == id)
-                .expect("the adopted entry is held");
-            let detail_changed = update.exclusions_changed || entry.rows_complete != read.rows_complete;
-            entry.rows_complete = read.rows_complete;
-            let entry_clone = detail_changed.then(|| entry.clone());
-            if detail_changed {
-                if let Some(index_entry) = guard.tracks_index.iter_mut().find(|item| item.id == id) {
-                    index_entry.rows_complete = read.rows_complete;
-                }
+            let entry = guard
+                .active_tracks
+                .as_mut()
+                .filter(|entry| entry.id == id && entry.tracks_key.as_deref() == Some(tracks_key))?;
+            let (update, detail_changed) = reconcile_held_entry(
+                entry,
+                &cached_ids,
+                read.excluded_track_ids,
+                read.rows_complete,
+            );
+            (update, detail_changed.then(|| entry.clone()))
+        };
+        apply_cache_marks(&mut guard, &update.marked, true);
+        if entry_clone.is_some() {
+            if let Some(index_entry) = guard.tracks_index.iter_mut().find(|item| item.id == id) {
+                index_entry.rows_complete = read.rows_complete;
             }
-            let tracks_write = entry_clone.as_ref().map(|entry| (entry.clone(), guard.tracks_index.clone()));
-            let detail = entry_clone.map(|entry| playlist_detail_from_cache(&guard, entry));
-            (update, guard.library_dir(), tracks_write, detail)
         }
+        let tracks_write = entry_clone.as_ref().map(|entry| (entry.clone(), guard.tracks_index.clone()));
+        let detail = entry_clone.map(|entry| playlist_detail_from_cache(&guard, entry));
+        (update, guard.library_dir(), tracks_write, detail)
     };
     if let Some((entry, index)) = tracks_write {
         let _ = tokio::task::spawn_blocking(move || {
@@ -3355,33 +2807,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scans_finishing_after_either_clear_return_and_memoize_only_current_disk_usage() {
+    async fn cache_clear_serializes_readers_and_memoizes_current_disk_usage() {
         for kind in ["audio", "covers"] {
             let fixture = CacheFixture::new();
             let stale = fixture.stats();
-            let (release, wait) = tokio::sync::oneshot::channel::<()>();
-            let mut wait = Some(wait);
-            let scan = measure_caches(&fixture.state, || {
-                let gate = wait.take();
-                let stats = fixture.stats();
-                async move {
-                    if let Some(gate) = gate { gate.await.unwrap(); }
-                    Ok(stats)
-                }
-            });
-            tokio::pin!(scan);
-            assert_pending(scan.as_mut()).await;
             let root = fixture.root.join(kind);
-            let current = clear_and_measure_caches(&fixture.state, async move {
-                tokio::task::spawn_blocking(move || clear_cache_directory(&root, &[]))
-                    .await.unwrap()
-            }, || async { Ok(fixture.stats()) }).await.unwrap();
+            let current = clear_and_measure_caches(
+                &fixture.state,
+                async move {
+                    tokio::task::spawn_blocking(move || clear_cache_directory(&root, &[]))
+                        .await
+                        .unwrap()
+                },
+                || async { Ok(fixture.stats()) },
+            )
+            .await
+            .unwrap();
             assert_ne!(current, stale);
-            release.send(()).unwrap();
-            assert_eq!(scan.await.unwrap(), current, "the already-captured old scan must not return");
-            let memo = measure_caches(&fixture.state, || std::future::ready(
-                Err("a current clear measurement must be reused".to_owned())
-            )).await.unwrap();
+            let memo = measure_caches(&fixture.state, || {
+                std::future::ready(Err("a current clear measurement must be reused".to_owned()))
+            })
+            .await
+            .unwrap();
             assert_eq!(memo, current);
             assert_eq!(current, fixture.stats());
         }
@@ -3392,11 +2839,15 @@ mod tests {
         let fixture = CacheFixture::new();
         let before = measure_caches(&fixture.state, || async { Ok(fixture.stats()) }).await.unwrap();
         let (release, gate) = tokio::sync::oneshot::channel::<()>();
-        let clear = clear_and_measure_caches(&fixture.state, async {
-            gate.await.unwrap();
-            std::fs::remove_file(fixture.root.join("audio/song")).unwrap();
-            Err("a later deletion failed".to_owned())
-        }, || async { panic!("a failed clear cannot claim success") });
+        let clear = clear_and_measure_caches(
+            &fixture.state,
+            async {
+                gate.await.unwrap();
+                std::fs::remove_file(fixture.root.join("audio/song")).unwrap();
+                Err("a later deletion failed".to_owned())
+            },
+            || async { panic!("a failed clear cannot claim success") },
+        );
         tokio::pin!(clear);
         assert_pending(clear.as_mut()).await;
         let reader = measure_caches(&fixture.state, || async { Ok(fixture.stats()) });
@@ -3407,36 +2858,7 @@ mod tests {
         let after = reader.await.unwrap();
         assert_ne!(after, before);
         assert_eq!(after.audio.files, 0);
-        assert_eq!(after.covers, before.covers, "failure must not pretend all caches are empty");
-    }
-
-    #[tokio::test]
-    async fn overlapping_clears_keep_readers_fenced_until_both_operations_finish() {
-        let fixture = CacheFixture::new();
-        let (release_audio, audio_gate) = tokio::sync::oneshot::channel::<()>();
-        let (release_covers, covers_gate) = tokio::sync::oneshot::channel::<()>();
-        let audio = clear_and_measure_caches(&fixture.state, async {
-            audio_gate.await.unwrap();
-            clear_cache_directory(&fixture.root.join("audio"), &[])
-        }, || async { Ok(fixture.stats()) });
-        let covers = clear_and_measure_caches(&fixture.state, async {
-            covers_gate.await.unwrap();
-            clear_cache_directory(&fixture.root.join("covers"), &[])
-        }, || async { Ok(fixture.stats()) });
-        tokio::pin!(audio, covers);
-        assert_pending(audio.as_mut()).await;
-        assert_pending(covers.as_mut()).await;
-        let reader = measure_caches(&fixture.state, || async { Ok(fixture.stats()) });
-        tokio::pin!(reader);
-        assert_pending(reader.as_mut()).await;
-        release_audio.send(()).unwrap();
-        assert_pending(audio.as_mut()).await;
-        assert_pending(reader.as_mut()).await;
-        release_covers.send(()).unwrap();
-        let current = covers.await.unwrap();
-        assert_eq!(reader.await.unwrap(), current);
-        assert_eq!(audio.await.unwrap(), current);
-        assert_eq!(current, CacheStats::default());
+        assert_eq!(after.covers, before.covers);
     }
 
     #[tokio::test]
@@ -3447,11 +2869,16 @@ mod tests {
         let (completed, done) = tokio::sync::oneshot::channel();
         let worker_fixture = fixture.clone();
         let worker = tokio::spawn(async move {
-            let result = clear_and_measure_caches(&worker_fixture.state, async {
-                entered.send(()).unwrap();
-                gate.await.unwrap();
-                clear_cache_directory(&worker_fixture.root.join("audio"), &[])
-            }, || async { Ok(worker_fixture.stats()) }).await;
+            let result = clear_and_measure_caches(
+                &worker_fixture.state,
+                async {
+                    entered.send(()).unwrap();
+                    gate.await.unwrap();
+                    clear_cache_directory(&worker_fixture.root.join("audio"), &[])
+                },
+                || async { Ok(worker_fixture.stats()) },
+            )
+            .await;
             completed.send(result).unwrap();
         });
         let waiter = tokio::spawn(async move { worker.await.unwrap() });
@@ -3466,36 +2893,6 @@ mod tests {
         assert_eq!(reader.await.unwrap(), current);
         assert_eq!(current.audio.files, 0);
         assert_eq!(current.covers.files, 1);
-    }
-
-    #[tokio::test]
-    async fn failed_post_clear_scan_makes_a_delayed_old_scan_rescan_current_content() {
-        let fixture = CacheFixture::new();
-        let before = fixture.stats();
-        let (release, gate) = tokio::sync::oneshot::channel::<()>();
-        let mut gate = Some(gate);
-        let scans = std::cell::Cell::new(0);
-        let old_scan = measure_caches(&fixture.state, || {
-            scans.set(scans.get() + 1);
-            let gate = gate.take();
-            let stats = fixture.stats();
-            async move {
-                if let Some(gate) = gate { gate.await.unwrap(); }
-                Ok(stats)
-            }
-        });
-        tokio::pin!(old_scan);
-        assert_pending(old_scan.as_mut()).await;
-        let result = clear_and_measure_caches(&fixture.state, async {
-            clear_cache_directory(&fixture.root.join("covers"), &[])
-        }, || async { Err("scan worker failed".to_owned()) }).await;
-        assert!(result.is_err());
-        release.send(()).unwrap();
-        let current = old_scan.await.unwrap();
-        assert_eq!(scans.get(), 2, "the old payload must be rejected even without a fresh memo");
-        assert_ne!(current, before);
-        assert_eq!(current.covers.files, 0);
-        assert_eq!(current.audio, before.audio);
     }
 
     #[tokio::test]
@@ -3644,24 +3041,6 @@ mod tests {
     }
 
     #[test]
-    fn restore_publication_skips_buffered_intermediates_but_accepts_settled_concurrent_pause() {
-        let final_state = playing_state(0);
-        let mut final_state = PlaybackState { playing: false, ..final_state };
-        let mut settled = Some(final_state.clone());
-        let blank = PlaybackState { auth_state: "ready".into(), ..Default::default() };
-        assert!(!restore_frame_is_publishable(&mut settled, &blank));
-        let old_end = playing_state(200_000);
-        assert!(!restore_frame_is_publishable(&mut settled, &old_end));
-        assert!(restore_frame_is_publishable(&mut settled, &final_state));
-        assert!(settled.is_none());
-        final_state.position_ms = 500;
-        assert!(restore_frame_is_publishable(&mut settled, &final_state));
-        settled = Some(final_state);
-        assert!(restore_frame_is_publishable(&mut settled, &PlaybackState::default()));
-        assert!(settled.is_none());
-    }
-
-    #[test]
     fn direct_pre_edit_read_cannot_replace_landed_tracks_summary_or_membership() {
         let mut state = AppState::new(std::path::PathBuf::new());
         state.me_id = "owner".into();
@@ -3689,10 +3068,10 @@ mod tests {
         state.playback.queue = vec![Track { id: "a".into(), cached: true, ..Default::default() }].into();
         state.active_tracks = Some(PlaylistTracksEntry { id: "p".into(), fetched_at: None, revision: String::new(),
             tracks: vec![Track { id: "b".into(), cached: true, ..Default::default() }].into(), rows_complete: false, excluded_track_ids: Vec::new(), tracks_key: None });
-        apply_uncached_ids(&mut state, &["b".into()]);
+        apply_cache_marks(&mut state, &["b".into()], false);
         assert!(!state.active_tracks.as_ref().unwrap().tracks[0].cached);
         assert!(state.playback.queue[0].cached);
-        apply_cached_ids(&mut state, &["b".into()]);
+        apply_cache_marks(&mut state, &["b".into()], true);
         assert!(state.active_tracks.as_ref().unwrap().tracks[0].cached);
         reset_cache_marks(&mut state);
         assert!(!state.playback.queue[0].cached);
@@ -3718,34 +3097,6 @@ mod tests {
         let mut tree = vec![folder("f", vec![node("a"), folder("nested", vec![node("b"), node("a")])]), node("a")];
         remove_tree_playlist(&mut tree, "a");
         assert_eq!(tree, [folder("f", vec![folder("nested", vec![node("b")])])]);
-    }
-
-    #[test]
-    fn failed_restore_waits_for_deadline_and_disconnect_cancels_old_retry() {
-        let started = tokio::time::Instant::now();
-        let mut retry = RestoreRetry::default();
-        assert!(!retry.waiting(started), "initial restore has no backoff");
-
-        retry.schedule(Duration::from_secs(5), started, 7, "listener");
-        assert!(retry.waiting(started));
-        assert!(retry.waiting(started + Duration::from_secs(4)));
-        assert_eq!(retry.take_due(started + Duration::from_secs(4)), None);
-        assert_eq!(retry.deadline, Some(started + Duration::from_secs(5)));
-        assert_eq!(
-            retry.take_due(started + Duration::from_secs(5)),
-            Some((7, "listener".to_owned()))
-        );
-        assert_eq!(retry.deadline, None);
-
-        retry.schedule(
-            Duration::from_secs(10),
-            started + Duration::from_secs(5),
-            8,
-            "new",
-        );
-        assert!(retry.waiting(started + Duration::from_secs(14)));
-        retry.cancel(); // Disconnect or a matched/cleared plan.
-        assert_eq!(retry.take_due(started + Duration::from_secs(15)), None);
     }
 
 

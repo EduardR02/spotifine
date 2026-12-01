@@ -1,12 +1,11 @@
 import { expect, test } from "bun:test";
+import { installStateStub, settle } from "./test-tauri-mock.js";
 
-globalThis.$state = Object.assign((value) => value, { raw: (value) => value });
+installStateStub();
 const {
   api, loadTrackCredits, trackCredits, openCredits, credits, closeCredits,
   applySession, navigate, goBack, loadDetail, detail,
 } = await import("./state.svelte.js");
-
-const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
 
 /** Stubs one browse command for `body`; `calls` lists the ids it was asked for. */
 async function withBrowse(command, answer, body) {

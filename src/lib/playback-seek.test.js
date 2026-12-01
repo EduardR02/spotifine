@@ -1,21 +1,18 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { installStateStub, installTauriMock } from "./test-tauri-mock.js";
 
-globalThis.$state = Object.assign((value) => value, { raw: (value) => value });
+installStateStub();
 const { api, applyPlayback, playback, positionMs } = await import("./state.svelte.js");
-let previousWindow;
-let requests;
+let mock, requests;
 
 beforeEach(() => {
-  previousWindow = globalThis.window;
-  requests = [];
-  globalThis.window = { __TAURI_INTERNALS__: {
-    invoke: (command, args) => new Promise((resolve, reject) => requests.push({ command, args, resolve, reject })),
-  } };
+  mock = installTauriMock();
+  requests = mock.requests;
   applyPlayback({ playing: false, buffering: false, duration_ms: 180_000, position_ms: 1_000 });
 });
 afterEach(() => {
   applyPlayback({ playing: false });
-  globalThis.window = previousWindow;
+  mock.restore();
 });
 
 test("an older rejected seek cannot undo a newer confirmed seek", async () => {

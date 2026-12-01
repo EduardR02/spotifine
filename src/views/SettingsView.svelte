@@ -29,11 +29,10 @@
     authorizePersonal, disconnectPersonal,
   } from "../lib/personal.svelte.js";
 
-  /* The redirect the personal app must list, the one place a person makes
-     that app, and the README's step-by-step guide to it. All fixed. */
   const REDIRECT_URI = "http://127.0.0.1:5589/personal-api/callback";
   const DASHBOARD = "https://developer.spotify.com/dashboard";
   const GUIDE = "https://github.com/EduardR02/spotifine#likes-follows-and-devices";
+
   let clientId = $state("");
   let clientIdVisible = $state(false);
   const storedClientId = $derived(personal.status?.client_id ?? "");
@@ -46,6 +45,7 @@
     clearTimeout(uriTimer);
     if (uriCopied) uriTimer = setTimeout(() => (uriCopied = false), 1400);
   }
+
   const compact = $derived((ui.paneWidth || 1200) < 560);
   let personalBusy = $state(false);
   let personalError = $state("");
@@ -66,21 +66,10 @@
   const username = $derived(playback.username || session.username);
   $effect(() => { loadAvatar(session.username); });
 
-  let clearTarget = $state(null);
-  let clearing = $state(false);
-  let clearError = $state("");
+  let clearTarget = $state(null), clearing = $state(false), clearError = $state("");
   let settingBusy = $state("");
   const requestedSettings = $state({});
-  const settingErrors = $state({
-    audioCacheLimit: "",
-    normalisation: "",
-    spotifyListening: "",
-    launchAtLogin: "",
-    startMinimized: "",
-    minimizeToTray: "",
-    animatedCanvas: "",
-    devices: "",
-  });
+  const settingErrors = $state({});
 
   const CACHE_LIMITS = [
     { value: 1024, label: "1 GiB" },
@@ -92,14 +81,8 @@
 
   const clearCopy = $derived(
     clearTarget === "audio"
-      ? {
-          title: "Clear audio cache?",
-          message: "Playback will stop and the current queue will be cleared. Downloaded audio will be fetched again when needed.",
-        }
-      : {
-          title: "Clear cover cache?",
-          message: "Cached artwork will be removed and downloaded again as pages are opened.",
-        },
+      ? { title: "Clear audio cache?", message: "Playback will stop and the current queue will be cleared. Downloaded audio will be fetched again when needed." }
+      : { title: "Clear cover cache?", message: "Cached artwork will be removed and downloaded again as pages are opened." },
   );
 
   function requestClear(kind) {
@@ -121,11 +104,6 @@
     }
   }
 
-
-  /* The cache limit is the one number in Settings with a live counterpart on
-     disk, so the row shows the two against each other rather than as two
-     unrelated facts three rows apart. Unlimited has nothing to fill, so it
-     draws no meter at all. */
   const cacheLimitMb = $derived(appSettings?.audio_cache_limit_mb ?? 0);
   const cacheFill = $derived(
     cacheLimitMb > 0 && cacheStats.audio
@@ -139,8 +117,6 @@
     requestedSettings[key] = requested;
     settingErrors[key] = "";
     try {
-      // Render the requested value even if the command rejects synchronously.
-      // Clearing it then necessarily restores the saved value in the DOM.
       await tick();
       await update();
     } catch (error) {
@@ -151,113 +127,111 @@
     }
   }
 
-  function updateAudioCacheLimit(mb) {
-    if (!Number.isFinite(mb)) return;
-    return updateSetting(
-      "audioCacheLimit",
-      mb,
-      () => api.setAudioCacheLimit(mb),
-      "Could not save the cache limit.",
-    );
-  }
-
-  function updateLaunchAtLogin(enabled) {
-    return updateSetting(
-      "launchAtLogin",
-      enabled,
-      () => api.setLaunchAtLogin(enabled),
-      "Could not update launch at login.",
-    );
-  }
-
-  function updateStartMinimized(enabled) {
-    return updateSetting(
-      "startMinimized",
-      enabled,
-      () => api.setStartMinimized(enabled),
-      "Could not update start minimized.",
-    );
-  }
-
-  function updateMinimizeToTray(enabled) {
-    return updateSetting(
-      "minimizeToTray",
-      enabled,
-      () => api.setMinimizeToTray(enabled),
-      "Could not update minimize to tray.",
-    );
-  }
-
-  /* Turning Canvas on also turns it on for the account when the account has
-     it off — the canvaz backend withholds every video otherwise — and the
-     local switch goes on either way, so a refusal is said beside it rather
-     than undoing it. Turning it off only hides Canvas here. */
-  function updateAnimatedCanvas(enabled) {
-    return updateSetting(
-      "animatedCanvas",
-      enabled,
-      async () => {
-        let refused = "";
-        if (enabled) await api.enableAccountCanvas().catch((error) => { refused = String(error); });
-        await api.setAnimatedCanvas(enabled);
-        if (refused) throw `Shown here, but Spotify didn't turn Canvas on for your account: ${refused}`;
-      },
-      "Could not update animated Canvas.",
-    );
-  }
-
-  /* Off is local: the grant stays, so on again is instant. Playback on a
-     device comes back here, paused, before the devices go quiet. */
-  function updateDevices(enabled) {
-    return updateSetting(
-      "devices",
-      enabled,
-      () => api.setDevicesEnabled(enabled),
-      "Could not update device access.",
-    );
-  }
-
-  /* Asking for the grant is asking for devices: one turned off earlier
-     comes back on with it. */
   async function allowDevices() {
     await authorizePersonal(true);
     if (appSettings.devices_enabled === false) await api.setDevicesEnabled(true);
   }
 
-  function updateNormalisation(enabled) {
-    return updateSetting(
-      "normalisation",
-      enabled,
-      () => api.setNormalisation(enabled),
-      "Could not update volume normalization.",
-    );
-  }
+  const PLAYBACK_TOGGLES = [
+    {
+      key: "normalisation",
+      field: "normalisation",
+      title: "Volume normalization",
+      description: "Levels tracks using Spotify's loudness tags, so quiet and loud masters play at a similar volume. Constant per-track gain only — it can turn tracks down but never compresses or limits dynamics. Switching briefly reconnects playback.",
+      fallback: "Could not update volume normalization.",
+      apply: (v) => api.setNormalisation(v),
+    },
+    {
+      key: "launchAtLogin",
+      field: "launch_at_login",
+      title: "Launch at login",
+      description: "Starts Spotifine when you sign in.",
+      fallback: "Could not update launch at login.",
+      apply: (v) => api.setLaunchAtLogin(v),
+    },
+    {
+      key: "startMinimized",
+      field: "start_minimized",
+      title: "Start minimized",
+      description: "Opens the window minimized; closing it still exits the app.",
+      fallback: "Could not update start minimized.",
+      apply: (v) => api.setStartMinimized(v),
+    },
+    ...(os === "windows" ? [{
+      key: "minimizeToTray",
+      field: "minimize_to_tray",
+      title: "Minimize to tray",
+      descId: "tray-description",
+      description: "Minimize to the notification area instead of the taskbar. Click the tray icon to reopen Spotifine. Closing the window still quits.",
+      fallback: "Could not update minimize to tray.",
+      apply: (v) => api.setMinimizeToTray(v),
+    }] : []),
+    {
+      key: "animatedCanvas",
+      field: "animated_canvas",
+      title: "Animated Canvas",
+      description: "Show Spotify's looping Canvas videos in the Now playing panel. Turning this on also turns Canvas on for your Spotify account, as Spotify's own Videos and Canvas setting does; turning it off only hides Canvas here.",
+      fallback: "Could not update animated Canvas.",
+      apply: async (v) => {
+        let refused = "";
+        if (v) await api.enableAccountCanvas().catch((err) => { refused = String(err); });
+        await api.setAnimatedCanvas(v);
+        if (refused) throw `Shown here, but Spotify didn't turn Canvas on for your account: ${refused}`;
+      },
+    },
+  ];
 
-  function updateSpotifyListening(enabled) {
-    return updateSetting(
-      "spotifyListening",
-      enabled,
-      () => api.setSpotifyListeningEnabled(enabled),
-      "Could not update Spotify listening history.",
-    );
-  }
-
-
-  // The command is cached server-side for a minute and this effect runs once
-  // per Settings mount, so reopening the page stays fresh without a disk walk
-  // on every render.
-  $effect(() => {
-    refreshCacheStats().catch(() => {});
-  });
+  $effect(() => { refreshCacheStats().catch(() => {}); });
 </script>
 
-<section class="view page settings-page" class:compact>
-  <div class="settings-intro">
-    <h1 class="page-title">Settings</h1>
+{#snippet toggleRow({ key, title, description, descId = undefined, checked, fallback, apply })}
+  <div class="set-row">
+    <div>
+      <div class="k">{title}</div>
+      <div class="d" id={descId}>{description}</div>
+      {#if settingErrors[key]}<div class="inline-error" role="alert">{settingErrors[key]}</div>{/if}
+    </div>
+    <div class="set-ctl">
+      <input
+        class="set-check"
+        type="checkbox"
+        aria-label={title}
+        aria-describedby={descId}
+        {checked}
+        disabled={!settingsState.loaded || !!settingBusy}
+        onchange={(event) => updateSetting(key, event.currentTarget.checked, () => apply(event.currentTarget.checked), fallback)}
+      />
+    </div>
   </div>
+{/snippet}
 
-  <!-- Hairline-separated rows rather than boxed cards: [label + helper] on the
-       left, the control on the right, one 660px column. -->
+{#snippet cacheRow(kind, title, description, stats, meter = null)}
+  <div class="set-row" data-cache-stat={kind}>
+    <div>
+      <div class="k">{title}</div>
+      <div class="d">{description}</div>
+    </div>
+    <div class="set-ctl">
+      <span class="v" aria-live="polite">
+        {#if stats}
+          <span class="tnum">{stats.files}</span> files
+          <span class="v-sep" aria-hidden="true"></span>
+          <strong class="tnum">{formatBytes(stats.bytes)}</strong>
+        {:else if cacheStats.loading}
+          Measuring…
+        {:else}
+          Unavailable
+        {/if}
+      </span>
+      <button class="pill warn" onclick={() => requestClear(kind)}>Clear</button>
+    </div>
+    {@render meter?.()}
+  </div>
+{/snippet}
+
+<section class="view page settings-page" class:compact>
+  <div class="settings-intro"><h1 class="page-title">Settings</h1></div>
+
   <div class="set">
     <div class="set-group">
       <h2>Account</h2>
@@ -265,18 +239,10 @@
         <div class="set-row">
           <div>
             <div class="k">Not signed in</div>
-            <div class="d">
-              {playback.auth_url
-                ? "Opens Spotify in your browser to authorise this device."
-                : "Waiting for Spotify sign-in to be ready…"}
-            </div>
+            <div class="d">{playback.auth_url ? "Opens Spotify in your browser to authorise this device." : "Waiting for Spotify sign-in to be ready…"}</div>
           </div>
           <div class="set-ctl">
-            <button
-              class="pill accent"
-              disabled={!playback.auth_url || session.authPending}
-              onclick={openAuthUrl}
-            >
+            <button class="pill accent" disabled={!playback.auth_url || session.authPending} onclick={openAuthUrl}>
               <Icon name="login" size={15} />{session.authPending ? "Opening…" : "Log in"}
             </button>
           </div>
@@ -290,12 +256,9 @@
               <div class="d">Spotify account</div>
             </div>
           </div>
-          <!-- A presentation keeps the stored sign-in: it offers no Log out. -->
           {#if !presentation.name}
             <div class="set-ctl">
-              <button class="pill" onclick={() => api.logout().catch(() => {})}>
-                <Icon name="logout" size={14} />Log out
-              </button>
+              <button class="pill" onclick={() => api.logout().catch(() => {})}><Icon name="logout" size={14} />Log out</button>
             </div>
           {/if}
         </div>
@@ -309,36 +272,17 @@
           <div class="set-ctl"><span class="dot warn"></span></div>
         </div>
       {/if}
-      <div class="set-row">
-        <div>
-          <div class="k">Listening history &amp; personalization</div>
-          <div class="d" id="spotify-listening-description">
-            Let Spotify record what you listen to, as its own app normally does, for your
-            listening history and personalized recommendations. Off stops additional listening
-            reports from this app; your local history stays. Spotify still receives the requests
-            needed to stream music.
-          </div>
-          {#if settingErrors.spotifyListening}<div class="inline-error" role="alert">{settingErrors.spotifyListening}</div>{/if}
-        </div>
-        <div class="set-ctl">
-          <input
-            class="set-check"
-            type="checkbox"
-            aria-label="Listening history & personalization"
-            aria-describedby="spotify-listening-description"
-            checked={requestedSettings.spotifyListening ?? appSettings?.spotify_listening_enabled ?? true}
-            disabled={!settingsState.loaded || !!settingBusy}
-            onchange={(event) => updateSpotifyListening(event.currentTarget.checked)}
-          />
-        </div>
-      </div>
+      {@render toggleRow({
+        key: "spotifyListening",
+        title: "Listening history & personalization",
+        descId: "spotify-listening-description",
+        description: "Let Spotify record what you listen to, as its own app normally does, for your listening history and personalized recommendations. Off stops additional listening reports from this app; your local history stays. Spotify still receives the requests needed to stream music.",
+        checked: requestedSettings.spotifyListening ?? appSettings?.spotify_listening_enabled ?? true,
+        fallback: "Could not update Spotify listening history.",
+        apply: (v) => api.setSpotifyListeningEnabled(v),
+      })}
     </div>
 
-    <!-- What the personal app is FOR, in its name. One sentence and the
-         README's guide, the setup as three short steps while it is not done,
-         then only its state. The steps and the buttons use the guide's words
-         (Web API, Connect, Allow), so the two read as one set of
-         instructions. -->
     <div class="set-group personal-app">
       <h2>Likes, follows &amp; devices</h2>
       <p class="set-intro">
@@ -371,18 +315,11 @@
           </li>
         </ol>
       {/if}
-      <form class="set-row client-row" onsubmit={(event) => { event.preventDefault(); if (clientIdDirty) personalAction(() => configurePersonal(clientId)); }}>
+      <form class="set-row client-row" onsubmit={(e) => { e.preventDefault(); if (clientIdDirty) personalAction(() => configurePersonal(clientId)); }}>
         <label class="k" for="spotify-client-id">Client ID</label>
         <div class="set-ctl client-ctl">
           <span class="field client-field">
-            <input
-              id="spotify-client-id"
-              type={clientIdVisible ? "text" : "password"}
-              bind:value={clientId}
-              placeholder="32 characters from your app"
-              autocomplete="off"
-              spellcheck="false"
-            />
+            <input id="spotify-client-id" type={clientIdVisible ? "text" : "password"} bind:value={clientId} placeholder="32 characters from your app" autocomplete="off" spellcheck="false" />
             <button type="button" class="field-btn" aria-controls="spotify-client-id" aria-pressed={clientIdVisible}
               title={clientIdVisible ? "Hide Client ID" : "Show Client ID"} aria-label={clientIdVisible ? "Hide Client ID" : "Show Client ID"}
               onclick={() => (clientIdVisible = !clientIdVisible)}>
@@ -419,10 +356,8 @@
           <div>
             <div class="k">Device access</div>
             <div class="d">
-              Lets the player bar play on your other Spotify devices: a phone, a speaker, another
-              Spotify app.
-              {#if personalDevicesAuthorized()}Off hides them and stops every device check; Spotify
-                keeps the permission, so turning it back on is instant.{/if}
+              Lets the player bar play on your other Spotify devices: a phone, a speaker, another Spotify app.
+              {#if personalDevicesAuthorized()}Off hides them and stops every device check; Spotify keeps the permission, so turning it back on is instant.{/if}
             </div>
             {#if settingErrors.devices}<div class="inline-error" role="alert">{settingErrors.devices}</div>{/if}
           </div>
@@ -434,7 +369,7 @@
                 aria-label="Device access"
                 checked={requestedSettings.devices ?? appSettings?.devices_enabled ?? true}
                 disabled={!settingsState.loaded || !!settingBusy}
-                onchange={(event) => updateDevices(event.currentTarget.checked)}
+                onchange={(e) => updateSetting("devices", e.currentTarget.checked, () => api.setDevicesEnabled(e.currentTarget.checked), "Could not update device access.")}
               />
             {:else}
               <button class="pill accent" disabled={personalBusy || personal.status?.authorization_pending} onclick={() => personalAction(allowDevices)}>Allow</button>
@@ -446,126 +381,14 @@
 
     <div class="set-group">
       <h2>Playback &amp; startup</h2>
-      <div class="set-row">
-        <div>
-          <div class="k">Volume normalization</div>
-          <div class="d">
-            Levels tracks using Spotify's loudness tags, so quiet and loud masters play at a
-            similar volume. Constant per-track gain only — it can turn tracks down but never
-            compresses or limits dynamics. Switching briefly reconnects playback.
-          </div>
-          {#if settingErrors.normalisation}<div class="inline-error" role="alert">{settingErrors.normalisation}</div>{/if}
-        </div>
-        <div class="set-ctl">
-          <input
-            class="set-check"
-            type="checkbox"
-            aria-label="Volume normalization"
-            checked={requestedSettings.normalisation ?? appSettings?.normalisation ?? false}
-            disabled={!settingsState.loaded || !!settingBusy}
-            onchange={(event) => updateNormalisation(event.currentTarget.checked)}
-          />
-        </div>
-      </div>
-      <div class="set-row">
-        <div>
-          <div class="k">Launch at login</div>
-          <div class="d">Starts Spotifine when you sign in.</div>
-          {#if settingErrors.launchAtLogin}<div class="inline-error" role="alert">{settingErrors.launchAtLogin}</div>{/if}
-        </div>
-        <div class="set-ctl">
-          <input
-            class="set-check"
-            type="checkbox"
-            aria-label="Launch at login"
-            checked={requestedSettings.launchAtLogin ?? appSettings?.launch_at_login ?? false}
-            disabled={!settingsState.loaded || !!settingBusy}
-            onchange={(event) => updateLaunchAtLogin(event.currentTarget.checked)}
-          />
-        </div>
-      </div>
-      <div class="set-row">
-        <div>
-          <div class="k">Start minimized</div>
-          <div class="d">Opens the window minimized; closing it still exits the app.</div>
-          {#if settingErrors.startMinimized}<div class="inline-error" role="alert">{settingErrors.startMinimized}</div>{/if}
-        </div>
-        <div class="set-ctl">
-          <input
-            class="set-check"
-            type="checkbox"
-            aria-label="Start minimized"
-            checked={requestedSettings.startMinimized ?? appSettings?.start_minimized ?? false}
-            disabled={!settingsState.loaded || !!settingBusy}
-            onchange={(event) => updateStartMinimized(event.currentTarget.checked)}
-          />
-        </div>
-      </div>
-      {#if os === "windows"}
-        <div class="set-row">
-          <div>
-            <div class="k">Minimize to tray</div>
-            <div class="d" id="tray-description">Minimize to the notification area instead of the taskbar. Click the tray icon to reopen Spotifine. Closing the window still quits.</div>
-            {#if settingErrors.minimizeToTray}<div class="inline-error" role="alert">{settingErrors.minimizeToTray}</div>{/if}
-          </div>
-          <div class="set-ctl">
-            <input
-              class="set-check"
-              type="checkbox"
-              aria-label="Minimize to tray"
-              aria-describedby="tray-description"
-              checked={requestedSettings.minimizeToTray ?? appSettings?.minimize_to_tray ?? false}
-              disabled={!settingsState.loaded || !!settingBusy}
-              onchange={(event) => updateMinimizeToTray(event.currentTarget.checked)}
-            />
-          </div>
-        </div>
-      {/if}
-      <div class="set-row">
-        <div>
-          <div class="k">Animated Canvas</div>
-          <div class="d">
-            Show Spotify's looping Canvas videos in the Now playing panel. Turning this on also
-            turns Canvas on for your Spotify account, as Spotify's own Videos and Canvas setting
-            does; turning it off only hides Canvas here.
-          </div>
-          {#if settingErrors.animatedCanvas}<div class="inline-error" role="alert">{settingErrors.animatedCanvas}</div>{/if}
-        </div>
-        <div class="set-ctl">
-          <input
-            class="set-check"
-            type="checkbox"
-            aria-label="Animated Canvas"
-            checked={requestedSettings.animatedCanvas ?? appSettings?.animated_canvas ?? false}
-            disabled={!settingsState.loaded || !!settingBusy}
-            onchange={(event) => updateAnimatedCanvas(event.currentTarget.checked)}
-          />
-        </div>
-      </div>
+      {#each PLAYBACK_TOGGLES as spec (spec.key)}
+        {@render toggleRow({ ...spec, checked: requestedSettings[spec.key] ?? appSettings?.[spec.field] ?? false })}
+      {/each}
     </div>
-
 
     <div class="set-group" data-cache-stats>
       <h2>Storage</h2>
-      <div class="set-row" data-cache-stat="audio">
-        <div>
-          <div class="k">Audio cache</div>
-          <div class="d">Downloaded audio retained for offline replay.</div>
-        </div>
-        <div class="set-ctl">
-          <span class="v" aria-live="polite">
-            {#if cacheStats.audio}
-              <span class="tnum">{cacheStats.audio.files}</span> files
-              <span class="v-sep" aria-hidden="true"></span>
-              <strong class="tnum">{formatBytes(cacheStats.audio.bytes)}</strong>
-            {:else if cacheStats.loading}
-              Measuring…
-            {:else}
-              Unavailable
-            {/if}
-          </span>
-          <button class="pill warn" onclick={() => requestClear("audio")}>Clear</button>
-        </div>
+      {#snippet audioMeter()}
         {#if cacheFill !== null}
           <div class="set-meter" style:--p={cacheFill}>
             <span class="set-meter-rail"><span class="set-meter-fill"></span></span>
@@ -575,7 +398,8 @@
             </span>
           </div>
         {/if}
-      </div>
+      {/snippet}
+      {@render cacheRow("audio", "Audio cache", "Downloaded audio retained for offline replay.", cacheStats.audio, audioMeter)}
       <div class="set-row" data-cache-limit>
         <div>
           <div class="k">Audio cache limit</div>
@@ -588,30 +412,11 @@
             options={CACHE_LIMITS}
             value={requestedSettings.audioCacheLimit ?? cacheLimitMb}
             disabled={!settingsState.loaded || !!settingBusy}
-            onchange={updateAudioCacheLimit}
+            onchange={(mb) => Number.isFinite(mb) && updateSetting("audioCacheLimit", mb, () => api.setAudioCacheLimit(mb), "Could not save the cache limit.")}
           />
         </div>
       </div>
-      <div class="set-row" data-cache-stat="covers">
-        <div>
-          <div class="k">Cover cache</div>
-          <div class="d">Artwork downloaded once, then served from disk.</div>
-        </div>
-        <div class="set-ctl">
-          <span class="v" aria-live="polite">
-            {#if cacheStats.covers}
-              <span class="tnum">{cacheStats.covers.files}</span> files
-              <span class="v-sep" aria-hidden="true"></span>
-              <strong class="tnum">{formatBytes(cacheStats.covers.bytes)}</strong>
-            {:else if cacheStats.loading}
-              Measuring…
-            {:else}
-              Unavailable
-            {/if}
-          </span>
-          <button class="pill warn" onclick={() => requestClear("covers")}>Clear</button>
-        </div>
-      </div>
+      {@render cacheRow("covers", "Cover cache", "Artwork downloaded once, then served from disk.", cacheStats.covers)}
       <div class="set-row">
         <div>
           <div class="k">Cache activity</div>
@@ -651,20 +456,14 @@
     busy={clearing}
     error={clearError}
     onConfirm={confirmClear}
-    onCancel={() => {
-      clearTarget = null;
-      clearError = "";
-    }}
+    onCancel={() => { clearTarget = null; clearError = ""; }}
   />
 {/if}
 
 <style>
   .account-row .account-who { display: flex; align-items: center; gap: var(--s4); min-width: 0; }
   .account-row .account-who :global(.art) { flex: none; }
-
   .set-intro { max-width: 60ch; margin: var(--s1) 0 var(--s2); color: var(--fg-2); font-size: var(--t-12); line-height: 1.6; }
-  /* The setup, as three short numbered lines rather than a paragraph with a
-     URI buried in it. */
   .setup { list-style: none; margin: 0; padding: var(--s2) 0 var(--s1); display: grid; gap: var(--s3); }
   .setup li { display: flex; align-items: center; gap: var(--s3); color: var(--fg-1); font-size: var(--t-12); }
   .step {
@@ -676,16 +475,12 @@
   .step-copy strong { color: var(--fg); font-weight: var(--w-semi); }
   .inline-link { font-size: inherit; color: var(--fg); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px; }
   .inline-link:hover { text-decoration-color: currentColor; }
-  /* The URI in the field's own pressed material, with its copy glyph inside. */
   .uri-chip {
     display: inline-flex; align-items: center; gap: var(--s2); min-width: 0; max-width: 100%;
     height: 28px; margin-left: var(--s2); padding: 0 2px 0 var(--s3); vertical-align: middle;
     border-radius: var(--rf); background: rgb(0 0 0 / 0.22); border: 1px solid rgba(255, 255, 255, 0.08);
   }
-  .uri-chip code {
-    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    font-family: var(--font-mono); font-size: var(--t-11); color: var(--fg-1); user-select: all;
-  }
+  .uri-chip code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: var(--t-11); color: var(--fg-1); user-select: all; }
   .uri-copy { width: 24px; height: 24px; }
   .client-row { align-items: center; }
   .client-ctl { flex: 1; min-width: 0; justify-content: flex-end; }

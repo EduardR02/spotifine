@@ -1,8 +1,8 @@
-# Cargo workspace: the Tauri shell, playback engine, and their shared types.
-# `cargo build --release` at the repo root builds both executables.
+# Cargo workspace: the Tauri shell and in-process playback engine library.
+# `cargo build --release` at the repo root builds the application.
 [workspace]
 resolver = "3"
-members = ["common", "engine", "src-tauri"]
+members = ["engine", "src-tauri"]
 exclude = ["vendor/librespot-audio", "vendor/librespot-playback"]
 
 # FileId does not identify songs versus episodes. These pinned 0.8.0 patches

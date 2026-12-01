@@ -1,19 +1,6 @@
 import { ui } from "./state.svelte.js";
 
-/**
- * The now-playing panel's room and width (layout.js, THE NOW-PLAYING
- * PANEL'S WIDTH), apart from whether it was asked to be open.
- *
- *   width     the width dragged by hand, or null for the automatic one.
- *             Kept in localStorage like the open state, and read at module
- *             init so the first paint already has it.
- *   fits      written by App.svelte: there is room for the panel. While
- *             there is not it steps aside, and `ui.nowPlayingOpen` — the
- *             person's choice — is left as it was.
- *   resizing  written by App.svelte while the handle is dragged: the panel
- *             holds back what is redone once at the end (the haze's anchor,
- *             NowPlayingPanel).
- */
+/* Now-playing panel width (persisted dragged width, fits flag, active drag flag). */
 const WIDTH_KEY = "sr.now-playing-width";
 
 function readWidth() {

@@ -217,7 +217,7 @@ fn cached_image(path: &Path) -> Option<Vec<u8>> {
 
 fn write_cover(path: &Path, bytes: &[u8]) -> Result<(), String> {
     write_cover_with(path, bytes, |source, destination| {
-        spotifine_common::atomic::replace_file_atomically(source, destination, false)
+        renderer_engine::atomic::replace_file_atomically(source, destination, false)
     })?;
     if let Some(parent) = path.parent() {
         maybe_schedule_prune(parent.to_path_buf(), (bytes.len() + COVER_CACHE_HEADER) as u64);
@@ -641,24 +641,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_or_corrupt_cover_is_fetched_and_then_survives_offline() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let source = format!("http://{}/image", listener.local_addr().unwrap());
+        let png = test_png();
+        let (source, server) = one_image_server(png.clone()).await;
         let key = cache_key(&source);
         let directory = std::env::temp_dir().join(format!("renderer-cover-{}-{key}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join(&key), b"<html>error</html>").unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 4096];
-            socket.read(&mut request).await.unwrap();
-            let bytes = test_png();
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).as_bytes()).await.unwrap();
-            socket.write_all(&bytes).await.unwrap();
-        });
-        assert_eq!(image_bytes(&directory, &source, &key).await.unwrap(), test_png());
+        assert_eq!(image_bytes(&directory, &source, &key).await.unwrap(), png);
         server.await.unwrap();
-        assert_eq!(image_bytes(&directory, &source, &key).await.unwrap(), test_png());
+        assert_eq!(image_bytes(&directory, &source, &key).await.unwrap(), png);
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -749,41 +740,6 @@ mod tests {
         .write_to(&mut bytes, image::ImageFormat::Png)
         .unwrap();
         bytes.into_inner()
-    }
-
-    #[test]
-    fn cover_bucket_parsing_and_resize_jpeg_work_offline() {
-        assert_eq!(CoverBucket::from_query(None), CoverBucket::Full);
-        assert_eq!(CoverBucket::from_query(Some("w=96")), CoverBucket::W96);
-        assert_eq!(CoverBucket::from_query(Some("foo=1&w=320")), CoverBucket::W320);
-        assert_eq!(CoverBucket::from_query(Some("w=128")), CoverBucket::Full);
-        assert_eq!(CoverBucket::from_query(Some("w=abc")), CoverBucket::Full);
-
-        let large = test_png_sized(640, 640);
-        let resized = resize_cover_jpeg(&large, 96).unwrap().expect("640px image resizes to 96px");
-        assert_eq!(sniff_content_type(&resized), Some("image/jpeg"));
-        let dims = image::ImageReader::new(std::io::Cursor::new(&resized))
-            .with_guessed_format()
-            .unwrap()
-            .into_dimensions()
-            .unwrap();
-        assert_eq!(dims, (96, 96));
-
-        let small = test_png_sized(64, 64);
-        assert!(
-            resize_cover_jpeg(&small, 96).unwrap().is_none(),
-            "source already <= w serves original bytes without re-encoding"
-        );
-
-        let etag_key = format!("abc{}", CoverBucket::W96.suffix());
-        assert_eq!(
-            image_response(resized.clone(), &etag_key, Some("\"abc_w96\"")).status(),
-            304
-        );
-        assert_eq!(
-            image_response(resized, &etag_key, Some("\"abc\"")).status(),
-            200
-        );
     }
 
     #[tokio::test]

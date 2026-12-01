@@ -11,7 +11,7 @@
     loadCataloguePage,
     coverUrl,
   } from "../lib/state.svelte.js";
-  import { playAlbumById, playPlaylistById } from "../lib/play.js";
+  import { playAlbumById, playPlaylistById, cardPlay } from "../lib/play.js";
   import { spotifyLink } from "../lib/spotify-link.js";
   import { coverTone, cardTone } from "../lib/covertone.svelte.js";
   import TrackList from "../components/TrackList.svelte";
@@ -22,28 +22,12 @@
   import CopyLinkItem from "../components/CopyLinkItem.svelte";
   import Biography from "../components/Biography.svelte";
   import GalleryLightbox from "../components/GalleryLightbox.svelte";
+  import MediaCard from "../components/MediaCard.svelte";
+  import SkeletonRows from "../components/SkeletonRows.svelte";
+  import { shuffleQueue } from "../components/DetailShell.svelte";
   import { GROUPS, RELEASE_KEYS } from "../lib/discography.svelte.js";
   import { artistPlaylistCollections, playlistSubtitle } from "../lib/artist.js";
 
-  /**
-   * The artist page: who this is, what to play, and one shelf of records.
-   *
-   * The redesign folded the whole discography reader into this page, so an
-   * artist page was a several-screen scroll through every track of every
-   * release. That is a different job. This page INTRODUCES an artist — the
-   * portrait, the songs people actually play, and one row of covers you can
-   * recognise a record from — and hands the reading to `discography`.
-   *
-   * The shelf is ONE row, not four. The pre-redesign page stacked a separate
-   * shelf for Albums, Singles, Compilations and Appears-on, each with its own
-   * "Show all". The segmented toggle now covers only the three main catalogue
-   * groups; Appears On lives in its own lazy shelf near the bottom. "See all"
-   * carries a regular catalogue selection into the reader; ranked Popular
-   * releases open the reader on "All" because that order only exists in this
-   * overview payload. Every release on the main shelf comes out of the artist
-   * payload. Regular groups carry per-type summaries; ranked Popular releases
-   * come from the overview.
-   */
   const artist = $derived(detail.artist);
   const top = $derived(artist?.top_tracks ?? []);
   const counts = $derived(artist?.release_counts ?? {});
@@ -55,37 +39,16 @@
   const playlistShelves = $derived(artistPlaylistCollections(overview));
   const NUMBER_FORMAT = new Intl.NumberFormat();
 
-  /* ---------------------------------------------------------------- about
-     Every field on the overview is nullable and they fail independently, so
-     each block below decides for itself whether it exists. Nothing here draws
-     a labelled placeholder for a fact that did not arrive: an empty stat is
-     worse than a shorter card.
-
-     The release counts that used to sit in this list are gone. They said
-     nothing you could not read off the Discography section forty pixels
-     above, and four display numbers in a row turned the quietest part of the
-     page into its loudest. */
   const rank = $derived(overview?.world_rank || null);
   const popularity = $derived(
     Number.isFinite(overview?.popularity) && overview.popularity > 0 ? overview.popularity : null,
   );
-  /* The About picture is a GALLERY, not a picture. `visuals.gallery.items`
-     carries every editorial photograph the artist has — eighteen of them for
-     Taylor Swift — and this page was drawing item zero with no way to reach
-     the rest. The header avatar stands in for artists whose gallery is empty,
-     and one image is simply a gallery of one: the stepper below the figure
-     appears only when there is somewhere to step to.
-
-     Each entry is `{ url, width, height }`. The avatar is a bare url and is
-     wrapped as an unmeasured entry, which costs it nothing — a gallery of one
-     has no set to be sized against. */
   const aboutFigures = $derived.by(() => {
     const gallery = overview?.biography_images ?? [];
     if (gallery.length) return gallery;
     return overview?.header_image_url ? [{ url: overview.header_image_url }] : [];
   });
   let figureIndex = $state(0);
-  /* Clamped rather than trusted: the artist can change under a stale index. */
   const figurePosition = $derived(Math.min(figureIndex, Math.max(0, aboutFigures.length - 1)));
   const aboutFigure = $derived(aboutFigures[figurePosition] ?? null);
   function stepFigure(delta) {
@@ -93,7 +56,6 @@
     if (n < 2) return;
     figureIndex = (figurePosition + delta + n) % n;
   }
-  /* Warm both neighbours through the browser's ordinary image cache. */
   $effect(() => {
     const n = aboutFigures.length;
     if (n < 2) return;
@@ -103,24 +65,8 @@
       new Image().src = coverUrl(url);
     }
   });
-  /* ------------------------------------------------------- the About frame
-     ONE shape for the whole gallery, decided before a single picture loads.
 
-     The square this replaces was stable and nothing else. It was chosen
-     because stepping at each picture's own proportions resized the figure by
-     up to 250px, so the Next button walked out from under the cursor and every
-     section below About moved with it. But a square buys that stability by
-     discarding the shape of all eighteen photographs, and the shape is most of
-     what an editorial picture is. The dimensions now travel with the urls, so
-     the frame can be derived from the entire set at once — which is exactly as
-     immovable while stepping, and is at least the gallery's own shape.
-
-     MEDIAN rather than mean: one panorama among seventeen portraits must not
-     flatten the frame for the other seventeen, and a median simply does not
-     see it. CLAMPED because a gallery whose median genuinely is 3:1 would
-     still turn this column into a letterbox slot with a page around it.
-     Pictures the service did not measure count as square, so they neither skew
-     the result nor fall out of it. */
+  // Median aspect ratio across the gallery keeps the frame immovable while stepping.
   const FRAME_MIN_ASPECT = 0.75;
   const FRAME_MAX_ASPECT = 1.6;
   const frameAspect = $derived.by(() => {
@@ -136,45 +82,19 @@
     const median = ratios.length % 2 ? ratios[mid] : (ratios[mid - 1] + ratios[mid]) / 2;
     return Math.min(FRAME_MAX_ASPECT, Math.max(FRAME_MIN_ASPECT, median));
   });
-  /* The mat under the picture takes the PICTURE's colour, not the page's.
-     Everywhere else on this page `--tone-*` is the artist's, which is right
-     because the artist is what the page is about; inside this frame the
-     subject changes under you every time you step, and a mat that stayed the
-     header's colour would be the one surface disagreeing with the thing
-     standing on it. `coverTone` is the same measurement the header wash is
-     built from — hue from the image, lightness and chroma imposed in
-     covertone.svelte.js — so a pale photograph cannot lift the mat and a neon
-     one cannot make it glow. The artist id seeds the fallback, so a picture
-     that never resolves lands on the colour the artist's own generated tile
-     would have used. */
   const figureTone = $derived(coverTone(aboutFigure?.url ?? "", artist?.id ?? ""));
-  /* The ceiling is the picture's own width, or 560, whichever is smaller.
-     Blowing a 640px source up to 560 CSS px is already soft on a 1.5x display;
-     past its own width it is a bigger blur and nothing else. The engine says
-     what that width is, so the cap can be honest instead of a guess. */
   const FIGURE_MAX = 560;
   const figureMax = $derived.by(() => {
     const widest = Math.max(0, ...aboutFigures.map((item) => Number(item?.width) || 0));
     return widest ? Math.min(FIGURE_MAX, widest) : FIGURE_MAX;
   });
-  /* The frame is deliberately not the whole picture at its own scale, so there
-     has to be somewhere the whole picture IS. */
   let lightboxOpen = $state(false);
   let figureButton = $state(null);
   function closeLightbox() {
     lightboxOpen = false;
-    /* Back to the control that opened it, and on the frame AFTER the state
-       change: the overlay is still the modal until its own effect runs
-       `close()`, and while it is, every other element in the document is inert
-       and a focus() call on one is simply discarded. */
+    // Defer focus until after the modal dialog's effect calls close() and un-inerts the document.
     requestAnimationFrame(() => figureButton?.focus());
   }
-  /* The supporting pair. Monthly listeners also lead the header now, and that
-     is deliberate rather than an oversight: up there the figure is the first
-     thing you read about an artist, down here it is the number the follower
-     count and the rank are being compared against. What it must not do is
-     appear at display size in both places, so this pair is set small and the
-     rank keeps the one big number on the card. */
   const aboutStats = $derived.by(() => {
     const facts = [];
     if (overview?.monthly_listeners) {
@@ -188,13 +108,7 @@
     }
     return facts;
   });
-  /* A city's share of the top city's audience, which is what turns a list into
-     something with a shape. Cities whose listener count is missing get no bar
-     rather than a zero-width one — an absent number is not a small number. */
   const cityLeader = $derived(Math.max(0, ...topCities.map((city) => city.listeners ?? 0)));
-  /* Three columns need roughly 300 + 240 + 300 plus two gaps. Below that the
-     figures and the cities stack into one column beside the picture rather
-     than being squeezed into thirds that fit none of them. */
   const aboutWide = $derived((ui.paneWidth || 1200) >= 940);
   const hasAbout = $derived(
     !!(overview?.biography || aboutFigure || rank || popularity || aboutStats.length || topCities.length),
@@ -257,12 +171,9 @@
   let shelfError = $state("");
   let shelfErrorKey = $state("");
   let artistGeneration = 0;
-  let busy = $state("");
+  const busy = $state({ id: "" });
   let playError = $state("");
 
-  /* The artist changed under us — a link from a track row, say. Start the new
-     artist on its ranked releases when the overview provides them, otherwise
-     fall back to the balanced "All" shelf. */
   let seenArtist = null;
   $effect(() => {
     if (artist?.id === seenArtist) return;
@@ -278,7 +189,7 @@
     appearsOnLoading = false;
     appearsOnError = "";
     appearsOnRetry = 0;
-    busy = "";
+    busy.id = "";
     playError = "";
     popularExpanded = false;
     songwriterExpanded = false;
@@ -392,21 +303,27 @@
     appearsOnReady = true;
   }
 
-  /**
-   * A named shelf starts with lightweight AlbumRefs. Hydrate one bounded page
-   * per artist/group; narrower panes reuse and slice it rather than turning
-   * every resize into another request.
-   */
   const SHELF_PAGE_SIZE = 6;
+
+  function appendShelfReleases(id, groupKey, baseList, page) {
+    if (artist?.id !== id) return;
+    const viewKey = `${id}:${groupKey}`;
+    const existing = shelfExtras[viewKey] ?? [];
+    const known = new Set([...(baseList ?? []), ...existing].map((r) => r?.id).filter(Boolean));
+    const additions = (page?.releases ?? []).filter((r) => {
+      if (!r?.id || known.has(r.id)) return false;
+      known.add(r.id);
+      return true;
+    });
+    if (additions.length) shelfExtras[viewKey] = [...existing, ...additions];
+  }
 
   $effect(() => {
     const id = artist?.id;
     if (!id || group === "all" || group === "popular") return;
-
     const selected = GROUPS.find((candidate) => candidate.id === group);
     const target = Math.min(SHELF_PAGE_SIZE, counts[group] ?? 0);
-    const loaded = (groupLists[group] ?? []).length;
-    if (!selected || target <= 0 || loaded >= target) return;
+    if (!selected || target <= 0 || (groupLists[group] ?? []).length >= target) return;
 
     const requestKey = `${id}:${group}:${shelfRetry}`;
     if (requestedShelfPages.has(requestKey)) return;
@@ -416,23 +333,7 @@
     shelfError = "";
     shelfErrorKey = "";
     loadCataloguePage(id, selected.types, 0, SHELF_PAGE_SIZE)
-      .then((page) => {
-        if (artist?.id !== id) return;
-
-        const existing = shelfExtras[viewKey] ?? [];
-        const known = new Set(
-          [...(artist?.releases?.[selected.id] ?? []), ...existing]
-            .map((release) => release?.id)
-            .filter(Boolean),
-        );
-        const additions = [];
-        for (const release of page?.releases ?? []) {
-          if (!release?.id || known.has(release.id)) continue;
-          known.add(release.id);
-          additions.push(release);
-        }
-        if (additions.length) shelfExtras[viewKey] = [...existing, ...additions];
-      })
+      .then((page) => appendShelfReleases(id, selected.id, artist?.releases?.[selected.id], page))
       .catch((reason) => {
         requestedShelfPages.delete(requestKey);
         if (artist?.id !== id || group !== selected.id) return;
@@ -440,17 +341,15 @@
         shelfError = String(reason || "Could not load more of this catalogue.");
       });
   });
-  /* Appears On is intentionally not part of the main selector. Its first
-     bounded page waits until the lower shelf approaches the viewport. */
+
+  // Appears On hydrates its first bounded page only when the shelf nears the viewport.
   $effect(() => {
     const node = appearsOnSentinel;
     if (!node || !artist?.id || !appearsOnCount) return;
     const scroller = node.closest(".scroll");
     if (!scroller) return;
     const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry?.isIntersecting) appearsOnReady = true;
-      },
+      ([entry]) => { if (entry?.isIntersecting) appearsOnReady = true; },
       { root: scroller, rootMargin: "0px 0px 360px 0px" },
     );
     observer.observe(node);
@@ -460,31 +359,14 @@
   $effect(() => {
     const id = artist?.id;
     if (!id || !appearsOnReady || !appearsOnCount || appearsOnLoading || appearsOnError) return;
-    const target = Math.min(SHELF_PAGE_SIZE, appearsOnCount);
-    if (appearsOnReleases.length >= target) return;
+    if (appearsOnReleases.length >= Math.min(SHELF_PAGE_SIZE, appearsOnCount)) return;
     const requestKey = `${id}:appears_on:${appearsOnRetry}`;
     if (requestedShelfPages.has(requestKey)) return;
     requestedShelfPages.add(requestKey);
     appearsOnLoading = true;
     appearsOnError = "";
     loadCataloguePage(id, ["appears_on"], 0, SHELF_PAGE_SIZE)
-      .then((page) => {
-        if (artist?.id !== id) return;
-        const key = `${id}:appears_on`;
-        const existing = shelfExtras[key] ?? [];
-        const known = new Set(
-          [...(artist?.releases?.appears_on ?? []), ...existing]
-            .map((release) => release?.id)
-            .filter(Boolean),
-        );
-        const additions = [];
-        for (const release of page?.releases ?? []) {
-          if (!release?.id || known.has(release.id)) continue;
-          known.add(release.id);
-          additions.push(release);
-        }
-        if (additions.length) shelfExtras[key] = [...existing, ...additions];
-      })
+      .then((page) => appendShelfReleases(id, "appears_on", artist?.releases?.appears_on, page))
       .catch((reason) => {
         requestedShelfPages.delete(requestKey);
         if (artist?.id === id) appearsOnError = String(reason || "Could not load Appears On.");
@@ -554,14 +436,8 @@
     }
   }
 
-  async function shuffleTop() {
-    if (!top.length) return;
-    const queue = top;
-    const source = `artist:${artist?.id ?? ""}`;
-    try {
-      await api.setShuffle(true);
-      await api.playQueue(queue, 0, source, { automaticStart: true });
-    } catch {}
+  function shuffleTop() {
+    shuffleQueue(top, `artist:${artist?.id ?? ""}`).catch(() => {});
   }
 
   function openArtistRadio() {
@@ -655,23 +531,14 @@
     api.playQueue(songwriter.tracks, i, `playlist:${songwriter.id}`).catch(() => {});
   }
 
-  /* A shelf card knows an id and nothing else, so playing it costs one browse
-     first — the shared rule for every card in the app (see lib/play.js). */
-  async function playRelease(id) {
-    if (busy) return;
+  async function playCard(id, load, failure) {
+    if (busy.id) return;
     const generation = artistGeneration;
-    busy = id;
     playError = "";
-    try {
-      await playAlbumById(id);
-    } catch (reason) {
-      if (generation === artistGeneration) {
-        playError = String(reason || "Could not play this release.");
-      }
-    } finally {
-      if (generation === artistGeneration) busy = "";
-    }
+    playError = await cardPlay(busy, id, () => load(id), failure, () => generation === artistGeneration);
   }
+  const playRelease = (id) => playCard(id, playAlbumById, "Could not play this release.");
+  const playPlaylist = (id) => playCard(id, playPlaylistById, "Could not play this playlist.");
   /* -------------------------------------------------------- artist pick
      One shape, three kinds. The pinned item arrives tagged (see the engine's
      `ArtistPickItem`) precisely so the card can branch here rather than
@@ -739,47 +606,42 @@
     if (pick.kind === "album") await playRelease(pick.id);
     else await playPlaylist(pick.id);
   }
-
-  async function playPlaylist(id) {
-    if (busy) return;
-    const generation = artistGeneration;
-    busy = id;
-    playError = "";
-    try {
-      await playPlaylistById(id);
-    } catch (reason) {
-      if (generation === artistGeneration) {
-        playError = String(reason || "Could not play this playlist.");
-      }
-    } finally {
-      if (generation === artistGeneration) busy = "";
-    }
-  }
 </script>
+
 {#snippet playlistCard(pl)}
-  <div class="card" use:cardTone={[pl.cover_url || pl.cover_urls, pl.id]}>
-    <div class="card-art">
-      <Cover src={pl.cover_url} srcs={pl.cover_urls ?? []} id={pl.id} name={pl.name} fill lg />
-      <button
-        class="card-open"
-        aria-label={`Open ${pl.name}`}
-        onclick={() => navigate("playlist", pl.id)}
-      ></button>
-      <button
-        class="card-play"
-        aria-label={`Play ${pl.name}`}
-        title={`Play ${pl.name}`}
-        disabled={!!busy}
-        onclick={() => playPlaylist(pl.id)}
-      >
-        <Icon name={busy === pl.id ? "more" : "play"} size={15} />
-      </button>
-    </div>
-    <button class="card-copy" onclick={() => navigate("playlist", pl.id)}>
-      <span class="card-name">{pl.name}</span>
-      <span class="card-sub">{playlistSubtitle(pl)}</span>
-    </button>
-  </div>
+  <MediaCard
+    id={pl.id}
+    name={pl.name}
+    sub={playlistSubtitle(pl)}
+    src={pl.cover_url}
+    srcs={pl.cover_urls ?? []}
+    onOpen={() => navigate("playlist", pl.id)}
+    onPlay={() => playPlaylist(pl.id)}
+    playDisabled={!!busy.id}
+    playBusy={busy.id === pl.id}
+  />
+{/snippet}
+
+{#snippet playlistShelf(title, titleId, list, seeAllRoute)}
+  {#if list.length}
+    <section class="section" aria-labelledby={titleId}>
+      <div class="section-head">
+        <h2 class="section-title" id={titleId}>
+          {title}<span class="section-count tnum">{list.length}</span>
+        </h2>
+        {#if list.length > perRow}
+          <button class="link-more" onclick={() => navigate(seeAllRoute, artist.id)}>
+            See all<Icon name="fwd" size={12} />
+          </button>
+        {/if}
+      </div>
+      <div class="shelf playlist-shelf" style:--per-row={perRow}>
+        {#each list.slice(0, perRow) as playlist (playlist.id)}
+          {@render playlistCard(playlist)}
+        {/each}
+      </div>
+    </section>
+  {/if}
 {/snippet}
 
 <!--
@@ -841,10 +703,10 @@
         class="pick-play as-button"
         aria-label={`Play ${item.name}`}
         title={`Play ${item.name}`}
-        disabled={!!busy}
+        disabled={!!busy.id}
         onclick={playPick}
       >
-        <Icon name={busy === item.id ? "more" : "play"} size={16} />
+        <Icon name={busy.id === item.id ? "more" : "play"} size={16} />
       </button>
     {/if}
   </div>
@@ -919,30 +781,12 @@
       </div>
       <div class="section">
         <div class="section-head"><span class="skeleton line" style="width:110px;height:22px"></span></div>
-        {#each Array.from({ length: 5 }) as _, i (i)}
-          <div class="sk-row" style="--cols:28px 36px minmax(0,1fr) 52px">
-            <span class="sk" style="width:12px"></span>
-            <span class="sk art"></span>
-            <span class="sk-stack">
-              <span class="sk a" style="width:{62 - ((i * 9) % 24)}%"></span>
-              <span class="sk b" style="width:{30 - ((i * 5) % 11)}%"></span>
-            </span>
-            <span class="sk" style="width:28px;justify-self:end"></span>
-          </div>
-        {/each}
+        <SkeletonRows count={5} wrap={false} />
       </div>
       <div class="section">
         <div class="section-head"><span class="skeleton line" style="width:132px;height:22px"></span></div>
         <div class="shelf" style:--per-row={perRow}>
-          {#each Array.from({ length: perRow }) as _, i (i)}
-            <div class="card">
-              <span class="skeleton" style="display:block;aspect-ratio:1;width:100%;border-radius:var(--r3)"></span>
-              <span class="card-copy">
-                <span class="skeleton line" style="width:72%;height:12px;margin:0"></span>
-                <span class="skeleton line sm" style="height:10px;margin:6px 0 0"></span>
-              </span>
-            </div>
-          {/each}
+          <SkeletonRows kind="cards" count={perRow} />
         </div>
       </div>
     </div>
@@ -1066,37 +910,19 @@
 
 
         {#if visibleShelf.length}
-          <!-- Exactly one row. Same card object as the library and search
-               grids, and the same non-negotiable rule: the artwork OPENS the
-               record, only the floating button plays it. -->
           <div class="shelf" style:--per-row={perRow}>
             {#each visibleShelf as entry (entry.release.id)}
               {@const release = entry.release}
-              <div class="card" use:cardTone={[release.cover_url, release.id]}>
-                <div class="card-art">
-                  <Cover src={release.cover_url} id={release.id} name={release.name} fill lg />
-                  <button
-                    class="card-open"
-                    aria-label={`Open ${release.name}`}
-                    onclick={() => navigate("album", release.id)}
-                  ></button>
-                  <button
-                    class="card-play"
-                    aria-label={`Play ${release.name}`}
-                    title={`Play ${release.name}`}
-                    disabled={!!busy}
-                    onclick={() => playRelease(release.id)}
-                  >
-                    <Icon name={busy === release.id ? "more" : "play"} size={15} />
-                  </button>
-                </div>
-                <button class="card-copy" onclick={() => navigate("album", release.id)}>
-                  <span class="card-name">{release.name}</span>
-                  <span class="card-sub"
-                    >{[release.year || null, entry.kind].filter(Boolean).join(" · ")}</span
-                  >
-                </button>
-              </div>
+              <MediaCard
+                id={release.id}
+                name={release.name}
+                sub={[release.year || null, entry.kind].filter(Boolean).join(" · ")}
+                src={release.cover_url}
+                onOpen={() => navigate("album", release.id)}
+                onPlay={() => playRelease(release.id)}
+                playDisabled={!!busy.id}
+                playBusy={busy.id === release.id}
+              />
             {/each}
           </div>
           {#if shelfExpandable}
@@ -1142,45 +968,8 @@
       </section>
     {/if}
 
-    {#if playlistShelves.artist.length}
-      <section class="section" aria-labelledby="artist-playlists-title">
-        <div class="section-head">
-          <h2 class="section-title" id="artist-playlists-title">
-            Artist playlists<span class="section-count tnum">{playlistShelves.artist.length}</span>
-          </h2>
-          {#if playlistShelves.artist.length > perRow}
-            <button class="link-more" onclick={() => navigate("artist-playlists", artist.id)}>
-              See all<Icon name="fwd" size={12} />
-            </button>
-          {/if}
-        </div>
-        <div class="shelf playlist-shelf" style:--per-row={perRow}>
-          {#each playlistShelves.artist.slice(0, perRow) as playlist (playlist.id)}
-            {@render playlistCard(playlist)}
-          {/each}
-        </div>
-      </section>
-    {/if}
-
-    {#if playlistShelves.discovered.length}
-      <section class="section" aria-labelledby="discovered-title">
-        <div class="section-head">
-          <h2 class="section-title" id="discovered-title">
-            Discovered on<span class="section-count tnum">{playlistShelves.discovered.length}</span>
-          </h2>
-          {#if playlistShelves.discovered.length > perRow}
-            <button class="link-more" onclick={() => navigate("discovered-on", artist.id)}>
-              See all<Icon name="fwd" size={12} />
-            </button>
-          {/if}
-        </div>
-        <div class="shelf playlist-shelf" style:--per-row={perRow}>
-          {#each playlistShelves.discovered.slice(0, perRow) as playlist (playlist.id)}
-            {@render playlistCard(playlist)}
-          {/each}
-        </div>
-      </section>
-    {/if}
+    {@render playlistShelf("Artist playlists", "artist-playlists-title", playlistShelves.artist, "artist-playlists")}
+    {@render playlistShelf("Discovered on", "discovered-title", playlistShelves.discovered, "discovered-on")}
 
 
     <!--
@@ -1368,25 +1157,14 @@
         </div>
         <div class="shelf" style:--per-row={perRow}>
           {#each visibleRelatedArtists as related (related.id)}
-            <button
-              class="card"
-              use:cardTone={[related.cover_url, related.id]}
-              onclick={() => navigateArtist(related.id, related.name)}
-            >
-              <span class="card-art">
-                <Cover
-                  src={related.cover_url}
-                  id={related.id}
-                  name={related.name}
-                  fill
-                  circle
-                />
-              </span>
-              <span class="card-copy">
-                <span class="card-name">{related.name}</span>
-                <span class="card-sub">Artist</span>
-              </span>
-            </button>
+            <MediaCard
+              id={related.id}
+              name={related.name}
+              sub="Artist"
+              src={related.cover_url}
+              circle
+              onOpen={() => navigateArtist(related.id, related.name)}
+            />
           {/each}
         </div>
       </section>
@@ -1407,40 +1185,19 @@
         <div class="shelf appears-shelf" style:--per-row={perRow} bind:this={appearsOnSentinel}>
           {#if visibleAppearsOn.length}
             {#each visibleAppearsOn as release (release.id)}
-              <div class="card" use:cardTone={[release.cover_url, release.id]}>
-                <div class="card-art">
-                  <Cover src={release.cover_url} id={release.id} name={release.name} fill lg />
-                  <button
-                    class="card-open"
-                    aria-label={`Open ${release.name}`}
-                    onclick={() => navigate("album", release.id)}
-                  ></button>
-                  <button
-                    class="card-play"
-                    aria-label={`Play ${release.name}`}
-                    title={`Play ${release.name}`}
-                    disabled={!!busy}
-                    onclick={() => playRelease(release.id)}
-                  >
-                    <Icon name={busy === release.id ? "more" : "play"} size={15} />
-                  </button>
-                </div>
-                <button class="card-copy" onclick={() => navigate("album", release.id)}>
-                  <span class="card-name">{release.name}</span>
-                  <span class="card-sub">{[release.year || null, "Appears on"].filter(Boolean).join(" · ")}</span>
-                </button>
-              </div>
+              <MediaCard
+                id={release.id}
+                name={release.name}
+                sub={[release.year || null, "Appears on"].filter(Boolean).join(" · ")}
+                src={release.cover_url}
+                onOpen={() => navigate("album", release.id)}
+                onPlay={() => playRelease(release.id)}
+                playDisabled={!!busy.id}
+                playBusy={busy.id === release.id}
+              />
             {/each}
           {:else if appearsOnLoading}
-            {#each Array.from({ length: perRow }) as _, i (i)}
-              <div class="card" aria-hidden="true">
-                <span class="skeleton" style="display:block;aspect-ratio:1;width:100%;border-radius:var(--r3)"></span>
-                <span class="card-copy">
-                  <span class="skeleton line" style="width:72%;height:12px;margin:0"></span>
-                  <span class="skeleton line sm" style="height:10px;margin:6px 0 0"></span>
-                </span>
-              </div>
-            {/each}
+            <SkeletonRows kind="cards" count={perRow} />
           {:else}
             <p class="shelf-empty">Spotify lists {appearsOnCount} Appears On releases, but none are available yet.</p>
           {/if}

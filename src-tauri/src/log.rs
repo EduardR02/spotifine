@@ -1,42 +1,93 @@
-//! Minimal append-only diagnostic log for the app itself.
-//!
-//! The app previously logged nowhere: engine lifecycle events (spawn, exit,
-//! ready, error, retry) and library failures went to stderr, which is
-//! invisible in a GUI launch. This module appends timestamped lines to
-//! `app::logs_dir()/spotifine.log` with plain `std::fs` — no dependencies, no
-//! async, safe to call from the engine reader thread. Timestamps are UTC,
-//! matching the engine's own log (`playback_engine.log`), so the two files
-//! line up for diagnosis.
+//! Unified append-only diagnostic log and panic hook writing to `logs/spotifine.log`.
+//! Routes both shell diagnostics and the in-process `log` facade (librespot, symphonia,
+//! renderer-engine) into one timestamped UTC file, filtering sensitive token targets.
 
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The log file path once [`init`] has been called; `None` before that (or
-/// when the logs directory cannot be created) makes every write a silent
-/// no-op.
 static LOG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+static LOGGER_INSTALLED: Once = Once::new();
+static PANIC_HOOK_INSTALLED: Once = Once::new();
 
-/// Rolls `spotifine.log` once past this size, keeping one previous
-/// generation — the same policy as the engine's own log.
 const APP_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Opens `logs/spotifine.log` under the given directory for appends,
-/// rolling an oversized previous run aside first. Idempotent; the last call
-/// wins (tests point it at a scratch dir).
+struct SpotifineLogger;
+
+impl ::log::Log for SpotifineLogger {
+    fn enabled(&self, metadata: &::log::Metadata<'_>) -> bool {
+        let target = metadata.target();
+        let max = if target.starts_with("librespot_core::login5")
+            || target.starts_with("librespot_core::token")
+            || target.starts_with("librespot_core::spclient")
+        {
+            // Upstream token providers print credentials at trace/debug level.
+            ::log::LevelFilter::Warn
+        } else if target.starts_with("symphonia_") {
+            ::log::LevelFilter::Error
+        } else {
+            ::log::LevelFilter::Info
+        };
+        metadata.level() <= max
+    }
+
+    fn log(&self, record: &::log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let level = match record.level() {
+            ::log::Level::Error => "ERROR",
+            ::log::Level::Warn => "WARN",
+            ::log::Level::Info => "INFO",
+            ::log::Level::Debug => "DEBUG",
+            ::log::Level::Trace => "TRACE",
+        };
+        append(level, &format!("[{}] {}", record.target(), record.args()));
+    }
+
+    fn flush(&self) {}
+}
+
+static APP_LOGGER: SpotifineLogger = SpotifineLogger;
+
+/// Opens `logs/spotifine.log`, rolls an oversized previous file aside, installs
+/// the unified `log` facade, and registers the process panic hook.
 pub fn init(logs_dir: PathBuf) {
     let _ = std::fs::create_dir_all(&logs_dir);
     let path = logs_dir.join("spotifine.log");
-    // Keep writers out until rotation and its announcement are complete.
-    let mut log_file = LOG_FILE.lock().expect("app log lock");
+    let mut log_file = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((bytes, previous)) = rotate_file(&path, APP_LOG_MAX_BYTES) {
-        append_to(&path, "INFO", &format!(
-            "log rolled at {bytes} bytes -> {}", previous.display()
-        ));
+        append_to(
+            &path,
+            "INFO",
+            &format!("log rolled at {bytes} bytes -> {}", previous.display()),
+        );
     }
     *log_file = Some(path);
+    drop(log_file);
+
+    LOGGER_INSTALLED.call_once(|| {
+        if ::log::set_logger(&APP_LOGGER).is_ok() {
+            ::log::set_max_level(::log::LevelFilter::Info);
+        }
+    });
+    PANIC_HOOK_INSTALLED.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let thread = std::thread::current()
+                .name()
+                .unwrap_or("<unnamed>")
+                .to_owned();
+            let report = format_panic_report(&thread, info);
+            eprintln!("{report}");
+            if let Ok(guard) = LOG_FILE.lock() {
+                if let Some(path) = guard.as_ref() {
+                    append_to(path, "PANIC", &report);
+                }
+            }
+        }));
+    });
 }
 
 pub fn info(message: &str) {
@@ -51,14 +102,20 @@ pub fn error(message: &str) {
     append("ERROR", message);
 }
 
-/// Rolls the log at `path` to `<name>.log.1` once it grows past `max_bytes`,
-/// discarding the previous generation. Best-effort: if anything fails the
-/// current file simply keeps growing. Shared with the engine log, which the
-/// shell rotates before each engine spawn.
-pub(crate) fn rotate_if_large(path: &Path, max_bytes: u64) {
-    if let Some((bytes, previous)) = rotate_file(path, max_bytes) {
-        info(&format!("log rolled at {bytes} bytes -> {}", previous.display()));
-    }
+fn format_panic_report(thread: &str, info: &std::panic::PanicHookInfo<'_>) -> String {
+    let payload = if let Some(message) = info.payload().downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = info.payload().downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "Box<dyn Any>".to_owned()
+    };
+    let location = info
+        .location()
+        .map(|location| format!("{location}"))
+        .unwrap_or_else(|| "unknown location".to_owned());
+    let backtrace = std::backtrace::Backtrace::capture();
+    format!("thread '{thread}' panicked at {location}:\n{payload}\nstack backtrace:\n{backtrace}")
 }
 
 fn rotate_file(path: &Path, max_bytes: u64) -> Option<(u64, PathBuf)> {
@@ -73,12 +130,8 @@ fn rotate_file(path: &Path, max_bytes: u64) -> Option<(u64, PathBuf)> {
 }
 
 fn append(level: &str, message: &str) {
-    // The lock is held across the whole write, not just the path read: two
-    // threads appending concurrently (engine supervisor vs. anything else)
-    // would otherwise interleave mid-line, because `writeln!` on an unbuffered
-    // `File` issues several separate write syscalls per line.
-    let _guard = LOG_FILE.lock().expect("app log lock");
-    let Some(path) = _guard.as_ref() else {
+    let guard = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(path) = guard.as_ref() else {
         return;
     };
     append_to(path, level, message);
@@ -100,8 +153,6 @@ pub fn format_timestamp() -> String {
     format_timestamp_utc(duration.as_secs(), duration.subsec_millis())
 }
 
-/// Pure civil-date conversion (Howard Hinnant's days-to-civil algorithm) so
-/// tests can pin the exact rendering.
 fn format_timestamp_utc(secs: u64, millis: u32) -> String {
     let days = (secs / 86_400) as i64;
     let seconds_of_day = secs % 86_400;
@@ -112,7 +163,6 @@ fn format_timestamp_utc(secs: u64, millis: u32) -> String {
     format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}:{seconds:02}.{millis:03}")
 }
 
-/// Days since the Unix epoch -> (year, month, day), Gregorian, proleptic.
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -129,82 +179,52 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
+    use ::log::Log as _;
+
     use super::*;
 
     #[test]
     fn timestamp_renders_civil_utc_time() {
         assert_eq!(format_timestamp_utc(0, 0), "1970-01-01 00:00:00.000");
         assert_eq!(format_timestamp_utc(86_400, 5), "1970-01-02 00:00:00.005");
-        // 2000-02-29: leap day across a century boundary.
-        assert_eq!(
-            format_timestamp_utc(951_782_400, 0),
-            "2000-02-29 00:00:00.000"
-        );
-        // 2024-07-03 09:46:40 UTC.
-        assert_eq!(
-            format_timestamp_utc(1_720_000_000, 999),
-            "2024-07-03 09:46:40.999"
-        );
-        assert_eq!(
-            format_timestamp_utc(1_719_964_800 + 86_399, 1),
-            "2024-07-03 23:59:59.001"
-        );
+        assert_eq!(format_timestamp_utc(951_782_400, 0), "2000-02-29 00:00:00.000");
+        assert_eq!(format_timestamp_utc(1_720_000_000, 999), "2024-07-03 09:46:40.999");
+        assert_eq!(format_timestamp_utc(1_719_964_800 + 86_399, 1), "2024-07-03 23:59:59.001");
     }
 
     #[test]
-    fn append_writes_timestamped_lines() {
+    fn logger_filters_sensitive_targets_and_symphonia_noise() {
+        let meta = |target, level| ::log::Metadata::builder().target(target).level(level).build();
+        assert!(!APP_LOGGER.enabled(&meta("librespot_core::token", ::log::Level::Info)));
+        assert!(!APP_LOGGER.enabled(&meta("librespot_core::login5", ::log::Level::Info)));
+        assert!(!APP_LOGGER.enabled(&meta("librespot_core::spclient", ::log::Level::Info)));
+        assert!(APP_LOGGER.enabled(&meta("librespot_core::token", ::log::Level::Warn)));
+        assert!(!APP_LOGGER.enabled(&meta("symphonia_format_ogg", ::log::Level::Warn)));
+        assert!(APP_LOGGER.enabled(&meta("symphonia_format_ogg", ::log::Level::Error)));
+        assert!(APP_LOGGER.enabled(&meta("renderer_engine", ::log::Level::Info)));
+    }
+
+    #[test]
+    fn append_and_rotation_preserve_previous_generation() {
         let dir = std::env::temp_dir().join(format!(
             "renderer-log-test-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.subsec_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("spotifine.log");
-        append_to(&path, "INFO", "engine spawned (pid 123)");
-        append_to(&path, "WARN", "engine exited; respawning in 2s");
-        let contents = std::fs::read_to_string(&path).expect("log file written");
-        assert!(
-            contents.contains("INFO engine spawned (pid 123)"),
-            "info line present: {contents}"
-        );
-        assert!(
-            contents.contains("WARN engine exited; respawning in 2s"),
-            "warn line present: {contents}"
-        );
-        for line in contents.lines() {
-            assert!(line.starts_with('['), "every line is timestamped: {line:?}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rotation_preserves_the_previous_log_and_replaces_an_older_generation() {
-        let dir = std::env::temp_dir().join(format!(
-            "renderer-log-roll-{}-{}", std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("spotifine.log");
         let rolled = path.with_extension("log.1");
-        let limit = 32;
-        std::fs::write(&rolled, b"obsolete diagnostics").unwrap();
-        std::fs::write(&path, vec![b'a'; limit - 1]).unwrap();
-        assert!(rotate_file(&path, limit as u64).is_none());
-        assert_eq!(std::fs::read(&path).unwrap(), vec![b'a'; limit - 1]);
-        assert_eq!(std::fs::read(&rolled).unwrap(), b"obsolete diagnostics");
+        std::fs::write(&rolled, b"obsolete").unwrap();
+        std::fs::write(&path, vec![b'a'; 31]).unwrap();
+        assert!(rotate_file(&path, 32).is_none());
 
-        let latest = vec![b'b'; limit];
-        std::fs::write(&path, &latest).unwrap();
-        assert!(rotate_file(&path, limit as u64).is_some());
+        std::fs::write(&path, vec![b'b'; 32]).unwrap();
+        assert!(rotate_file(&path, 32).is_some());
         assert!(!path.exists());
-        assert_eq!(std::fs::read(&rolled).unwrap(), latest);
+        assert_eq!(std::fs::read(&rolled).unwrap(), vec![b'b'; 32]);
         append_to(&path, "INFO", "new diagnostics");
         let current = std::fs::read_to_string(&path).unwrap();
-        assert!(current.contains("INFO new diagnostics"));
-        assert!(!current.contains("bbbbbbbb"));
+        assert!(current.starts_with('[') && current.contains("INFO new diagnostics"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

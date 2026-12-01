@@ -1,13 +1,13 @@
 [package]
-# Private executable: Cargo's default version is independent of the app release.
+# In-process playback engine library linked directly by the Tauri shell.
 name = "renderer-engine"
 edition = "2024"
 rust-version = "1.85"
 publish = false
 
-[[bin]]
-name = "PlaybackEngine"
-path = "src/main.rs"
+[lib]
+name = "renderer_engine"
+path = "src/lib.rs"
 
 [dependencies]
 aes = "0.8"
@@ -20,10 +20,10 @@ http = "1"
 http-body-util = "0.1"
 hex = "0.4"
 hmac = "0.12"
+log = "0.4"
 parking_lot = "0.12"
 protobuf = "3.7"
 protobuf-json-mapping = "3.7"
-env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 librespot-audio = { version = "=0.8.0", default-features = false }
 librespot-core = { version = "=0.8.0", default-features = false, features = ["native-tls"] }
 librespot-metadata = { version = "=0.8.0", default-features = false, features = ["native-tls"] }
@@ -39,10 +39,9 @@ rand = { version = "0.9", default-features = false, features = ["thread_rng"] }
 # reqwest/oauth2 dependency graphs stay unified.
 oauth2 = { version = "5.0", default-features = false, features = ["reqwest", "reqwest-blocking"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "system-proxy"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha1 = "0.10"
-spotifine-common = { path = "../common" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "flac"] }
 url = "2.5"

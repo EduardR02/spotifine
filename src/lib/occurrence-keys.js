@@ -1,15 +1,4 @@
-/**
- * Keys for the rows of a track list that hold across snapshots of it.
- *
- * A row's identity is what it plays (its URI, or its id where it has none),
- * when it was added and the context it plays in; the nth row with an identity
- * is occurrence n. So a list that comes back reordered, refreshed or with
- * another row gone keys every row it kept the same, and keyed rendering,
- * focus and drags follow the row rather than its index. Exact duplicates are
- * told apart by order alone, which a new snapshot cannot prove: a reader that
- * holds on to one key also holds on to how many rows shared its identity
- * (`occurrences(keys).multiplicity`), and lets go when that number moves.
- */
+/* Stable row keys (`uri|id + added_at + context + occurrence`) for keyed lists, focus, and drags. */
 const SEPARATOR = "\u0000";
 
 export function occurrenceKeys(rows) {
@@ -22,17 +11,11 @@ export function occurrenceKeys(rows) {
   });
 }
 
-/** A key without its occurrence: the identity it shares with its duplicates. */
 export function occurrenceIdentity(key) {
   return key.slice(0, key.lastIndexOf(SEPARATOR));
 }
 
-/**
- * Where each key sits in `keys`, and how many keys share its identity.
- *
- * Only a focused or dragged row ever asks, so the index is built on the first
- * question rather than on every change of a list that may be 10,000 rows long.
- */
+/** Lazy index of key positions and identity multiplicities. */
 export function occurrences(keys) {
   let indices = null;
   let counts = null;

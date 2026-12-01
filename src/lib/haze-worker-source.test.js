@@ -3,7 +3,6 @@ import { expect, test } from "bun:test";
 test("a tainted source does not poison the worker's next readable picture", async () => {
   const previous = {
     canvas: globalThis.OffscreenCanvas,
-    image: globalThis.ImageData,
     post: globalThis.postMessage,
     message: globalThis.onmessage,
   };
@@ -14,48 +13,49 @@ test("a tainted source does not poison the worker's next readable picture", asyn
       this._width = w;
       this._height = h;
       this.tainted = false;
+      this.pixel = [0, 0, 0, 255];
       const canvas = this;
       this.ctx = {
         canvas,
         clearRect() {},
-        drawImage(source) { canvas.tainted ||= source.tainted; },
+        drawImage(source) {
+          canvas.tainted ||= Boolean(source.tainted);
+          if (source.pixel) canvas.pixel = source.pixel;
+        },
         getImageData(x, y, w, h) {
           if (canvas.tainted) throw new DOMException("The canvas is tainted", "SecurityError");
           const data = new Uint8ClampedArray(w * h * 4);
-          for (let i = 0; i < data.length; i += 4) data.set([160, 90, 70, 255], i);
+          for (let i = 0; i < data.length; i += 4) data.set(canvas.pixel, i);
           return { data };
         },
-        putImageData() {},
       };
     }
     get width() { return this._width; }
     set width(value) { this._width = value; this.tainted = false; }
     get height() { return this._height; }
     set height(value) { this._height = value; this.tainted = false; }
-    getContext() { return this.ctx; }
-    transferToImageBitmap() { return { close() {} }; }
+    getContext(kind) { return kind === "2d" ? this.ctx : null; }
   }
 
   try {
     globalThis.OffscreenCanvas = Canvas;
-    globalThis.ImageData = class { constructor(data, w, h) { Object.assign(this, { data, w, h }); } };
     globalThis.postMessage = (answer) => answers.push(answer);
     await import(`./haze.worker.js?taint-recovery=${Date.now()}`);
-    globalThis.onmessage({ data: { type: "init", cpu: true } });
-    const render = (key, tainted) => globalThis.onmessage({ data: {
-      type: "render", key, seq: answers.length + 1, fade: "track",
-      source: { width: 40, height: 40, tainted, close() {} },
-      geo: { w: 16, h: 16, left: null, immersive: false },
-      tint: [0.5, 0.3, 0.25], scale: 1,
+    globalThis.onmessage({ data: { type: "init" } });
+    const geo = { w: 16, h: 16, left: 0.62, immersive: true };
+    globalThis.onmessage({ data: {
+      type: "render", key: "tainted", seq: 1, fade: "track",
+      source: { width: 40, height: 40, tainted: true, close() {} },
+      geo, tint: [0.5, 0.3, 0.25], scale: 1,
     } });
-    render("unreadable", true);
-    expect(answers.at(-1).light).toEqual({ top: 1, bottom: 1 });
-    render("readable", false);
-    expect(answers.at(-1).light.top).toBeLessThan(1);
-    expect(answers.at(-1).light.bottom).toBeLessThan(1);
+    globalThis.onmessage({ data: {
+      type: "render", key: "readable", seq: 2, fade: "track", video: true,
+      source: { width: 40, height: 40, tainted: false, pixel: [0, 0, 0, 255], close() {} },
+      geo, tint: [0.5, 0.3, 0.25], scale: 1,
+    } });
+    expect(answers.at(-1)).toEqual({ type: "blank", seq: 2 });
   } finally {
     globalThis.OffscreenCanvas = previous.canvas;
-    globalThis.ImageData = previous.image;
     globalThis.postMessage = previous.post;
     globalThis.onmessage = previous.message;
   }

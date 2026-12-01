@@ -1,28 +1,50 @@
+<script module>
+  /** Viewport band below the sticky topbar where fixed popovers remain clickable. */
+  export function popoverBand() {
+    const bar = document.querySelector(".topbar");
+    return {
+      top: (bar ? bar.getBoundingClientRect().bottom : 0) + 8,
+      bottom: window.innerHeight - 8,
+    };
+  }
+
+  /** Pin an anchored popover below or above `rect` inside the topbar-aware band, returning `{ x, top, bottom, maxH }`. */
+  export function placeAnchoredPopover(rect, desiredH, { width = 264, align = "end", minH = 132 } = {}) {
+    const band = popoverBand();
+    const roomBelow = band.bottom - (rect.bottom + 4);
+    const roomAbove = rect.top - 4 - band.top;
+    const x = align === "end"
+      ? Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))
+      : Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+    if (roomBelow >= desiredH || roomBelow >= roomAbove) {
+      return { x, top: Math.max(band.top, rect.bottom + 4), bottom: null, maxH: Math.max(minH, roomBelow) };
+    }
+    return { x, top: null, bottom: window.innerHeight - (rect.top - 4), maxH: Math.max(minH, roomAbove) };
+  }
+
+  /** Place a submenu beside its host `.menu`, flipping horizontally and vertically to stay in view. */
+  export function placeSubmenuPopover(triggerEl, desiredH, { width = 220, preferLeft = false, minH = 132, respectTopbar = false } = {}) {
+    const host = triggerEl.closest(".menu")?.getBoundingClientRect() ?? triggerEl.getBoundingClientRect();
+    const row = triggerEl.getBoundingClientRect();
+    const right = host.right + 4;
+    const left = host.left - 4 - width;
+    const x = preferLeft
+      ? (left >= 8 ? left : Math.min(right, window.innerWidth - width - 8))
+      : (right + width <= window.innerWidth - 8 ? right : Math.max(8, left));
+    const topLimit = respectTopbar ? popoverBand().top : 8;
+    const roomBelow = window.innerHeight - 8 - (row.top - 4);
+    const roomAbove = row.bottom + 4 - topLimit;
+    if (roomBelow >= desiredH || roomBelow >= roomAbove) {
+      return { x, top: Math.max(topLimit, row.top - 4), bottom: null, maxH: Math.max(minH, roomBelow) };
+    }
+    return { x, top: null, bottom: window.innerHeight - (row.bottom + 4), maxH: Math.max(minH, roomAbove) };
+  }
+</script>
+
 <script>
   import { untrack } from "svelte";
 
-  /**
-   * The one menu surface: overlay glass in the top layer.
-   *
-   * Every "…" in a page header, the rail's right-click menu and the player
-   * bar's device list are this. It hangs off an ANCHOR (its trigger) or a
-   * POINT (a context menu), is placed once when it opens — flipped to the
-   * other side when the preferred one has no room, and held inside the
-   * window — and it goes away the way a menu is expected to: Escape (focus
-   * back to the trigger), a pointer down anywhere outside it, Tab, a scroll or
-   * a resize. A menu that followed a scrolling anchor would be a layout read
-   * per frame on the scroller; dismissing is both cheaper and what the
-   * pointer is asking for.
-   *
-   * The top layer is outside every stacking context and clip on the page, so
-   * nothing — the sticky topbar, a scroller, the player bar's own layer — can
-   * cut it off. `manual`, because dismissal is handled here and two of these
-   * may coexist.
-   *
-   * The host renders it inside an `{#if}` and is told to drop it through
-   * `onclose`; the items get `close` from the snippet, so an item can close
-   * the menu it is in (`close(true)` hands the focus back to the trigger).
-   */
+  /** Top-layer glass menu anchored to a trigger, point, or explicit placement. */
   let {
     anchor = null,
     at = null,
@@ -45,8 +67,7 @@
   function close(returnFocus = false) {
     const hadFocus = !!el?.contains(document.activeElement);
     const target = returnTo ?? anchor;
-    // A virtualized host may drop its anchor when onclose clears the menu.
-    // Manual popovers are not modal: hand focus back while that anchor is owned.
+    // Hand focus back before onclose lets a virtualized host drop its anchor.
     if (returnFocus && hadFocus && target?.isConnected) target.focus({ preventScroll: true });
     onclose?.();
   }
@@ -87,7 +108,6 @@
     node.showPopover();
     untrack(place);
     queueMicrotask(() => items()[0]?.focus());
-    /* The trigger is exempt, so that its own click can toggle the menu shut. */
     const trigger = untrack(() => anchor);
     const onDown = (event) => {
       if (node.contains(event.target) || trigger?.contains(event.target)) return;
@@ -122,7 +142,7 @@
       close();
       return;
     }
-    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    if (event.defaultPrevented || !["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
     event.stopPropagation();
     const list = items();
@@ -153,7 +173,6 @@
 </div>
 
 <style>
-  /* Placed in window coordinates from the anchor's rect, once. */
   .menu {
     position: fixed;
     inset: auto;

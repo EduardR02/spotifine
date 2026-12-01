@@ -1,4 +1,6 @@
 <script>
+  import { modalDialog } from "./modal-dialog.js";
+
   let {
     open,
     title,
@@ -11,43 +13,18 @@
     onCancel,
   } = $props();
 
-  let dialog = $state(null);
   let cancelButton = $state(null);
   const titleId = "confirm-dialog-title";
   const messageId = "confirm-dialog-message";
-
-  $effect(() => {
-    if (!dialog) return;
-    if (open && !dialog.open) {
-      dialog.showModal();
-      queueMicrotask(() => cancelButton?.focus());
-    } else if (!open && dialog.open) {
-      dialog.close();
-    }
-  });
-
-  function cancel() {
-    if (!busy) onCancel?.();
-  }
-
-  function onNativeCancel(event) {
-    event.preventDefault();
-    cancel();
-  }
-
-  function onBackdropClick(event) {
-    if (event.target === dialog) cancel();
-  }
+  const cancel = () => { if (!busy) onCancel?.(); };
 </script>
 
 <dialog
   class="confirm-dialog glass-overlay"
-  bind:this={dialog}
+  use:modalDialog={{ open, busy, onClose: cancel, focus: () => cancelButton?.focus() }}
   aria-labelledby={titleId}
   aria-describedby={messageId}
   aria-busy={busy}
-  oncancel={onNativeCancel}
-  onclick={onBackdropClick}
 >
   <div class="dialog-sheet">
     <div class="dialog-copy">

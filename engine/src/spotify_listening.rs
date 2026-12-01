@@ -12,9 +12,7 @@ use crate::spotify_reporting::{EndReason, PlaybackReport, SpotifyReporter};
 
 const QUEUE_CAPACITY: usize = 32;
 
-/// One selected-file listening segment. Packets retain this identity across
-/// seeks, loops, pause and processing revisions; replacement loads get a fresh
-/// identity before their selected-file event can race ahead with decoded PCM.
+/// One selected-file listening segment; packets keep this handle across seeks/loops/pauses.
 pub struct Consumption {
     valid: AtomicBool,
     pub pending_packets: AtomicUsize,
@@ -36,8 +34,7 @@ impl Consumption {
         })
     }
 
-    /// Called once per consumed packet/callback span, not once per sample.
-    /// No allocations, channel operations, locks, or network work.
+    /// Hot-path consumption counter: no allocations, locks, channel ops, or I/O.
     pub fn record(&self, frames: usize, rate: u32, speed: f32) {
         if frames == 0 || !self.valid.load(Ordering::Acquire) { return; }
         let duration = frames as f64 / f64::from(rate);
@@ -60,14 +57,13 @@ impl Consumption {
     }
 }
 
-/// Player generations and decoder loads are independent of queue URI identity.
-/// A delayed file-selection event may resolve its own retired load, never the
-/// current occurrence of the same URI.
+/// Identifies a specific player generation + load request independently of track URI.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LoadId {
     pub generation: u64,
     pub request: u64,
 }
+
 #[derive(Clone)]
 struct Selection {
     requested: String,
@@ -160,9 +156,6 @@ impl SpotifyListening {
         if self.enabled == enabled { return false; }
         self.enabled = enabled;
         self.cancel_pending();
-        // Keep only the incumbent decoder's file identity across opt-out so
-        // opting back in can identify fresh PCM without reloading playback.
-        // Every consumption receipt and queued/in-flight report is cancelled.
         if enabled {
             if let Some(session) = self.session.clone() { self.delivery = Some(Delivery::new(session)); }
         }
@@ -179,15 +172,12 @@ impl SpotifyListening {
         if account.is_empty() {
             self.session = None;
             self.account = None;
-            self.last_selection = None;
             return;
         }
         self.account = Some(account);
         self.session = Some(session.clone());
         if self.enabled {
             if let Some(delivery) = &self.delivery {
-                // Preserve queued/in-flight event identities while the reporter
-                // refreshes same-account authentication, including during retries.
                 delivery.session_updates.send_replace(session);
             } else {
                 self.delivery = Some(Delivery::new(session));
@@ -215,10 +205,7 @@ impl SpotifyListening {
         self.next_end = None;
     }
 
-    /// A replacement decoder may select a different file even for the same
-    /// requested URI. Give it a fresh counter before it can produce PCM; its
-    /// SelectedAudio event will identify that counter, independent of how far
-    /// the player thread gets ahead of the engine event loop.
+    /// Retires the active segment before a replacement decoder load can produce PCM.
     pub fn prepare_load(&mut self) {
         let continuing_reason = self.active.as_ref().map(|active| active.reason_start);
         self.finish(false);
@@ -284,9 +271,6 @@ impl SpotifyListening {
         let mut index = 0;
         while index < self.retired.len() {
             let segment = &self.retired[index].0;
-            // Selection is sent before PCM, but engine commands can retire the
-            // load before that event is handled. Keep measured unresolved
-            // loads until their identity arrives; finish() bounds this queue.
             if segment.consumption.pending_packets.load(Ordering::Acquire) != 0
                 || segment.selection.is_none() && segment.load.is_some()
                     && segment.consumption.played_ns.load(Ordering::Acquire) != 0
@@ -295,8 +279,7 @@ impl SpotifyListening {
                 continue;
             }
             let (segment, reason) = self.retired.remove(index).expect("retired index exists");
-            let report = segment.report(reason);
-            if let (Some(delivery), Some(report)) = (self.delivery.as_ref(), report) {
+            if let (Some(delivery), Some(report)) = (self.delivery.as_ref(), segment.report(reason)) {
                 if delivery.sender.try_send(report).is_err() {
                     eprintln!("Spotify listening report queue full or closed; dropping segment");
                 }
@@ -314,8 +297,7 @@ impl SpotifyListening {
                 task.abort();
                 eprintln!("Spotify listening shutdown drain timed out; dropping pending reports");
             }
-            // A closed auth watch is terminal to the reporter. Keep its sender
-            // alive while the worker drains reports from the closed PCM queue.
+            // Keep auth watch open while the worker drains the closed PCM queue.
             drop(session_updates);
         }
     }
@@ -346,8 +328,26 @@ impl Drop for SpotifyListening {
 mod tests {
     use super::*;
 
+    fn session(user: &str) -> Session {
+        let s = Session::new(Default::default(), None);
+        if !user.is_empty() { s.set_username(user); }
+        s
+    }
+
+    fn with_pending_delivery(user: &str) -> (SpotifyListening, mpsc::Receiver<PlaybackReport>, tokio::task::AbortHandle) {
+        let mut listening = SpotifyListening::new();
+        let s = session(user);
+        if !user.is_empty() { listening.account = Some(user.to_owned()); }
+        listening.session = Some(s.clone());
+        let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let task = tokio::spawn(std::future::pending());
+        let observer = task.abort_handle();
+        listening.delivery = Some(Delivery { sender, session_updates: watch::channel(s).0, task });
+        (listening, receiver, observer)
+    }
+
     #[test]
-    fn native_duration_uses_device_rate_and_speed_not_wall_time_or_seek() {
+    fn native_duration_and_opt_out_cancellation() {
         let counter = Consumption::new();
         counter.record(48_000, 48_000, 2.0);
         counter.record(44_100, 44_100, 0.5);
@@ -356,58 +356,25 @@ mod tests {
         counter.cancel();
         counter.record(48_000, 48_000, 1.0);
         assert_eq!(counter.played_ns.load(Ordering::Acquire), 2_000_000_000);
-    }
 
-    #[test]
-    fn opt_out_invalidates_already_owned_audio_and_does_not_backfill() {
         let mut listening = SpotifyListening::new();
         let counter = Consumption::new();
         listening.active = Some(Segment {
             requested: "track".to_owned(), consumption: Arc::clone(&counter), selection: None,
-            load: None,
-            context_uri: None, reason_start: "playbtn", shuffle: false, repeat_track: false, repeat_context: false,
+            load: None, context_uri: None, reason_start: "playbtn",
+            shuffle: false, repeat_track: false, repeat_context: false,
         });
         counter.record(48_000, 48_000, 1.0);
         assert!(listening.set_enabled(false));
         counter.record(48_000, 48_000, 1.0);
         assert!(!counter.valid.load(Ordering::Acquire));
         assert!(listening.set_enabled(true));
-        assert!(listening.counter().is_none());
-        assert!(listening.retired.is_empty());
-    }
-
-    #[tokio::test]
-    async fn account_replacement_invalidates_old_audio_and_selected_identity() {
-        let mut listening = SpotifyListening::new();
-        let old = Session::new(librespot_core::SessionConfig::default(), None);
-        old.set_username("old");
-        listening.set_session(old);
-        listening.begin("spotify:track:test", "", false, false, false);
-        let counter = listening.counter().unwrap();
-        counter.record(48_000, 48_000, 1.0);
-        let new = Session::new(librespot_core::SessionConfig::default(), None);
-        new.set_username("new");
-        listening.set_session(new);
-        assert!(!counter.valid.load(Ordering::Acquire));
-        assert!(listening.retired.is_empty());
-        assert!(listening.counter().is_none());
-        listening.logout();
-        assert!(listening.session.is_none());
+        assert!(listening.counter().is_none() && listening.retired.is_empty());
     }
 
     #[tokio::test]
     async fn eof_delivery_waits_for_native_tail_and_uses_selected_relinked_file() {
-        let mut listening = SpotifyListening::new();
-        let session = Session::new(librespot_core::SessionConfig::default(), None);
-        session.set_username("listener");
-        // Observe reports at the real bounded delivery boundary, without
-        // authenticating, making requests, or replacing native consumption.
-        listening.session = Some(session);
-        let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
-        listening.delivery = Some(Delivery {
-            sender, task: tokio::spawn(std::future::pending()),
-            session_updates: watch::channel(listening.session.as_ref().unwrap().clone()).0,
-        });
+        let (mut listening, mut receiver, _) = with_pending_delivery("listener");
         let requested = "spotify:track:0123456789ABCDEFGHIJKL";
         let resolved = SpotifyUri::from_uri("spotify:track:72AZ3V52rs9NfgMNhALxln").unwrap();
         listening.begin(requested, "playlist:0123456789ABCDEFGHIJKL", true, false, true);
@@ -426,15 +393,14 @@ mod tests {
         let report = receiver.try_recv().expect("tail consumed");
         assert_eq!(report.uri, resolved);
         assert_eq!(report.file_id, FileId([0x17; 20]));
-        assert_eq!(report.played, Duration::from_secs(1));
-        assert_eq!(report.nominal_played, Duration::from_secs(2));
+        assert_eq!((report.played, report.nominal_played), (Duration::from_secs(1), Duration::from_secs(2)));
         assert!(matches!(report.reason_end, EndReason::TrackDone));
         assert_eq!(report.context_uri.as_deref(), Some("spotify:playlist:0123456789ABCDEFGHIJKL"));
-        assert!(receiver.try_recv().is_err(), "one report per segment");
+        assert!(receiver.try_recv().is_err());
     }
 
     #[tokio::test]
-    async fn disabling_removes_delivery_queue_and_cancels_waiting_send() {
+    async fn disabling_aborts_delivery_and_same_account_reconnect_preserves_it() {
         let mut listening = SpotifyListening::new();
         let (sender, _receiver) = mpsc::channel(QUEUE_CAPACITY);
         let (started, ready) = tokio::sync::oneshot::channel();
@@ -444,40 +410,43 @@ mod tests {
         });
         ready.await.unwrap();
         let task_observer = task.abort_handle();
-        listening.delivery = Some(Delivery {
-            sender, task,
-            session_updates: watch::channel(Session::new(Default::default(), None)).0,
-        });
+        listening.delivery = Some(Delivery { sender, task, session_updates: watch::channel(session("")).0 });
         assert!(listening.set_enabled(false));
         tokio::task::yield_now().await;
-        assert!(task_observer.is_finished(), "the in-flight future must be dropped");
-        assert!(listening.delivery.is_none());
+        assert!(task_observer.is_finished() && listening.delivery.is_none());
+
+        let (mut listening, mut receiver, observer) = with_pending_delivery("listener");
+        let uri = "spotify:track:72AZ3V52rs9NfgMNhALxln";
+        listening.begin(uri, "", false, false, false);
+        let load = LoadId { generation: 1, request: 1 };
+        listening.loaded(load);
+        listening.selected(load, uri, SpotifyUri::from_uri(uri).unwrap(), FileId([0x17; 20]), AudioFileFormat::OGG_VORBIS_320);
+        let counter = listening.counter().unwrap();
+        counter.record(24_000, 48_000, 1.0);
+        listening.set_session(session("listener"));
+        assert!(counter.valid.load(Ordering::Acquire) && !observer.is_finished());
+        counter.record(24_000, 48_000, 1.0);
+        listening.finish(false);
+        listening.collect();
+        assert_eq!(receiver.try_recv().unwrap().played, Duration::from_secs(1));
+        assert!(receiver.try_recv().is_err());
     }
 
     #[tokio::test]
     async fn replacement_load_cannot_relabel_old_or_new_frames_with_another_file() {
-        let mut listening = SpotifyListening::new();
-        listening.session = Some(Session::new(librespot_core::SessionConfig::default(), None));
-        let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
-        listening.delivery = Some(Delivery {
-            sender, task: tokio::spawn(std::future::pending()),
-            session_updates: watch::channel(listening.session.as_ref().unwrap().clone()).0,
-        });
+        let (mut listening, mut receiver, _) = with_pending_delivery("");
         let requested = "spotify:track:0123456789ABCDEFGHIJKL";
         let uri = SpotifyUri::from_uri(requested).unwrap();
         listening.begin(requested, "", false, false, false);
         let old_load = LoadId { generation: 1, request: 1 };
         listening.loaded(old_load);
         listening.selected(old_load, requested, uri.clone(), FileId([1; 20]), AudioFileFormat::OGG_VORBIS_320);
-        let old = listening.counter().unwrap();
-        old.record(480, 48_000, 1.0);
+        listening.counter().unwrap().record(480, 48_000, 1.0);
         listening.prepare_load();
         listening.begin(requested, "", false, false, false);
         let new_load = LoadId { generation: 1, request: 2 };
         listening.loaded(new_load);
-        let new = listening.counter().unwrap();
-        new.record(960, 48_000, 1.0);
-        // PCM may be consumed before the engine receives SelectedAudio.
+        listening.counter().unwrap().record(960, 48_000, 1.0);
         listening.selected(new_load, requested, uri, FileId([2; 20]), AudioFileFormat::OGG_VORBIS_160);
         listening.finish(false);
         listening.collect();
@@ -488,41 +457,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn same_account_reconnect_preserves_consumed_audio_and_queued_delivery() {
-        let mut listening = SpotifyListening::new();
-        let old = Session::new(Default::default(), None);
-        old.set_username("listener");
-        listening.account = Some(old.username());
-        listening.session = Some(old.clone());
-        let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
-        let (session_updates, _) = watch::channel(old);
-        let task = tokio::spawn(std::future::pending());
-        let observer = task.abort_handle();
-        listening.delivery = Some(Delivery { sender, session_updates, task });
-        let uri = "spotify:track:72AZ3V52rs9NfgMNhALxln";
-        listening.begin(uri, "", false, false, false);
-        let load = LoadId { generation: 1, request: 1 };
-        listening.loaded(load);
-        listening.selected(load, uri, SpotifyUri::from_uri(uri).unwrap(),
-            FileId([0x17; 20]), AudioFileFormat::OGG_VORBIS_320);
-        let counter = listening.counter().unwrap();
-        counter.record(24_000, 48_000, 1.0);
-        let replacement = Session::new(Default::default(), None);
-        replacement.set_username("listener");
-        listening.set_session(replacement);
-        assert!(counter.valid.load(Ordering::Acquire));
-        assert!(!observer.is_finished(), "an in-flight report retains its identity");
-        counter.record(24_000, 48_000, 1.0);
-        listening.finish(false);
-        listening.collect();
-        assert_eq!(receiver.try_recv().unwrap().played, Duration::from_secs(1));
-        assert!(receiver.try_recv().is_err(), "no reconnect replay or duplication");
-    }
-
-    #[tokio::test]
     async fn unresolved_heard_loads_are_bounded_without_blocking_later_resolved_reports() {
         let mut listening = SpotifyListening::new();
-        listening.session = Some(Session::new(Default::default(), None));
+        listening.session = Some(session(""));
         let mut reports = listening.observe_reports();
         let requested = "spotify:track:72AZ3V52rs9NfgMNhALxln";
         let mut oldest = None;
@@ -537,18 +474,16 @@ mod tests {
             listening.collect();
             assert_eq!(listening.retired.len(), (request as usize + 1).min(QUEUE_CAPACITY));
         }
-        assert!(!oldest.unwrap().valid.load(Ordering::Acquire), "overflow cancels the oldest owner");
+        assert!(!oldest.unwrap().valid.load(Ordering::Acquire));
         listening.selected(LoadId { generation: 1, request: 0 }, requested,
             SpotifyUri::from_uri(requested).unwrap(), FileId([1; 20]), AudioFileFormat::OGG_VORBIS_320);
-        assert!(listening.retired.iter().all(|(segment, _)| segment.selection.is_none()),
-            "an evicted selection cannot identify another occurrence");
+        assert!(listening.retired.iter().all(|(segment, _)| segment.selection.is_none()));
         listening.selected(LoadId { generation: 1, request: QUEUE_CAPACITY as u64 }, requested,
             SpotifyUri::from_uri(requested).unwrap(), FileId([2; 20]), AudioFileFormat::OGG_VORBIS_160);
         listening.collect();
         tokio::task::yield_now().await;
         let report = reports.try_recv().expect("resolved load must pass unresolved predecessors");
-        assert_eq!(report.file_id, FileId([2; 20]));
-        assert_eq!(report.played, Duration::from_millis(10));
+        assert_eq!((report.file_id, report.played), (FileId([2; 20]), Duration::from_millis(10)));
         assert_eq!(listening.retired.len(), QUEUE_CAPACITY - 1);
 
         listening.prepare_load();
@@ -556,16 +491,13 @@ mod tests {
         listening.loaded(LoadId { generation: 1, request: 100 });
         listening.finish(false);
         listening.collect();
-        assert_eq!(listening.retired.len(), QUEUE_CAPACITY - 1,
-            "zero-consumption unresolved loads need not wait for metadata");
+        assert_eq!(listening.retired.len(), QUEUE_CAPACITY - 1);
     }
 
     #[tokio::test]
-    async fn late_selection_after_opt_in_counts_only_fresh_pcm_and_logout_forgets_ownership() {
+    async fn opt_in_logout_and_account_change_isolate_audio_and_selections() {
         let mut listening = SpotifyListening::new();
-        let session = Session::new(Default::default(), None);
-        session.set_username("listener");
-        listening.set_session(session);
+        listening.set_session(session("listener"));
         let requested = "spotify:track:72AZ3V52rs9NfgMNhALxln";
         let load = LoadId { generation: 1, request: 1 };
         listening.begin(requested, "", false, false, false);
@@ -579,56 +511,38 @@ mod tests {
         let fresh = listening.counter().unwrap();
         cancelled.record(960, 48_000, 1.0);
         fresh.record(240, 48_000, 1.0);
-        // This metadata still identifies the incumbent decoder, not its
-        // cancelled pre-opt-out receipt.
-        listening.selected(load, requested, SpotifyUri::from_uri(requested).unwrap(),
-            FileId([1; 20]), AudioFileFormat::OGG_VORBIS_320);
+        listening.selected(load, requested, SpotifyUri::from_uri(requested).unwrap(), FileId([1; 20]), AudioFileFormat::OGG_VORBIS_320);
         listening.finish(false);
         listening.collect();
         tokio::task::yield_now().await;
-        let report = reports.try_recv().unwrap();
-        assert_eq!(report.played, Duration::from_millis(5));
+        assert_eq!(reports.try_recv().unwrap().played, Duration::from_millis(5));
         assert_eq!(cancelled.durations().0, Duration::from_millis(10));
+
         listening.logout();
-        listening.selected(load, requested, SpotifyUri::from_uri(requested).unwrap(),
-            FileId([2; 20]), AudioFileFormat::OGG_VORBIS_160);
-        let replacement = Session::new(Default::default(), None);
-        replacement.set_username("listener");
-        listening.set_session(replacement);
+        assert!(listening.session.is_none());
+        listening.selected(load, requested, SpotifyUri::from_uri(requested).unwrap(), FileId([2; 20]), AudioFileFormat::OGG_VORBIS_160);
+        listening.set_session(session("old"));
         listening.begin(requested, "", false, false, false);
         assert!(listening.active.as_ref().unwrap().selection.is_none());
         assert!(listening.active.as_ref().unwrap().load.is_none());
-    }
 
-    #[tokio::test]
-    async fn account_change_discards_retired_audio_and_cannot_reuse_late_selection_for_the_new_account() {
-        let mut listening = SpotifyListening::new();
-        let old_session = Session::new(Default::default(), None);
-        old_session.set_username("old");
-        listening.set_session(old_session);
-        let requested = "spotify:track:72AZ3V52rs9NfgMNhALxln";
         let old_load = LoadId { generation: 1, request: 7 };
-        listening.begin(requested, "", false, false, false);
         listening.loaded(old_load);
         let old_counter = listening.counter().unwrap();
         old_counter.record(480, 48_000, 1.0);
         listening.finish(false);
-        let new_session = Session::new(Default::default(), None);
-        new_session.set_username("new");
-        listening.set_session(new_session);
+        listening.set_session(session("new"));
+        assert!(!old_counter.valid.load(Ordering::Acquire));
+        assert!(listening.retired.is_empty() && listening.counter().is_none());
+
         let mut reports = listening.observe_reports();
         let new_load = LoadId { generation: 2, request: 7 };
         listening.begin(requested, "", false, false, false);
         listening.loaded(new_load);
-        let fresh = listening.counter().unwrap();
-        fresh.record(960, 48_000, 1.0);
-        listening.selected(old_load, requested, SpotifyUri::from_uri(requested).unwrap(),
-            FileId([1; 20]), AudioFileFormat::OGG_VORBIS_320);
-        assert!(!old_counter.valid.load(Ordering::Acquire));
-        assert!(listening.retired.is_empty());
+        listening.counter().unwrap().record(960, 48_000, 1.0);
+        listening.selected(old_load, requested, SpotifyUri::from_uri(requested).unwrap(), FileId([1; 20]), AudioFileFormat::OGG_VORBIS_320);
         assert!(listening.active.as_ref().unwrap().selection.is_none());
-        listening.selected(new_load, requested, SpotifyUri::from_uri(requested).unwrap(),
-            FileId([2; 20]), AudioFileFormat::OGG_VORBIS_160);
+        listening.selected(new_load, requested, SpotifyUri::from_uri(requested).unwrap(), FileId([2; 20]), AudioFileFormat::OGG_VORBIS_160);
         listening.drain(tokio::time::Instant::now() + Duration::from_secs(3)).await;
         let report = reports.try_recv().expect("only the new account's PCM remains");
         assert_eq!((report.file_id, report.played), (FileId([2; 20]), Duration::from_millis(20)));
@@ -638,17 +552,14 @@ mod tests {
     #[tokio::test]
     async fn shutdown_keeps_authentication_watch_open_until_queued_pcm_reports_are_delivered() {
         let mut listening = SpotifyListening::new();
-        let session = Session::new(Default::default(), None);
-        session.set_username("listener");
-        listening.session = Some(session.clone());
+        let s = session("listener");
+        listening.session = Some(s.clone());
         let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
-        let (session_updates, mut sessions) = watch::channel(session);
+        let (session_updates, mut sessions) = watch::channel(s);
         let (observed, delivered) = tokio::sync::oneshot::channel();
         listening.delivery = Some(Delivery {
             sender, session_updates,
             task: tokio::spawn(async move {
-                // Match the reporter's priority: a closed auth watch is
-                // terminal, even when a PCM report is already ready.
                 let report = tokio::select! {
                     biased;
                     _ = sessions.changed() => None,
@@ -661,11 +572,10 @@ mod tests {
         let load = LoadId { generation: 1, request: 1 };
         listening.begin(requested, "", false, false, false);
         listening.loaded(load);
-        listening.selected(load, requested, SpotifyUri::from_uri(requested).unwrap(),
-            FileId([1; 20]), AudioFileFormat::OGG_VORBIS_320);
+        listening.selected(load, requested, SpotifyUri::from_uri(requested).unwrap(), FileId([1; 20]), AudioFileFormat::OGG_VORBIS_320);
         listening.counter().unwrap().record(480, 48_000, 1.0);
         listening.drain(tokio::time::Instant::now() + Duration::from_secs(3)).await;
-        let report = delivered.await.unwrap().expect("closing the report queue must not close authentication early");
+        let report = delivered.await.unwrap().expect("closing report queue must not close auth early");
         assert_eq!((report.file_id, report.played), (FileId([1; 20]), Duration::from_millis(10)));
     }
 }

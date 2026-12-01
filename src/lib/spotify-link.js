@@ -38,41 +38,18 @@ export function parseSpotifyLink(value) {
   return match ? { kind: match[1].toLowerCase(), id: match[2] } : { error: INVALID_LINK };
 }
 
-/**
- * The public page for one Spotify resource — the inverse of the parser above,
- * and the reason a link copied out of this app pastes back into its own search
- * and opens here.
- *
- * `id` is the id already on the payload. A `spotify:<kind>:<id>` URI is taken
- * too, because a row that carries only the URI still has an id and it is the
- * trailing segment. Nothing is assembled from anything else: a guessed URL that
- * resolves to the wrong page is worse than the menu item the empty string
- * removes.
- */
 export function spotifyLink(kind, id) {
   if (!KINDS.includes(kind)) return "";
   const value = String(id ?? "").split(":").pop().trim();
   return value ? `https://open.spotify.com/${kind}/${value}` : "";
 }
 
-/**
- * Put text on the system clipboard; true when it landed, which is what the
- * menus turn into "Link copied".
- *
- * Uses the Clipboard API when permitted by the webview. No clipboard plugin is
- * installed; `execCommand` handles a refused write (for example, when the
- * document is not focused) without claiming the link was copied.
- */
 export async function writeClipboard(text) {
   try {
     await navigator.clipboard.writeText(text);
     return true;
   } catch {
     try {
-      /* `select()` moves focus into the field, and removing the field would
-         then drop the page's focus to `<body>` — mid-menu, while the item is
-         about to say whether the write landed. Whatever had focus gets it
-         back; a `<body>` that had none is a no-op. */
       const active = document.activeElement;
       const field = document.createElement("textarea");
       field.value = text;

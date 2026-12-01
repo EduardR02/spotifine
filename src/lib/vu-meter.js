@@ -1,27 +1,11 @@
-/* The playing row's decorative meter. Four calm curves share one nominal 60 Hz
-   clock, only while visible and playback/window preferences permit motion.
-   Perpetual compositor animations tick at the display's rate (240 Hz on the
-   owner's screen) even with stepped keyframes; explicit ticks bound that work.
-
-   Each meter is a canvas handed over to an OffscreenCanvas, which this clock
-   draws into. That confines the meter's raster drawing to its 14×13 CSS px
-   backing store rather than changing page elements on each tick. Presenting
-   those frames still requires independent browser composition work; this is
-   not a guarantee that the surrounding document's lifecycle or layers do no
-   work.
-
-   A bar is drawn as the compositor drew the scaled bar element: one unscaled
-   bar, rasterized the way CSS rasterizes a rounded box (an SVG rect), then
-   stretched from the bottom with bilinear sampling. */
+/* Decorative 4-bar playing meter on an OffscreenCanvas driven by a shared 60 Hz clock. */
 const INTERVAL_MS = 1000 / 60;
 const BARS = [[1600, -300], [1300, -550], [1850, -1100], [1450, -250]];
 const SHAPE = [[0, 0.28], [0.2, 0.9], [0.35, 0.45], [0.5, 1], [0.65, 0.38], [0.8, 0.72], [1, 0.28]];
-/** CSS px: four 2px bars, 2px apart, 13px tall (app.css sizes the canvas). */
 const BAR_W = 2;
 const STEP = 4;
 const W = 14;
 const H = 13;
-/** The picture before the clock has moved it, and the still one for reduced motion. */
 const REST = [0.3, 0.3, 0.3, 0.3];
 const STILL = [0.7, 0.7, 0.7, 0.7];
 const bezier = (p1, p2, t) => 3 * p1 * t * (1 - t) ** 2 + 3 * p2 * t * t * (1 - t) + t ** 3;

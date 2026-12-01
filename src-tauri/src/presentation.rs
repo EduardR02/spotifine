@@ -1,43 +1,17 @@
-//! Presentation mode: a run for recording the app against a real account
-//! that shows none of the account's library, name or listening, and leaves
-//! nothing behind.
-//!
-//! It is chosen at launch and only there: `SPOTIFINE_PRESENTATION` names a
-//! JSON file, read once by [`from_environment`]. Without the variable nothing
-//! here is active and the app is the ordinary one. The file names who is on
-//! screen and what their library holds, in order:
-//!
-//! ```json
-//! { "name": "Alex Rivera",
-//!   "library": ["spotify:playlist:…", "spotify:album:…", "spotify:artist:…"] }
-//! ```
-//!
-//! While it is on, this module is where the library and the identity come
-//! from, and the rest of the run is read-only:
-//! - the library rows are [`Presentation::library`], the configured playlists
-//!   and albums read through the same browses that open them; the rail's
-//!   artists are [`Presentation::artists`]. Nothing of the account's own
-//!   collection is loaded from disk or fetched for display;
-//! - the window shows [`Presentation::name`] for the account
-//!   (`get_presentation`), and the account's own playlists carry it as their
-//!   owner ([`Presentation::mask_owner`]);
-//! - every command that would change the account, its library or stored
-//!   state is refused at the IPC boundary ([`refuses`]);
-//! - nothing is written to the app's data directory (`app::persistent`), the
-//!   webview is private so its storage ends with the run, and the engine runs
-//!   with `--presentation`: plays are neither recorded nor reported.
+//! Presentation mode (`SPOTIFINE_PRESENTATION=<json>`): read-only demo run with
+//! a synthetic library/display name, refused account/disk writes, and private webview storage.
 
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
-use spotifine_common::protocol::PlaylistRead;
+use renderer_engine::browse;
 use serde::Deserialize;
 
-use crate::engine_client::EngineClient;
+use crate::engine_host::EngineHost;
 use crate::log;
-use crate::types::{AlbumDetail, Artist, ArtistDetail, Playlist, PlaylistDetail};
+use crate::types::{AlbumDetail, Artist, Playlist, PlaylistRead};
 
 /// The launch variable: the path of the presentation file.
 pub const VARIABLE: &str = "SPOTIFINE_PRESENTATION";
@@ -176,22 +150,19 @@ pub fn refuses(command: &str) -> bool {
 }
 
 impl Presentation {
-    /// The rail's and Home's rows: the configured playlists and albums, in the
-    /// file's order. An item that cannot be read is left out and logged; when
-    /// none can be, that is the error, so a failed read never stands in for
-    /// the configured library as an empty one.
-    pub async fn library(&self, client: &Arc<EngineClient>, account: &str) -> Result<Vec<Playlist>, String> {
+    pub async fn library(&self, host: &Arc<EngineHost>, account: &str) -> Result<Vec<Playlist>, String> {
         let items: Vec<Item> = self.library.iter()
             .filter(|item| !matches!(item, Item::Artist(_)))
             .cloned()
             .collect();
-        let mut rows = read_all(&items, client, |client, item| async move {
+        let mut rows = read_all(&items, host, |host, item| async move {
+            let session = host.session().await?;
             match item {
-                Item::Playlist(id) => match client.browse_playlist(&id, None).await? {
-                    PlaylistRead::Changed(browse) => Ok(PlaylistDetail::from(browse).playlist),
+                Item::Playlist(id) => match browse::playlist_browse(&session, &id, None).await? {
+                    PlaylistRead::Changed(detail) => Ok(detail.playlist),
                     PlaylistRead::Unchanged(_) => Err("the engine vouched for rows that were never offered".to_owned()),
                 },
-                Item::Album(id) => Ok(album_row(&id, AlbumDetail::from(client.browse_album(&id).await?))),
+                Item::Album(id) => Ok(album_row(&id, browse::album_browse(&session, &id).await?)),
                 Item::Artist(_) => unreachable!("artists are not library rows"),
             }
         })
@@ -202,15 +173,15 @@ impl Presentation {
         Ok(rows)
     }
 
-    /// The rail's artists: the configured ones, in the file's order.
-    pub async fn artists(&self, client: &Arc<EngineClient>) -> Result<Vec<Artist>, String> {
+    pub async fn artists(&self, host: &Arc<EngineHost>) -> Result<Vec<Artist>, String> {
         let items: Vec<Item> = self.library.iter()
             .filter(|item| matches!(item, Item::Artist(_)))
             .cloned()
             .collect();
-        read_all(&items, client, |client, item| async move {
+        read_all(&items, host, |host, item| async move {
             let Item::Artist(id) = item else { unreachable!("only artists are read here") };
-            Ok(ArtistDetail::from(client.browse_artist(&id).await?).artist)
+            let session = host.session().await?;
+            Ok(browse::artist_browse(&session, &id).await?.artist)
         })
         .await
     }
@@ -239,15 +210,15 @@ fn album_row(id: &str, detail: AlbumDetail) -> Playlist {
 
 /// Reads every item at once and answers in their order, leaving out (and
 /// logging) the ones that failed; all of them failing is the error.
-async fn read_all<T, F, Fut>(items: &[Item], client: &Arc<EngineClient>, read: F) -> Result<Vec<T>, String>
+async fn read_all<T, F, Fut>(items: &[Item], host: &Arc<EngineHost>, read: F) -> Result<Vec<T>, String>
 where
     T: Send + 'static,
-    F: Fn(Arc<EngineClient>, Item) -> Fut,
+    F: Fn(Arc<EngineHost>, Item) -> Fut,
     Fut: Future<Output = Result<T, String>> + Send + 'static,
 {
     let mut reads = tokio::task::JoinSet::new();
     for (index, item) in items.iter().enumerate() {
-        let read = read(client.clone(), item.clone());
+        let read = read(host.clone(), item.clone());
         reads.spawn(async move { (index, read.await) });
     }
     let mut answers: Vec<Option<T>> = items.iter().map(|_| None).collect();

@@ -15,14 +15,8 @@
       }
     ]
   },
-  "build": {
-    "beforeBuildCommand": "bun run build && bun run build:engine && bash dev/sign-macos-engine.sh"
-  },
   "bundle": {
     "targets": ["app"],
-    "resources": {
-      "../target/release/PlaybackEngine": "PlaybackEngine"
-    },
     "macOS": {
       "minimumSystemVersion": "14.0",
       "signingIdentity": "-"

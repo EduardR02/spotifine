@@ -159,22 +159,25 @@ fn erase_grant() -> Result<(), String> {
     }
 }
 
-async fn load_grant_async() -> Result<Option<Grant>, String> {
-    tokio::task::spawn_blocking(load_grant)
+async fn vault_blocking<T: Send + 'static>(
+    join_error: &'static str,
+    op: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(op)
         .await
-        .map_err(|_| "could not read the protected Spotify grant".to_owned())?
+        .map_err(|_| join_error.to_owned())?
+}
+
+async fn load_grant_async() -> Result<Option<Grant>, String> {
+    vault_blocking("could not read the protected Spotify grant", load_grant).await
 }
 
 async fn save_grant_async(grant: Grant) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || save_grant(&grant))
-        .await
-        .map_err(|_| "could not save the protected Spotify grant".to_owned())?
+    vault_blocking("could not save the protected Spotify grant", move || save_grant(&grant)).await
 }
 
 async fn erase_grant_async() -> Result<(), String> {
-    tokio::task::spawn_blocking(erase_grant)
-        .await
-        .map_err(|_| "could not erase the protected Spotify grant".to_owned())?
+    vault_blocking("could not erase the protected Spotify grant", erase_grant).await
 }
 
 fn scopes_contain(scopes: &str, wanted: &str) -> bool {
@@ -234,7 +237,7 @@ fn check_account(app: &AppHandle, grant: &Grant) -> Result<(), String> {
 
 fn random_urlsafe(bytes: usize) -> String {
     let mut data = vec![0_u8; bytes];
-    rand::rngs::OsRng.fill_bytes(&mut data);
+    rand::rng().fill_bytes(&mut data);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
 }
 
@@ -745,6 +748,32 @@ async fn await_callback(listener: TcpListener, expected_state: &str) -> Result<R
 mod tests {
     use super::*;
 
+    async fn read_http_request(stream: &mut TcpStream) -> (String, Option<usize>, Vec<u8>) {
+        let mut bytes = Vec::new();
+        let end = loop {
+            let mut chunk = [0; 1024];
+            let count = stream.read(&mut chunk).await.unwrap();
+            assert!(count > 0, "request ended before its headers");
+            bytes.extend_from_slice(&chunk[..count]);
+            if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                break end + 4;
+            }
+            assert!(bytes.len() < 16384, "request headers exceeded fixture bound");
+        };
+        let head = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+        let length = head.lines().find_map(|line| {
+            line.strip_prefix("content-length:")
+                .map(|value| value.trim().parse::<usize>().unwrap())
+        });
+        while bytes.len() - end < length.unwrap_or(0) {
+            let mut chunk = [0; 1024];
+            let count = stream.read(&mut chunk).await.unwrap();
+            assert!(count > 0, "request ended before its declared body length");
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        (head, length, bytes[end..].to_vec())
+    }
+
     #[tokio::test]
     async fn token_transport_and_server_failures_retry_but_rejected_grants_do_not() {
         let http = Client::builder().no_proxy().build().unwrap();
@@ -759,8 +788,6 @@ mod tests {
         assert!(is_transient(&error));
         disconnected.await.unwrap();
 
-        // The reason is what Settings shows: an expired grant must say to
-        // reconnect, not just fail.
         for (status, body, failure) in [
             (502, "", Some((true, UNAVAILABLE))),
             (429, "", Some((true, RATE_LIMITED))),
@@ -773,23 +800,8 @@ mod tests {
             let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                let end = loop {
-                    let mut chunk = [0; 1024];
-                    let count = stream.read(&mut chunk).await.unwrap();
-                    assert!(count > 0);
-                    bytes.extend_from_slice(&chunk[..count]);
-                    if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") { break end + 4; }
-                };
-                let head = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
-                let length = head.lines().find_map(|line| line.strip_prefix("content-length:")
-                    .map(|value| value.trim().parse::<usize>().unwrap())).unwrap();
-                while bytes.len() - end < length {
-                    let mut chunk = [0; 1024];
-                    let count = stream.read(&mut chunk).await.unwrap();
-                    assert!(count > 0);
-                    bytes.extend_from_slice(&chunk[..count]);
-                }
+                let (_, length, _) = read_http_request(&mut stream).await;
+                assert!(length.is_some());
                 stream.write_all(format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             });
             let result = request_token(&http, &endpoint, &[("grant_type", "refresh_token")]).await;
@@ -823,14 +835,7 @@ mod tests {
             let url = Url::parse(&format!("http://{}/v1/me/player", listener.local_addr().unwrap())).unwrap();
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                loop {
-                    let mut chunk = [0; 1024];
-                    let count = stream.read(&mut chunk).await.unwrap();
-                    assert!(count > 0);
-                    bytes.extend_from_slice(&chunk[..count]);
-                    if bytes.windows(4).any(|part| part == b"\r\n\r\n") { break; }
-                }
+                let _ = read_http_request(&mut stream).await;
                 stream.write_all(format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             });
             let response = api_request(&http, "fixture", method.clone(), url, None).send().await.unwrap();
@@ -856,31 +861,10 @@ mod tests {
             let url = Url::parse(&format!("http://{}/v1/{path}", listener.local_addr().unwrap())).unwrap();
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                let end = loop {
-                    let mut chunk = [0; 1024];
-                    let count = stream.read(&mut chunk).await.unwrap();
-                    assert!(count > 0, "request ended before its headers");
-                    bytes.extend_from_slice(&chunk[..count]);
-                    if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-                        break end + 4;
-                    }
-                    assert!(bytes.len() < 16384, "request headers exceeded the fixture bound");
-                };
-                let head = std::str::from_utf8(&bytes[..end]).unwrap().to_ascii_lowercase();
-                let length = head.lines().find_map(|line| {
-                    line.strip_prefix("content-length:").map(|value| value.trim().parse::<usize>().unwrap())
-                });
-                let length_required = head.starts_with("put ");
-                while bytes.len() - end < length.unwrap_or(0) {
-                    let mut chunk = [0; 1024];
-                    let count = stream.read(&mut chunk).await.unwrap();
-                    assert!(count > 0, "request ended before its declared body length");
-                    bytes.extend_from_slice(&chunk[..count]);
-                }
-                let status = if length_required && length.is_none() { "411 Length Required" } else { "204 No Content" };
+                let (head, length, body) = read_http_request(&mut stream).await;
+                let status = if head.starts_with("put ") && length.is_none() { "411 Length Required" } else { "204 No Content" };
                 stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-                (length, bytes[end..].to_vec())
+                (length, body)
             });
             let client = Client::builder().no_proxy().build().unwrap();
             let response = api_request(&client, "local-fixture", method, url, body).send().await.unwrap();
@@ -1032,15 +1016,7 @@ mod tests {
             let mut seen_auth = Vec::new();
             for (expected_auth, status) in [("bearer stale", "401 Unauthorized"), ("bearer fresh", "200 OK"), ("bearer fresh", "401 Unauthorized")] {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                loop {
-                    let mut chunk = [0; 1024];
-                    let count = stream.read(&mut chunk).await.unwrap();
-                    assert!(count > 0);
-                    bytes.extend_from_slice(&chunk[..count]);
-                    if bytes.windows(4).any(|part| part == b"\r\n\r\n") { break; }
-                }
-                let head = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                let (head, _, _) = read_http_request(&mut stream).await;
                 let auth = head.lines()
                     .find_map(|line| line.strip_prefix("authorization:").map(|value| value.trim().to_owned()))
                     .unwrap_or_default();
