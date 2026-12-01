@@ -22,6 +22,11 @@ pub struct Watcher {
     block: ListenerBlock,
 }
 
+// SAFETY: `DispatchQueue` and `AudioObjectRemovePropertyListenerBlock` are
+// thread-safe, and `block` captures only `UnboundedSender<()>` (`Send + Sync`)
+// and is never mutated or invoked through `Watcher`.
+unsafe impl Send for Watcher {}
+
 pub fn watch(sender: UnboundedSender<()>) -> Result<Watcher, String> {
     // CoreAudio retains its own copy of the block and this serial queue until
     // removal. The block owns the sender, so callbacks never borrow Watcher.
