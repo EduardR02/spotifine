@@ -1,6 +1,6 @@
 /**
  * Browser UI harness without the Tauri shell.
- * Supports `?real` (live/cached owner account), `?mac` (macOS UA/fonts), and `?presentation`.
+ * Supports `?real` (owner account), `?mac`, `?presentation` and `?resume-queue` (membership edge cases).
  */
 import { findFolder, insertFirst, moveItem, removeFolder, removePlaylist, renameFolder } from "../src/lib/library-tree.js";
 
@@ -85,6 +85,7 @@ const fixtures = {
   ],
 };
 const recommendationsFixture = new URLSearchParams(location.search).has("recommendations") ? makeTracks(24, 100) : [];
+const resumeQueueFixture = new URLSearchParams(location.search).has("resume-queue");
 
 fixtures.episode = {
   show_id: "show1", show_name: "Listening Notes", description: "A short audio-only journey through city sounds.",
@@ -121,8 +122,15 @@ fixtures.savedShows = [
 ];
 fixtures.playlistDetail = {
   id: "p1", name: "Road Trip", owner_id: "eduard", snapshot_id: "snap-1",
-  tracks: makeTracks(12), rows_complete: true, excluded_track_ids: [],
+  tracks: makeTracks(12), rows_complete: true, membership_fresh: true, excluded_track_ids: [],
 };
+if (resumeQueueFixture) {
+  const rows = fixtures.playlistDetail.tracks;
+  rows.push({ ...rows[0] }, { ...rows[1], added_at: null }, {
+    id: "missing", name: "Unavailable song", duration_ms: 0, unavailable: true,
+  });
+  fixtures.playlists[0].tracks_total = rows.length;
+}
 fixtures.sharedTrack = {
   ...makeTracks(1)[0], id: "3TxKtkCNR1yQARsvHxvNnP", uri: "spotify:track:3TxKtkCNR1yQARsvHxvNnP",
   name: "Shared Song", artist_names: ["Shared Artist"],
@@ -244,7 +252,7 @@ function detailFor(id) {
   if (id === "p1") return fixtures.playlistDetail;
   return {
     id, name: playlistNames.get(id) || id, owner_id: "eduard", snapshot_id: `snap-${id}`,
-    tracks: playlistTracks.get(id) || [], rows_complete: true,
+    tracks: playlistTracks.get(id) || [], rows_complete: !resumeQueueFixture || id !== "p2", membership_fresh: true,
     excluded_track_ids: playlistExclusions.get(id) ?? [],
   };
 }
@@ -298,6 +306,107 @@ const playback = {
 
 let queueRevision = 1, orderRevision = 1, emittedQueueRevision = 0, emittedOrderRevision = 0;
 let queueIdentity = "", heldOrder = [], playlistInstall = null, shuffleBag = [];
+let activePlaylistRun = "", activePlaylistRanks = [], detourContext = "", shuffleSerial = 0;
+const savedPlaylistRuns = new Map();
+const runKey = (context) => `${playback.username}\0${context}`;
+const occurrenceKey = (uri, addedAt) => JSON.stringify([uri, addedAt ?? null]);
+const trackOccurrence = (track) => occurrenceKey(track.uri, track.added_at);
+
+function parkPlaylistRun() {
+  if (!activePlaylistRun) return;
+  const context = activePlaylistRun;
+  const ranks = activePlaylistRanks;
+  activePlaylistRun = "";
+  activePlaylistRanks = [];
+  if (!playback.shuffle) return;
+  const key = runKey(context);
+  savedPlaylistRuns.delete(key);
+  savedPlaylistRuns.set(key, {
+    queue: playback.queue.slice(), ranks: ranks.slice(), index: playback.current_index, repeat: playback.repeat,
+    position: playback.position_ms, bag: shuffleBag.slice(),
+  });
+  if (savedPlaylistRuns.size > 10) savedPlaylistRuns.delete(savedPlaylistRuns.keys().next().value);
+}
+
+function playlistQueueStatus(playlistId) {
+  if (playback.output_device_id || !playback.username) return "none";
+  const context = `playlist:${playlistId}`;
+  if (activePlaylistRun === context) return "active";
+  if (savedPlaylistRuns.has(runKey(context))) return "saved";
+  return detourContext === context ? "detour" : "none";
+}
+
+function installQueue(rows, index, startPaused = false, forceShuffle = false) {
+  parkPlaylistRun();
+  if (forceShuffle) {
+    shuffleSerial++;
+    playback.shuffle = true;
+  }
+  playlistInstall = null;
+  detourContext = "";
+  playback.queue = rows;
+  queueIdentity = null;
+  setCurrent(index);
+  playback.playing = !startPaused;
+  playback.preview = false;
+  redrawShuffleBag();
+}
+
+function resumePlaylistQueue({ playlistId, members }) {
+  if (playlistQueueStatus(playlistId) !== "saved") throw new Error("No saved playlist queue to resume here.");
+  const context = `playlist:${playlistId}`, key = runKey(context), saved = savedPlaylistRuns.get(key);
+  const counts = members && new Map();
+  if (counts) {
+    for (const [uri, addedAt] of members) {
+      const occurrence = occurrenceKey(uri, addedAt);
+      counts.set(occurrence, (counts.get(occurrence) ?? 0) + 1);
+    }
+  }
+  const rows = [], ranks = [], indices = [];
+  for (const [i, track] of saved.queue.entries()) {
+    const rank = saved.ranks?.[i] ?? null;
+    if (counts && rank !== null) {
+      const occurrence = trackOccurrence(track), total = counts.get(occurrence) ?? 0;
+      if (rank >= total) continue;
+    }
+    if (track.unavailable || (playlistExclusions.get(playlistId) ?? []).includes(track.id)) continue;
+    indices[i] = rows.length;
+    rows.push(track);
+    ranks.push(rank);
+  }
+  const bag = saved.bag.map((i) => indices[i]).filter((i) => i !== undefined);
+  const retained = indices[saved.index] !== undefined;
+  const index = indices[saved.index] ?? bag.pop();
+  if (index === undefined) throw new Error("No songs remain in the saved playlist queue.");
+  savedPlaylistRuns.delete(key);
+  installQueue(rows, index);
+  activePlaylistRun = context;
+  activePlaylistRanks = ranks;
+  playback.shuffle = true;
+  playback.repeat = saved.repeat;
+  playback.position_ms = retained ? saved.position : 0;
+  shuffleBag = bag;
+  emitState();
+  return null;
+}
+
+function playOnlyTrack(track, context) {
+  if (playback.output_device_id || !track?.uri?.startsWith("spotify:track:") || track.unavailable) {
+    throw new Error("This song can only be played on this computer.");
+  }
+  installQueue(contextTracks([track], context), 0);
+  detourContext = context;
+  emitState();
+  return null;
+}
+
+function jumpPlaylistRow(index) {
+  setCurrent(index);
+  shuffleBag = shuffleBag.filter((i) => i !== index);
+  playback.playing = true;
+  playback.preview = false;
+  emitState(true);
+}
 
 function queueRowEligible(index) {
   const track = playback.queue[index];
@@ -314,7 +423,7 @@ function redrawShuffleBag() {
     if (i !== playback.current_index && queueRowEligible(i)) shuffleBag.push(i);
   }
   for (let i = shuffleBag.length - 1; i > 0; i--) {
-    const j = (i * 7 + 3) % (i + 1);
+    const j = (i * 7 + 3 + shuffleSerial) % (i + 1);
     [shuffleBag[i], shuffleBag[j]] = [shuffleBag[j], shuffleBag[i]];
   }
 }
@@ -374,28 +483,63 @@ function emitState(rowsRetained = false) {
   emit("state", state);
 }
 
-function playPlaylistRow({ selection, index, context }, installRows) {
-  if (selection.reuse) {
-    if (!playlistInstall || playlistInstall.receipt.install !== selection.reuse.install ||
-        selection.reuse.revision !== queueRevision || playlistInstall.rows !== playback.queue ||
-        playlistInstall.context !== context || playlistInstall.username !== playback.username ||
-        playlistInstall.output !== playback.output_device_id) return null;
-  } else {
-    playback.queue = installRows(selection.rows, context);
-    queueIdentity = null;
+function playPlaylistRow({ selection, index, context, automaticStart, forceShuffle, occurrences }, installRows) {
+  const reused = !!selection.reuse;
+  if (reused && !playback.output_device_id && automaticStart) return null;
+  if (reused && (!playlistInstall || playlistInstall.receipt.install !== selection.reuse.install ||
+      selection.reuse.revision !== queueRevision || playlistInstall.rows !== playback.queue ||
+      playlistInstall.context !== context || playlistInstall.username !== playback.username ||
+      playlistInstall.output !== playback.output_device_id)) return null;
+  const rows = reused ? playback.queue : selection.rows;
+  if (!rows[index]) throw new Error("queue index is out of range");
+
+  if (activePlaylistRun === context && !automaticStart && !forceShuffle) {
+    const identity = trackOccurrence(rows[index]);
+    let rank = Array.isArray(occurrences) ? occurrences[index] : 0;
+    if (!Array.isArray(occurrences)) {
+      for (let i = 0; i < index; i++) if (trackOccurrence(rows[i]) === identity) rank++;
+    }
+    const at = reused ? index : playback.queue.findIndex((track, i) =>
+      trackOccurrence(track) === identity && (activePlaylistRanks[i] === rank));
+    if (at >= 0) jumpPlaylistRow(at);
+    else playOnlyTrack(rows[index], context);
+    return { receipt: reused ? playlistInstall.receipt : null, queue_revision: queueRevision };
   }
-  if (!playback.queue[index]) throw new Error("queue index is out of range");
-  setCurrent(index);
-  redrawShuffleBag();
-  playback.playing = true;
-  playback.preview = false;
-  emitState(!!selection.reuse);
-  if (!selection.reuse) {
-    playlistInstall = {
-      rows: playback.queue, context, username: playback.username, output: playback.output_device_id,
-      receipt: { install: crypto.randomUUID(), revision: queueRevision },
-    };
+
+  const willTrackRun = !playback.output_device_id && context.startsWith("playlist:");
+  const nextRows = reused ? rows : installRows(rows, context);
+  const eligible = automaticStart ? nextRows.findIndex((row, i) => i >= index && !row.unavailable &&
+    !(playlistExclusions.get(context.slice(9)) ?? []).includes(row.id)) : index;
+  if (eligible < 0) throw new Error("No playable songs in this playlist.");
+  if (reused) {
+    setCurrent(eligible);
+    playback.playing = true;
+    playback.preview = false;
+    redrawShuffleBag();
+    emitState(true);
+    return { receipt: playlistInstall.receipt, queue_revision: queueRevision };
   }
+  installQueue(nextRows, eligible, false, forceShuffle);
+  if (willTrackRun) {
+    activePlaylistRun = context;
+    if (Array.isArray(occurrences) && occurrences.length === nextRows.length) {
+      activePlaylistRanks = occurrences.slice();
+    } else {
+      const counts = new Map();
+      activePlaylistRanks = nextRows.map((track) => {
+        const key = trackOccurrence(track);
+        const r = counts.get(key) ?? 0;
+        counts.set(key, r + 1);
+        return r;
+      });
+    }
+    savedPlaylistRuns.delete(runKey(context));
+  }
+  emitState();
+  playlistInstall = {
+    rows: playback.queue, context, username: playback.username, output: playback.output_device_id,
+    receipt: { install: crypto.randomUUID(), revision: queueRevision },
+  };
   return { receipt: playlistInstall.receipt, queue_revision: queueRevision };
 }
 
@@ -505,6 +649,7 @@ const mock = {
         if (args.deviceId && (!device || device.is_restricted || !personalStatus.devices_authorized)) {
           throw new Error("Spotify device is unavailable or unauthorized");
         }
+        if (device && !playback.output_device_id) parkPlaylistRun();
         playlistInstall = null;
         Object.assign(playback, { output_device_id: device?.id ?? "", output_device_name: device?.name ?? "", playback_speed: 1, audible_playback_speed: 1 });
         if (!device) playback.playing = false;
@@ -670,7 +815,25 @@ const mock = {
       }
       case "play": playback.playing = true; playback.preview = false; emitState(); return null;
       case "pause": playback.playing = false; emitState(); return null;
-      case "next": case "play_next": setCurrent(playback.current_index + 1); playback.playing = true; emitState(); return null;
+      case "next": case "play_next": {
+        if (activePlaylistRun || detourContext) {
+          const at = upcomingIndices()[0];
+          if (at !== undefined) jumpPlaylistRow(at);
+          else {
+            if (activePlaylistRun) {
+              savedPlaylistRuns.delete(runKey(activePlaylistRun));
+              activePlaylistRun = "";
+            }
+            playback.playing = false;
+            emitState();
+          }
+        } else {
+          setCurrent(playback.current_index + 1);
+          playback.playing = true;
+          emitState();
+        }
+        return null;
+      }
       case "previous": case "play_previous": setCurrent(playback.current_index - 1); playback.playing = true; emitState(); return null;
       case "seek": case "set_position": playback.position_ms = Number(args.positionMs ?? args.position_ms ?? 0); emitState(); return null;
       case "set_volume": playback.volume = Math.max(0, Math.min(100, Number(args.percent ?? args.volume ?? 0))); emitState(); return null;
@@ -678,23 +841,26 @@ const mock = {
       case "set_repeat": playback.repeat = args.mode ?? args.repeat ?? "off"; emitState(); return null;
       case "set_playback_speed": playback[isEpisode(playback.current_uri) ? "episode_speed" : "track_speed"] = Number(args.speed ?? 1); applyKindSpeed(); emitState(); return null;
       case "play_playlist_row": return playPlaylistRow(args, (rows, ctx) => contextTracks(rows.map(trackFromQueueItem), ctx));
+      case "playlist_queue_status": return playlistQueueStatus(args.playlistId);
+      case "resume_playlist_queue": return resumePlaylistQueue(args);
+      case "play_only_track": return playOnlyTrack(args.track, args.context);
       case "play_queue": {
         const input = args.queue ?? args.tracks ?? args.uris;
-        if (Array.isArray(input)) playback.queue = contextTracks(input.map(trackFromQueueItem), args.context ?? "");
-        setCurrent(Number(args.index ?? args.startIndex ?? 0));
-        playback.playing = !(args.startPaused ?? args.start_paused);
-        playback.preview = false;
-        redrawShuffleBag();
+        const rows = Array.isArray(input) ? contextTracks(input.map(trackFromQueueItem), args.context ?? "") : playback.queue;
+        installQueue(rows, Number(args.index ?? args.startIndex ?? 0), args.startPaused ?? args.start_paused);
         emitState(); return null;
       }
       case "play_queue_index": setCurrent(Number(args.index ?? args.queueIndex ?? 0)); playback.playing = true; emitState(); return null;
       case "add_to_queue": case "add_queue": case "add_queue_item":
         playback.queue.push(...contextTracks([trackFromQueueItem(args.uri ?? args.trackUri ?? args.track)], args.context ?? ""));
+        if (activePlaylistRun) activePlaylistRanks.push(null);
+        else detourContext = "";
         spliceIntoShuffleBag(playback.queue.length - 1); emitState(); return null;
       case "remove_queue": {
         const at = args.index != null ? Number(args.index) : playback.queue.findIndex((t) => t.uri === (args.uri ?? args.trackUri));
         if (at >= 0 && at < playback.queue.length) {
           playback.queue.splice(at, 1);
+          if (activePlaylistRun) activePlaylistRanks.splice(at, 1);
           if (at < playback.current_index) playback.current_index -= 1;
           else if (at === playback.current_index) setCurrent(Math.min(at, playback.queue.length - 1), false);
           redrawShuffleBag();
@@ -706,6 +872,7 @@ const mock = {
         const from = Number(args.from ?? args.fromIndex), to = Number(args.to ?? args.toIndex);
         if (playback.queue[from] && to >= 0 && to < playback.queue.length && from !== to) {
           playback.queue.splice(to, 0, playback.queue.splice(from, 1)[0]);
+          if (activePlaylistRun) activePlaylistRanks.splice(to, 0, activePlaylistRanks.splice(from, 1)[0]);
           const cur = playback.current_index;
           if (cur === from) playback.current_index = to;
           else if (from < cur && to >= cur) playback.current_index = cur - 1;
@@ -714,11 +881,13 @@ const mock = {
         }
         emitState(); return null;
       }
-      case "clear_queue": playback.queue = []; setCurrent(0); emitState(); return null;
+      case "clear_queue": installQueue([], 0, true); emitState(); return null;
       case "login": case "start_auth":
         Object.assign(playback, { auth_state: "ready", username: "eduard" });
         emit("session", { auth_state: "ready", username: "eduard", error: "" }); emitState(); return null;
       case "logout": case "sign_out":
+        parkPlaylistRun();
+        detourContext = "";
         playlistInstall = null;
         Object.assign(playback, { auth_state: "logged_out", username: "", playing: false });
         emit("session", { auth_state: "logged_out", username: "", error: "" }); emitState(); return null;
@@ -815,6 +984,7 @@ if (new URLSearchParams(location.search).has("real")) {
   realMode = await createRealMode({
     playback, settings, mock, state, emit, emitState, setCurrent, clone,
     redrawShuffleBag, playPlaylistRow, spliceIntoShuffleBag, upcomingIndices,
+    installQueue,
     shuffleBag: { get: () => shuffleBag, set: (indices) => { shuffleBag = indices; } },
     snapshot,
   });

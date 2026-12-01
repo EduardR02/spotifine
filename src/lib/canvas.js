@@ -23,6 +23,11 @@ const realClock = {
   unwait: (id) => clearTimeout(id),
 };
 
+function sameCover(a, b) {
+  return a === b || (Boolean(a) && Boolean(b) && typeof a === "object" && typeof b === "object"
+    && a.src === b.src && a.id === b.id && a.name === b.name);
+}
+
 /**
  * Owns the panel's Canvas/cover state for the playing record and gapless preload.
  * Holds the previous picture and ambient haze across a bounded Canvas decision so
@@ -34,6 +39,7 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
   let cover = null;
   let allowed = false;
   let visible = false;
+  let canLookup = true;
   let generation = 0;
   let started = false;
   let since = 0;
@@ -51,7 +57,7 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
     if (!visible || haze === "hold") return;
     const swap = Boolean(url && ready);
     const loop = swap && !preferCover ? url : "";
-    if (loop !== shown.loop || cover !== shown.cover || swap !== shown.swap) {
+    if (loop !== shown.loop || !sameCover(cover, shown.cover) || swap !== shown.swap) {
       shown = { loop, cover, swap };
     }
   }
@@ -116,7 +122,7 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
     lookups.lookup(key).then(answer, () => answer(""));
   }
   function prepare(next) {
-    const wanted = allowed && visible && next !== key ? next : "";
+    const wanted = allowed && visible && canLookup && next !== key ? next : "";
     if (wanted === ahead) return;
     ahead = wanted;
     const ticket = ++aheadTicket;
@@ -130,15 +136,16 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
     }, () => {});
   }
 
-  function update({ key: nextKey, cover: nextCover = null, enabled, visible: seen, ahead: next = "" }) {
+  function update({ key: nextKey, cover: nextCover = null, enabled, visible: seen, ahead: next = "", ready: lookupReady = true }) {
     if (disposed) return;
-    cover = nextCover;
+    if (!sameCover(cover, nextCover)) cover = nextCover;
     if (nextKey !== key || enabled !== allowed) {
       key = nextKey;
       allowed = enabled;
       begin();
     }
     visible = seen;
+    canLookup = Boolean(lookupReady);
     if (!visible && started && !ready) {
       generation++;
       stop();
@@ -146,7 +153,14 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
       url = "";
       haze = allowed && key ? "hold" : "cover";
     }
-    if (haze === "hold" && !started && visible) start();
+    if (visible && allowed && key && !started) {
+      if (canLookup) {
+        start();
+      } else if (haze === "hold" && !timer) {
+        since = clock.now();
+        until(LOOKUP_WAIT_MS);
+      }
+    }
     prepare(next);
     publish();
   }

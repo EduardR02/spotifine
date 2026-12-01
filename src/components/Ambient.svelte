@@ -128,11 +128,27 @@
     entry.el.children[2].hidden = true;
   }
 
-  function frostFor(geo) {
+  let frostTokenCache = null;
+
+  function frostTokens() {
+    const reduced = transparency.reduced;
+    if (frostTokenCache && frostTokenCache.reduced === reduced) return frostTokenCache;
     const root = getComputedStyle(document.documentElement);
-    const frost = parseFrost(root.getPropertyValue("--frost-plane"), geo.px);
-    if (frost) frost.edge = parseEdge(root.getPropertyValue("--frost-edge"), root.getPropertyValue("--tint-pane"));
-    return frost;
+    const plane = parseFrost(root.getPropertyValue("--frost-plane"), 1);
+    const edge = plane ? parseEdge(root.getPropertyValue("--frost-edge"), root.getPropertyValue("--tint-pane")) : null;
+    frostTokenCache = { reduced, plane, edge };
+    return frostTokenCache;
+  }
+
+  function frostFor(geo) {
+    const { plane, edge } = frostTokens();
+    if (!plane) return null;
+    return {
+      sigma: plane.sigma / geo.px,
+      saturate: plane.saturate,
+      brightness: plane.brightness,
+      edge,
+    };
   }
 
   // Three stacked compositor layers: active, fading-in, and one spare for overlapping transitions.
@@ -358,9 +374,10 @@
   let still = $state.raw(null);
   let failedCover = $state.raw(null);
   const hasCurrent = $derived(Boolean(current));
+  const video = $derived(haze.video && haze.video.currentSrc !== unreadable ? haze.video : null);
 
   $effect(() => {
-    if (!enabled || !frame.visible || !hasCurrent) return;
+    if (!enabled || !frame.visible || !hasCurrent || video || haze.awaiting) return;
     const epoch = session.accountEpoch;
     const url = coverUrl;
     if (!url) return;
@@ -403,7 +420,6 @@
     }
   });
 
-  const video = $derived(haze.video && haze.video.currentSrc !== unreadable ? haze.video : null);
   const foreign = $derived(ui.immersive && !video && !haze.awaiting);
   let lastLight = null;
   function measured(light) {

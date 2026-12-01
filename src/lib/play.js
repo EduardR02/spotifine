@@ -1,4 +1,4 @@
-import { api, promotePlaylist } from "./state.svelte.js";
+import { api, PlaylistRowQueue, promotePlaylist, sessionEpoch } from "./state.svelte.js";
 
 /** Play a record directly from a grid card (browse then queue). */
 export async function playAlbumById(id) {
@@ -16,10 +16,13 @@ export async function playLikedSongs() {
 }
 
 export async function playPlaylistById(id) {
+  const epoch = sessionEpoch();
   const playlist = await api.browsePlaylist(id);
+  if (epoch !== sessionEpoch()) return;
   const tracks = playlist?.tracks ?? [];
   if (!tracks.length) throw new Error("This playlist has no playable songs.");
-  await api.playQueue(tracks, 0, `playlist:${id}`, { automaticStart: true });
+  const played = await new PlaylistRowQueue(tracks, `playlist:${id}`).play(0, { automaticStart: true });
+  if (!played || epoch !== sessionEpoch()) return;
   promotePlaylist(id, { played: true });
   api.touchPlaylist(id).catch(() => {});
 }

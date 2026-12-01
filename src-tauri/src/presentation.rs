@@ -316,6 +316,7 @@ pub(crate) mod tests {
         "check_for_update", "relaunch_app", "play", "set_window_visible", "pause", "next", "previous", "seek",
         "set_volume", "set_shuffle", "set_repeat", "set_playback_speed", "play_queue",
         "play_playlist_row",
+        "playlist_queue_status", "resume_playlist_queue", "play_only_track",
         "preview_track_edit", "restore_preview", "play_queue_index", "add_queue", "add_queue_batch",
         "remove_queue", "move_queue", "get_history", "get_track_waveform", "cancel_track_waveform",
         "get_track_edit", "save_track_edit", "delete_track_edit", "set_playlist_track_edit_enabled",

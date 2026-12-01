@@ -318,6 +318,78 @@ test("playlist row receipts reuse only the acknowledged projection, with exact d
   });
 });
 
+test("fresh playlist Shuffle bypasses reuse and a receiptless jump still succeeds", async () => {
+  await withDeferredCommands(async (pending) => {
+    const rows = [row("first"), row("second")];
+    const context = "playlist:p", queue = new state.PlaylistRowQueue(rows, context);
+    const started = queue.play(0);
+    pending[0].resolve({ receipt: { install: "initial", revision: 9 }, queue_revision: 9 });
+    await started;
+    state.applyPlayback({ queue: rows, queue_revision: 9 });
+    expect(queue.installed).toBe(true);
+
+    const shuffled = queue.play(0, { automaticStart: true, forceShuffle: true });
+    expect(pending[1].args).toEqual({ selection: { rows }, index: 0, context, automaticStart: true, forceShuffle: true });
+    pending[1].resolve({ receipt: { install: "shuffled", revision: 10 }, queue_revision: 10 });
+    await shuffled;
+
+    const changedProjection = new state.PlaylistRowQueue([rows[1], rows[0]], context);
+    const jump = changedProjection.play(0);
+    pending[2].resolve({ receipt: null, queue_revision: 10 });
+    expect(await jump).toBe(true);
+    state.applyPlayback({ queue: rows, queue_revision: 10 });
+    expect(changedProjection.installed).toBe(false);
+
+    const anotherJump = changedProjection.play(1);
+    expect(pending[3].args).toEqual({ selection: { rows: [rows[1], rows[0]] }, index: 1, context });
+    pending[3].resolve({ receipt: null, queue_revision: 10 });
+    await anotherJump;
+  });
+});
+
+test("resuming a playlist cancels a stale lazy tail and does not roll back authoritative playback", async () => {
+  await withDeferredCommands(async (pending) => {
+    const { tracks } = await installCatalogue(pending, "interrupted", 4, false, 12);
+    state.applyPlayback({ output_device_id: "", current_index: 11, current_uri: tracks[11].uri });
+    const backfill = state.maybeBackfillLazyQueue();
+    expect(pending[1].command).toBe("browse_artist_catalogue");
+    const olderPlay = state.api.play().catch((error) => error);
+    const members = [[tracks[0].uri, null], [tracks[0].uri, null]];
+    const resume = state.api.resumePlaylistQueue("saved", members).catch((error) => error);
+    expect(pending[3]).toMatchObject({ command: "resume_playlist_queue", args: { playlistId: "saved", members } });
+
+    pending[2].reject(new Error("superseded play"));
+    await olderPlay;
+    expect(state.playback.playing).toBe(true);
+    pending[1].resolve({ releases: [{ tracks: [row("old tail")] }], next_offset: null });
+    await backfill;
+    expect(countCmd(pending, "add_queue_batch")).toBe(0);
+
+    state.applyPlayback({ playing: false });
+    pending[3].reject(new Error("resume failed"));
+    expect((await resume).message).toBe("resume failed");
+    expect(state.playback.playing).toBe(false);
+  });
+});
+
+test("playlist membership verification applies before detail arrives and does not qualify a different snapshot", async () => {
+  await withDeferredCommands(async (pending) => {
+    state.navigate("playlist", "verified");
+    state.loadDetail();
+    mock.emit("playlist_membership_verified", { id: "verified", snapshot_id: "old" });
+    pending[0].resolve({ id: "verified", snapshot_id: "new", tracks: [], rows_complete: true, membership_fresh: false });
+    await settle();
+    expect(state.detail.playlist.membership_fresh).toBe(false);
+
+    state.navigate("playlist", "early");
+    state.loadDetail();
+    mock.emit("playlist_membership_verified", { id: "early", snapshot_id: "matched" });
+    pending[1].resolve({ id: "early", snapshot_id: "matched", tracks: [], rows_complete: true, membership_fresh: false });
+    await settle();
+    expect(state.detail.playlist.membership_fresh).toBe(true);
+  });
+});
+
 test("stale playlist row replies cannot resend across another choice, an edit, or an account transition", async () => {
   await withDeferredCommands(async (pending) => {
     const list = new state.PlaylistRowQueue([row("one"), row("two")], "playlist:p");

@@ -37,8 +37,6 @@
 
   $effect(() => observeStuck(blockSentinel, (stuck) => (blockStuck = stuck)));
 
-  const entryKey = (entry, index) => JSON.stringify([entry.started_at, entry.track_id ?? entry.track.uri, entry.context, index]);
-
   function touchPage(pageIndex) {
     const entries = pages.get(pageIndex);
     if (!entries) return;
@@ -77,7 +75,7 @@
     pagesVersion;
     if (focusedKey === null) return -1;
     for (const [page, entries] of pages) {
-      const offset = entries.findIndex((entry, off) => entryKey(entry, page * PAGE + off) === focusedKey);
+      const offset = entries.findIndex((entry) => entry.key === focusedKey);
       if (offset >= 0) return page * PAGE + offset;
     }
     return -1;
@@ -100,15 +98,32 @@
   const timeFormatter = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
   const countFormatter = new Intl.NumberFormat();
 
-  const startOfDay = (ts) => { const d = new Date(ts); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
-  const sameDay = (a, b) => startOfDay(a) === startOfDay(b);
-  function dayLabel(ts) {
-    const rel = localDayRelation(ts);
-    if (rel) return rel;
-    const d = new Date(ts);
-    return d.getFullYear() === new Date().getFullYear() ? dayFormatter.format(d) : yearDayFormatter.format(d);
+  function prepareEntry(entry, index, now, nowYear) {
+    const date = new Date(entry.started_at);
+    const dayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+    const rel = localDayRelation(entry.started_at, now);
+    const dayLabel = rel || (date.getFullYear() === nowYear ? dayFormatter.format(date) : yearDayFormatter.format(date));
+    const dur = entry.track.duration_ms || 0;
+    const heardPct = entry.completed
+      ? 100
+      : (dur > 0 ? Math.min(100, Math.max(2, Math.round((entry.ms_played / dur) * 100))) : 0);
+    const heardTime = formatTime(entry.ms_played);
+    const heardTitle = entry.completed
+      ? `Played in full — ${formatTime(entry.track.duration_ms)}`
+      : `Skipped — ${heardTime} of ${formatTime(entry.track.duration_ms)} heard`;
+    return {
+      ...entry,
+      key: JSON.stringify([entry.started_at, entry.track_id ?? entry.track.uri, entry.context, index]),
+      dayStart,
+      iso: date.toISOString(),
+      dayLabel,
+      clock: timeFormatter.format(date),
+      artists: (entry.track.artist_names ?? []).join(", "),
+      heardPct,
+      heardTitle,
+      heardTime,
+    };
   }
-  const clock = (ts) => timeFormatter.format(new Date(ts));
 
   const KINDS = { playlist: "Playlist", album: "Album", artist: "Artist", radio: "Radio", show: "Podcast" };
   const playlistById = $derived(new Map(library.map((entry) => [entry.id, entry])));
@@ -127,15 +142,6 @@
     }
     return KINDS[kind] || "Queue";
   }
-
-  function heardPct(entry) {
-    if (entry.completed) return 100;
-    const dur = entry.track.duration_ms || 0;
-    return dur > 0 ? Math.min(100, Math.max(2, Math.round((entry.ms_played / dur) * 100))) : 0;
-  }
-  const heardTitle = (entry) => entry.completed
-    ? `Played in full — ${formatTime(entry.track.duration_ms)}`
-    : `Skipped — ${formatTime(entry.ms_played)} of ${formatTime(entry.track.duration_ms)} heard`;
 
   function entryAt(index) {
     pagesVersion;
@@ -159,7 +165,7 @@
     renderedIndices.map((index) => {
       const entry = entryAt(index);
       const previous = entryAt(index - 1);
-      const opensDay = grouped && !!entry && (index === 0 || (!!previous && !sameDay(previous.started_at, entry.started_at)));
+      const opensDay = grouped && !!entry && (index === 0 || (!!previous && previous.dayStart !== entry.dayStart));
       return {
         index, entry, opensDay, headsList: index === 0,
         repeat: grouped && !opensDay && !!entry && !!previous && previous.track.uri === entry.track.uri,
@@ -170,7 +176,7 @@
   const headDay = $derived.by(() => {
     if (!grouped || !total) return "";
     const entry = entryAt(Math.min(topRow, total - 1));
-    return entry ? dayLabel(entry.started_at) : "";
+    return entry ? entry.dayLabel : "";
   });
 
   async function fetchPage(index, mine) {
@@ -183,8 +189,12 @@
       if (changed) { generation += 1; focusedKey = null; inflight.clear(); pages.clear(); }
       total = page.total;
       recorded = page.recorded;
+      const base = index * PAGE;
+      const now = Date.now();
+      const nowYear = new Date(now).getFullYear();
+      const prepared = page.entries.map((entry, off) => prepareEntry(entry, base + off, now, nowYear));
       pages.delete(index);
-      pages.set(index, page.entries);
+      pages.set(index, prepared);
       evictOldPages();
       pagesVersion += 1;
       loaded = true;
@@ -362,16 +372,16 @@
         {#if !loaded}
           {#each Array.from({ length: 12 }) as _, i (i)}{@render placeholder(i)}{/each}
         {:else}
-          {#each visible as row (row.entry ? entryKey(row.entry, row.index) : `pending:${row.index}`)}
+          {#each visible as row (row.entry ? row.entry.key : `pending:${row.index}`)}
             <div style="position: absolute; left: 0; right: 0" style:top="{row.index * ROW_H}px">
               {#if !row.entry}
                 {@render placeholder(row.index)}
               {:else}
-                <div class="hi-row" data-history-key={entryKey(row.entry, row.index)} class:opens-day={row.opensDay} class:heads-list={row.headsList} class:repeat={row.repeat}>
+                <div class="hi-row" data-history-key={row.entry.key} class:opens-day={row.opensDay} class:heads-list={row.headsList} class:repeat={row.repeat}>
                   <button class="hi-main" title={`Play ${row.entry.track.name}`} onclick={() => replay(row.entry)}>
-                    <time class="hi-when" datetime={new Date(row.entry.started_at).toISOString()}>
-                      {#if row.opensDay || !grouped}<span class="hi-day">{dayLabel(row.entry.started_at)}</span>{/if}
-                      <span class="hi-clock tnum">{clock(row.entry.started_at)}</span>
+                    <time class="hi-when" datetime={row.entry.iso}>
+                      {#if row.opensDay || !grouped}<span class="hi-day">{row.entry.dayLabel}</span>{/if}
+                      <span class="hi-clock tnum">{row.entry.clock}</span>
                     </time>
                     <span class="hi-art">
                       <Cover src={row.entry.track.cover_url} id={row.entry.track.album_id || row.entry.track.uri} name={row.entry.track.name} size={36} />
@@ -379,14 +389,14 @@
                     </span>
                     <span class="hi-copy">
                       <strong>{row.entry.track.name}</strong>
-                      <span>{(row.entry.track.artist_names ?? []).join(", ")}</span>
+                      <span>{row.entry.artists}</span>
                     </span>
                     {#if colSource}<span class="hi-source">{sourceLabel(row.entry.context)}</span>{/if}
                     {#if colPlayed}
-                      <span class="hi-played" title={heardTitle(row.entry)}>
+                      <span class="hi-played" title={row.entry.heardTitle}>
                         <span class="sr-only">{row.entry.completed ? "Played in full, " : "Partial play, "}</span>
-                        <span class="hi-rail" aria-hidden="true"><i style:width="{heardPct(row.entry)}%"></i></span>
-                        <span class="hi-heard tnum">{formatTime(row.entry.ms_played)}</span>
+                        <span class="hi-rail" aria-hidden="true"><i style:width="{row.entry.heardPct}%"></i></span>
+                        <span class="hi-heard tnum">{row.entry.heardTime}</span>
                       </span>
                     {/if}
                   </button>

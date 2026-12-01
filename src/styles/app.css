@@ -158,7 +158,6 @@ body {
   color: var(--fg);
   font-feature-settings: "kern" 1;
   font-variant-numeric: proportional-nums;
-  text-rendering: optimizeLegibility;
   user-select: none;
   cursor: default;
 }

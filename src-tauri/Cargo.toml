@@ -1,6 +1,6 @@
 [package]
 name = "spotifine"
-version = "0.2.13"
+version = "0.2.14"
 description = "Spotifine, Spotify without the bloat"
 authors = ["you"]
 edition = "2021"
@@ -35,7 +35,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 parking_lot = "0.12"
 tokio = { version = "1", features = ["sync", "time", "macros", "rt", "rt-multi-thread", "net", "io-util"] }
-reqwest = { version = "0.12", default-features = false, features = ["native-tls", "system-proxy", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "native-tls-alpn", "http2", "system-proxy", "json"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 sha1 = "0.10"
 souvlaki = "0.8"
@@ -51,7 +51,7 @@ renderer-engine = { path = "../engine" }
 
 [target.'cfg(windows)'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
-windows = { version = "0.44", features = ["Foundation", "Media", "Win32_Foundation", "Win32_System_WinRT"] }
+windows = { version = "0.44", features = ["Foundation", "Media", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT"] }
 auto-launch = "=0.5.0"
 
 [target.'cfg(not(windows))'.dependencies]

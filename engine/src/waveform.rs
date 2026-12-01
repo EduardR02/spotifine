@@ -4,7 +4,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use librespot_audio::{AudioDecrypt, AudioFile, KeySource, StreamLoaderController};
 use librespot_core::{FileId, Session, SpotifyId, SpotifyUri, cache::Cache};
@@ -13,11 +13,10 @@ use crate::atomic::replace_file_atomically;
 use crate::types::TrackWaveform;
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer, Signal};
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::{SeekMode, SeekTo};
 use symphonia::core::io::MediaSource;
 use symphonia::core::probe::Hint;
 use librespot_playback::decoder::SymphoniaDecoder;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OnceCell, Semaphore, mpsc};
 
 const SAMPLE_RATE: u64 = 44_100;
 const CHANNELS: usize = 2;
@@ -193,9 +192,13 @@ impl DiskCacheIndex {
         {
             let entry =
                 entry.map_err(|error| format!("could not read waveform cache entry: {error}"))?;
-            let metadata = entry
-                .metadata()
-                .map_err(|error| format!("could not inspect waveform cache entry: {error}"))?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(format!("could not inspect waveform cache entry: {error}"));
+                }
+            };
             if !metadata.is_file() {
                 continue;
             }
@@ -300,7 +303,7 @@ pub struct WaveformService {
     worker: Arc<Semaphore>,
     outcomes: mpsc::UnboundedSender<WorkerOutcome>,
     responses: Arc<Mutex<ResponseCache>>,
-    disk_cache: Arc<Mutex<DiskCacheIndex>>,
+    disk_cache: Arc<OnceCell<Arc<Mutex<DiskCacheIndex>>>>,
     jobs: JobBook,
 }
 
@@ -312,8 +315,6 @@ impl WaveformService {
         let cache_directory = state_directory.join("waveforms").join("v1");
         fs::create_dir_all(&cache_directory)
             .map_err(|error| format!("could not create waveform cache: {error}"))?;
-        remove_temporary_files(&cache_directory);
-        let disk_cache = DiskCacheIndex::scan_and_prune(&cache_directory, MAX_CACHE_BYTES)?;
         let (outcomes, receiver) = mpsc::unbounded_channel();
         Ok((
             Self {
@@ -322,11 +323,23 @@ impl WaveformService {
                 worker: Arc::new(Semaphore::new(1)),
                 outcomes,
                 responses: Arc::new(Mutex::new(ResponseCache::default())),
-                disk_cache: Arc::new(Mutex::new(disk_cache)),
+                disk_cache: Arc::new(OnceCell::new()),
                 jobs: JobBook::default(),
             },
             receiver,
         ))
+    }
+
+    /// Scans and prunes the waveform disk cache on a background blocking worker
+    /// so cold-start authentication never waits on directory traversal.
+    pub fn warm_disk_cache(&self) {
+        let cell = Arc::clone(&self.disk_cache);
+        let dir = self.cache_directory.clone();
+        tokio::spawn(async move {
+            if let Err(error) = ensure_disk_cache(&cell, &dir).await {
+                log::warn!("could not scan waveform cache: {error}");
+            }
+        });
     }
 
     pub fn request(&mut self, request_id: String, track_id: String, session: Session) {
@@ -378,6 +391,25 @@ impl WaveformService {
     }
 }
 
+async fn ensure_disk_cache(
+    cell: &OnceCell<Arc<Mutex<DiskCacheIndex>>>,
+    cache_directory: &Path,
+) -> Result<Arc<Mutex<DiskCacheIndex>>, String> {
+    let index = cell
+        .get_or_try_init(|| async {
+            let dir = cache_directory.to_path_buf();
+            let scanned = tokio::task::spawn_blocking(move || {
+                remove_temporary_files(&dir);
+                DiskCacheIndex::scan_and_prune(&dir, MAX_CACHE_BYTES)
+            })
+            .await
+            .map_err(|error| format!("waveform cache scanner failed: {error}"))??;
+            Ok::<_, String>(Arc::new(Mutex::new(scanned)))
+        })
+        .await?;
+    Ok(Arc::clone(index))
+}
+
 /// Runs one decode job on a task of its own so a panic inside it becomes an
 /// observable [`WorkerOutcome`] failure instead of silently dropping the only
 /// sender and stranding the job book entry — and every queued request id
@@ -407,7 +439,7 @@ async fn run_job(
     cancellation: Arc<AtomicBool>,
     worker: Arc<Semaphore>,
     responses: Arc<Mutex<ResponseCache>>,
-    disk_cache: Arc<Mutex<DiskCacheIndex>>,
+    disk_cache: Arc<OnceCell<Arc<Mutex<DiskCacheIndex>>>>,
     cache_epoch: u64,
 ) -> Result<TrackWaveform, String> {
     check_cancelled(&cancellation)?;
@@ -435,17 +467,21 @@ async fn run_job(
     let path = cache_directory.join(format!("{file_key}.wfm"));
     let cached_identity = responses.lock().ok().and_then(|c| c.get(file_id, duration_ms));
     let cached_path = path.clone();
-    let lookup_disk_cache = disk_cache.clone();
+    let lookup_disk_cache = disk_cache.get().cloned();
     let hit = tokio::task::spawn_blocking(move || -> Result<Option<Option<ArtifactIdentity>>, String> {
         if cached_identity.is_some_and(|id| id.matches(&cached_path)) {
-            DiskCacheIndex::touch(&lookup_disk_cache, &cached_path);
+            if let Some(ref index) = lookup_disk_cache {
+                DiskCacheIndex::touch(index, &cached_path);
+            }
             return Ok(Some(None));
         }
-        if read_or_invalidate_artifact(&cached_path, duration_ms, Some(&lookup_disk_cache))?.is_none() {
+        if read_or_invalidate_artifact(&cached_path, duration_ms, lookup_disk_cache.as_deref())?.is_none() {
             return Ok(None);
         }
         let identity = ArtifactIdentity::of(&cached_path);
-        DiskCacheIndex::touch(&lookup_disk_cache, &cached_path);
+        if let Some(ref index) = lookup_disk_cache {
+            DiskCacheIndex::touch(index, &cached_path);
+        }
         Ok(Some(identity))
     })
     .await
@@ -465,20 +501,20 @@ async fn run_job(
     let mut kept_key_rejected = false;
     let decoded = loop {
         check_cancelled(&cancellation)?;
-        let encrypted = AudioFile::open(&session, file_id, bytes_per_second, &item.track_id, cache_epoch)
-            .await
-            .map_err(|error| format!("could not open track audio: {error}"))?;
+        let (encrypted, key) = tokio::join!(
+            AudioFile::open(&session, file_id, bytes_per_second, &item.track_id, cache_epoch),
+            librespot_audio::audio_key(
+                &session, &item.track_id, resolved_spotify_id, file_id, cache_epoch,
+            ),
+        );
         check_cancelled(&cancellation)?;
+        let encrypted = encrypted
+            .map_err(|error| format!("could not open track audio: {error}"))?;
         let controller = encrypted
             .get_stream_loader_controller()
             .map_err(|error| format!("could not control track audio stream: {error}"))?;
-        check_cancelled(&cancellation)?;
-        let (key, source) = librespot_audio::audio_key(
-            &session, &item.track_id, resolved_spotify_id, file_id, cache_epoch,
-        )
-        .await
-        .map_err(|failure| format!("could not decrypt track audio: the audio key was {failure}"))?;
-        check_cancelled(&cancellation)?;
+        let (key, source) = key
+            .map_err(|failure| format!("could not decrypt track audio: the audio key was {failure}"))?;
 
         let decoded_cancel = cancellation.clone();
         let decoded = tokio::task::spawn_blocking(move || {
@@ -502,6 +538,10 @@ async fn run_job(
         }
     };
 
+    // Ensure the initial scan/temp-sweep finishes before creating a `.tmp`
+    // artifact and updating the bounded disk index.
+    let disk_index = ensure_disk_cache(&disk_cache, &cache_directory).await?;
+    check_cancelled(&cancellation)?;
     let write_path = path.clone();
     let identity = tokio::task::spawn_blocking(move || {
         write_artifact_atomic(&write_path, duration_ms, &decoded)?;
@@ -509,7 +549,7 @@ async fn run_job(
         let written_size = identity
             .map(|id| id.len)
             .unwrap_or((WAVEFORM_HEADER_LEN + decoded.len()) as u64);
-        DiskCacheIndex::record_write(&disk_cache, write_path, written_size, MAX_CACHE_BYTES)?;
+        DiskCacheIndex::record_write(&disk_index, write_path, written_size, MAX_CACHE_BYTES)?;
         Ok::<_, String>(identity)
     })
     .await
@@ -565,7 +605,7 @@ fn select_file(
         let Some(&file_id) = files.get(&format) else { continue };
         let candidate = (format, file_id, rate);
         fallback.get_or_insert(candidate);
-        if cache.file_path(file_id).is_some_and(|path| path.is_file()) {
+        if crate::cache_index::on_disk(cache, file_id) {
             return Ok(candidate);
         }
     }
@@ -593,17 +633,6 @@ fn decode_audio(
     }
     let (mut probe_result, mut decoder, track_id) = SymphoniaDecoder::probe(source, hint)
         .map_err(|error| format!("could not decode track audio: {error}"))?;
-    probe_result
-        .format
-        .seek(
-            SeekMode::Accurate,
-            SeekTo::Time {
-                time: Duration::ZERO.into(),
-                track_id: None,
-            },
-        )
-        .map_err(|error| format!("could not seek decoded audio: {error}"))?;
-    decoder.reset();
     controller.set_stream_mode();
 
     let mut envelope = Envelope::new(duration_ms)?;

@@ -2,17 +2,26 @@
 //! Routes both shell diagnostics and the in-process `log` facade (librespot, symphonia,
 //! renderer-engine) into one timestamped UTC file, filtering sensitive token targets.
 
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static LOG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+static LOG_TX: OnceLock<SyncSender<LogCommand>> = OnceLock::new();
 static LOGGER_INSTALLED: Once = Once::new();
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 
 const APP_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const LOG_QUEUE_CAPACITY: usize = 1024;
+
+enum LogCommand {
+    SetPath(PathBuf),
+    Line { line: String, urgent: bool },
+    Flush,
+}
 
 struct SpotifineLogger;
 
@@ -47,7 +56,11 @@ impl ::log::Log for SpotifineLogger {
         append(level, &format!("[{}] {}", record.target(), record.args()));
     }
 
-    fn flush(&self) {}
+    fn flush(&self) {
+        if let Some(tx) = LOG_TX.get() {
+            let _ = tx.try_send(LogCommand::Flush);
+        }
+    }
 }
 
 static APP_LOGGER: SpotifineLogger = SpotifineLogger;
@@ -65,8 +78,17 @@ pub fn init(logs_dir: PathBuf) {
             &format!("log rolled at {bytes} bytes -> {}", previous.display()),
         );
     }
-    *log_file = Some(path);
+    *log_file = Some(path.clone());
     drop(log_file);
+
+    let tx = LOG_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<LogCommand>(LOG_QUEUE_CAPACITY);
+        let _ = std::thread::Builder::new()
+            .name("spotifine-log".to_owned())
+            .spawn(move || run_log_writer(rx));
+        tx
+    });
+    let _ = tx.send(LogCommand::SetPath(path));
 
     LOGGER_INSTALLED.call_once(|| {
         if ::log::set_logger(&APP_LOGGER).is_ok() {
@@ -129,12 +151,81 @@ fn rotate_file(path: &Path, max_bytes: u64) -> Option<(u64, PathBuf)> {
     Some((metadata.len(), previous))
 }
 
+fn run_log_writer(rx: Receiver<LogCommand>) {
+    let mut writer: Option<BufWriter<File>> = None;
+    let mut current_path: Option<PathBuf> = None;
+
+    let open_writer = |path: &Path| {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(BufWriter::new)
+    };
+
+    let apply = |cmd: LogCommand,
+                 writer: &mut Option<BufWriter<File>>,
+                 current_path: &mut Option<PathBuf>,
+                 needs_flush: &mut bool| {
+        match cmd {
+            LogCommand::SetPath(path) => {
+                if let Some(file) = writer.as_mut() {
+                    let _ = file.flush();
+                }
+                *writer = open_writer(&path);
+                *current_path = Some(path);
+                *needs_flush = false;
+            }
+            LogCommand::Line { line, urgent } => {
+                if writer.is_none() {
+                    if let Some(path) = current_path.as_deref() {
+                        *writer = open_writer(path);
+                    }
+                }
+                if let Some(file) = writer.as_mut() {
+                    let _ = file.write_all(line.as_bytes());
+                    if urgent {
+                        let _ = file.flush();
+                        *needs_flush = false;
+                    } else {
+                        *needs_flush = true;
+                    }
+                }
+            }
+            LogCommand::Flush => {
+                if let Some(file) = writer.as_mut() {
+                    let _ = file.flush();
+                }
+                *needs_flush = false;
+            }
+        }
+    };
+
+    while let Ok(cmd) = rx.recv() {
+        let mut needs_flush = false;
+        apply(cmd, &mut writer, &mut current_path, &mut needs_flush);
+        while let Ok(next) = rx.try_recv() {
+            apply(next, &mut writer, &mut current_path, &mut needs_flush);
+        }
+        if needs_flush {
+            if let Some(file) = writer.as_mut() {
+                let _ = file.flush();
+            }
+        }
+    }
+    if let Some(file) = writer.as_mut() {
+        let _ = file.flush();
+    }
+}
+
 fn append(level: &str, message: &str) {
-    let guard = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(path) = guard.as_ref() else {
+    let Some(tx) = LOG_TX.get() else {
         return;
     };
-    append_to(path, level, message);
+    let line = format!("[{}] {level} {message}\n", format_timestamp());
+    let urgent = matches!(level, "WARN" | "ERROR" | "PANIC");
+    let _ = tx.try_send(LogCommand::Line { line, urgent });
 }
 
 fn append_to(path: &Path, level: &str, message: &str) {
@@ -225,6 +316,36 @@ mod tests {
         append_to(&path, "INFO", "new diagnostics");
         let current = std::fs::read_to_string(&path).unwrap();
         assert!(current.starts_with('[') && current.contains("INFO new diagnostics"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn buffered_writer_persists_batched_lines_on_drain() {
+        let dir = std::env::temp_dir().join(format!(
+            "renderer-log-buf-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("spotifine.log");
+        let (tx, rx) = mpsc::sync_channel::<LogCommand>(LOG_QUEUE_CAPACITY);
+        let handle = std::thread::spawn(move || run_log_writer(rx));
+        tx.send(LogCommand::SetPath(path.clone())).unwrap();
+        tx.try_send(LogCommand::Line {
+            line: "[2026-01-01 00:00:00.000] INFO first\n".to_owned(),
+            urgent: false,
+        })
+        .unwrap();
+        tx.try_send(LogCommand::Line {
+            line: "[2026-01-01 00:00:00.001] WARN second\n".to_owned(),
+            urgent: true,
+        })
+        .unwrap();
+        drop(tx);
+        handle.join().unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("INFO first\n"));
+        assert!(content.contains("WARN second\n"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

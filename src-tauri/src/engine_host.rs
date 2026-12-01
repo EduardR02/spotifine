@@ -166,12 +166,27 @@ struct PlaylistInstall {
     edit_generation: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct PlaylistRowStart {
+    pub automatic: bool,
+    pub force_shuffle: bool,
+    pub occurrences: Option<Vec<usize>>,
+}
+
+#[derive(serde::Serialize)]
+pub struct PlayedPlaylistRow {
+    pub receipt: Option<QueueReceipt>,
+    /// The selected output's revision, which may be different from the engine's on Connect.
+    pub queue_revision: u64,
+}
+
 #[derive(Debug)]
 struct PersistedSnapshot {
     written_at: Instant,
     snapshot: PlaybackSnapshot,
     queue_identity: u64,
     queue_generation: u64,
+    queue_revision: u64,
     transport_durable: bool,
 }
 
@@ -179,6 +194,7 @@ impl PersistedSnapshot {
     fn new(
         snapshot: PlaybackSnapshot,
         queue_generation: u64,
+        queue_revision: u64,
         written_at: Instant,
         transport_durable: bool,
     ) -> Self {
@@ -188,13 +204,19 @@ impl PersistedSnapshot {
             snapshot,
             queue_identity,
             queue_generation,
+            queue_revision,
             transport_durable,
         }
     }
 
     fn queue_differs_from(&self, next: &PlaybackState, queue_generation: u64) -> bool {
-        self.queue_generation != queue_generation
-            && !normalized_rows_match(&self.snapshot.queue, &next.queue)
+        if self.queue_generation == queue_generation {
+            return false;
+        }
+        if self.queue_revision != 0 && self.queue_revision == next.queue_revision {
+            return false;
+        }
+        !normalized_rows_match(&self.snapshot.queue, &next.queue)
     }
 
     fn transport_scalars_differ_from(&self, next: &PlaybackState) -> bool {
@@ -273,7 +295,7 @@ impl PersistWrite {
 
 #[derive(Debug)]
 struct PersistDecision {
-    compared: Option<u64>,
+    compared: Option<(u64, u64)>,
     write: Option<PersistWrite>,
 }
 
@@ -311,11 +333,16 @@ impl PersistenceSchedule {
         &mut self,
         attempted_generation: u64,
         latest_generation: u64,
-        compared: Option<u64>,
+        compared: Option<(u64, u64)>,
         checked_at: Instant,
     ) {
-        if let (Some(committed), Some(compared)) = (self.committed.as_mut(), compared) {
-            committed.queue_generation = compared;
+        if let (Some(committed), Some((queue_generation, queue_revision))) =
+            (self.committed.as_mut(), compared)
+        {
+            committed.queue_generation = queue_generation;
+            if queue_revision != 0 {
+                committed.queue_revision = queue_revision;
+            }
         }
         self.committed_generation = self.committed_generation.max(attempted_generation);
         self.pending_generation =
@@ -330,6 +357,7 @@ impl PersistenceSchedule {
         attempted_generation: u64,
         latest_generation: u64,
         queue_generation: u64,
+        queue_revision: u64,
         written_at: Instant,
     ) {
         match write {
@@ -337,6 +365,7 @@ impl PersistenceSchedule {
                 self.committed = Some(PersistedSnapshot::new(
                     snapshot,
                     queue_generation,
+                    queue_revision,
                     written_at,
                     true,
                 ));
@@ -346,6 +375,9 @@ impl PersistenceSchedule {
                     committed.written_at = written_at;
                     committed.snapshot.transport = transport.transport;
                     committed.queue_generation = queue_generation;
+                    if queue_revision != 0 {
+                        committed.queue_revision = queue_revision;
+                    }
                     committed.transport_durable = durable;
                 }
             }
@@ -628,7 +660,10 @@ impl EngineHost {
 
     fn store_persistable_state(&self, state: &PlaybackState) {
         let mut last = self.last_state.lock();
-        if last.as_ref().is_none_or(|old| !Arc::ptr_eq(&old.queue, &state.queue)) {
+        if last.as_ref().is_none_or(|old| {
+            !Arc::ptr_eq(&old.queue, &state.queue)
+                && (old.queue_revision == 0 || old.queue_revision != state.queue_revision)
+        }) {
             self.queue_generation.fetch_add(1, Ordering::AcqRel);
         }
         *last = Some(state.clone());
@@ -642,16 +677,26 @@ impl EngineHost {
         self.cache_generation.load(Ordering::Acquire)
     }
 
-    pub fn reconcile_cached_rows(&self, rows: &mut [Track], generation: u64) {
+    pub fn reconcile_cached_rows(&self, rows: &mut Arc<[Track]>, generation: u64) {
         let book = self.cache_marks.lock();
         let stale = generation != self.cache_generation();
-        for row in rows {
-            if stale || book.invalidated_ids.contains(&row.id) {
-                row.cached = false;
-            }
+        if !stale && book.cached_ids.is_empty() && book.invalidated_ids.is_empty() {
+            return;
+        }
+        let target_cached = |row: &Track| {
             if book.cached_ids.contains(&row.id) {
-                row.cached = true;
+                true
+            } else if stale || book.invalidated_ids.contains(&row.id) {
+                false
+            } else {
+                row.cached
             }
+        };
+        if !rows.iter().any(|row| row.cached != target_cached(row)) {
+            return;
+        }
+        for row in Arc::make_mut(rows) {
+            row.cached = target_cached(row);
         }
     }
 
@@ -797,17 +842,19 @@ impl EngineHost {
         Ok(())
     }
 
-    pub async fn play_playlist_row(
+    pub(crate) async fn play_playlist_row(
         &self,
         selection: PlaylistRows<Vec<Track>>,
         index: usize,
         context: &str,
         output: &str,
-        automatic_start: bool,
-    ) -> Result<Option<QueueReceipt>, String> {
+        start: PlaylistRowStart,
+    ) -> Result<Option<PlayedPlaylistRow>, String> {
         let local = output.is_empty();
         match selection {
             PlaylistRows::Reuse(receipt) => {
+                // A fresh local start must register a new playlist run.
+                if local && start.automatic { return Ok(None); }
                 let edit_gen = self.edit_generation.load(Ordering::Acquire);
                 let held = self.playlist_install.lock().clone();
                 let Some(install) = held.filter(|install| {
@@ -823,25 +870,48 @@ impl EngineHost {
                         expected_revision: install.receipt.revision,
                         index,
                         local,
-                        automatic_start,
+                        automatic_start: start.automatic,
                     })
                     .await?;
                 if !outcome.changed || outcome.auth_generation != install.auth_generation {
                     return Ok(None);
                 }
                 self.clear_preview_restore_pending();
-                Ok(Some(install.receipt))
+                Ok(Some(PlayedPlaylistRow {
+                    queue_revision: install.receipt.revision,
+                    receipt: Some(install.receipt),
+                }))
             }
             PlaylistRows::Rows(rows) => {
                 let edit_gen = self.edit_generation.load(Ordering::Acquire);
+                if start.occurrences.as_ref().is_some_and(|ranks| ranks.len() != rows.len()) {
+                    return Err("playlist occurrence count does not match queue rows".into());
+                }
+                if local && !start.automatic && !start.force_shuffle {
+                    let track = rows.get(index).ok_or("queue index is out of range")?;
+                    let occurrence = start.occurrences.as_ref().map_or_else(
+                        || rows[..index].iter().filter(|row| row.uri == track.uri && row.added_at == track.added_at).count(),
+                        |ranks| ranks[index],
+                    );
+                    let outcome = self.send_command(EngineCommand::JumpPlaylistRow {
+                        context: context.to_owned(), track: track.clone(), occurrence,
+                    }).await?;
+                    if outcome.changed {
+                        self.clear_preview_restore_pending();
+                        // The stored rows need not match this view's sort or membership.
+                        return Ok(Some(PlayedPlaylistRow {
+                            receipt: None, queue_revision: outcome.rows_revision,
+                        }));
+                    }
+                }
                 let command = if local {
-                    EngineCommand::PlayQueue {
+                    EngineCommand::PlayPlaylistQueue {
                         queue: rows,
                         index,
-                        position_ms: 0,
                         context: context.to_owned(),
-                        automatic_start,
-                        start_paused: false,
+                        automatic_start: start.automatic,
+                        force_shuffle: start.force_shuffle,
+                        occurrences: start.occurrences,
                     }
                 } else {
                     EngineCommand::RestoreQueue {
@@ -852,7 +922,7 @@ impl EngineHost {
                         preview_lease_id: 0,
                         only_if_preview: false,
                         resume_playing: false,
-                        automatic_start,
+                        automatic_start: start.automatic,
                     }
                 };
                 let outcome = self.send_command(command).await?;
@@ -872,9 +942,34 @@ impl EngineHost {
                     edit_generation: edit_gen,
                 });
                 self.clear_preview_restore_pending();
-                Ok(Some(receipt))
+                Ok(Some(PlayedPlaylistRow {
+                    queue_revision: receipt.revision,
+                    receipt: Some(receipt),
+                }))
             }
         }
+    }
+
+    pub(crate) async fn playlist_queue_status(&self, playlist_id: String) -> Result<&'static str, String> {
+        self.handle.playlist_queue_status(playlist_id).await
+    }
+
+    pub(crate) async fn resume_playlist_queue(
+        &self, playlist_id: String, members: Option<Vec<(String, Option<i64>)>>,
+    ) -> Result<(), String> {
+        if !self.send_command(EngineCommand::ResumePlaylistQueue { playlist_id, members }).await?.changed {
+            return Err("No playable songs remain in the saved queue".into());
+        }
+        *self.playlist_install.lock() = None;
+        self.clear_preview_restore_pending();
+        Ok(())
+    }
+
+    pub(crate) async fn play_only_track(&self, track: Track, context: String) -> Result<(), String> {
+        self.send_command(EngineCommand::PlayOnlyTrack { track, context }).await?;
+        *self.playlist_install.lock() = None;
+        self.clear_preview_restore_pending();
+        Ok(())
     }
 
     pub async fn restore_queue(
@@ -1115,6 +1210,11 @@ impl EngineHost {
     // ------------------------------------------------------------------
 
     pub(crate) fn checkpoint_for_update(&self) {
+        let (playlist_tx, playlist_rx) = mpsc::channel();
+        let handle = self.handle.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = playlist_tx.send(handle.checkpoint_playlist_queue().await);
+        });
         let (tx, rx) = mpsc::channel();
         let result = self
             .persist_tx
@@ -1126,6 +1226,12 @@ impl EngineHost {
             });
         if let Err(error) = result {
             log::warn(&format!("could not checkpoint playback state before update: {error}"));
+        }
+        if let Err(error) = playlist_rx.recv_timeout(Duration::from_secs(4))
+            .map_err(|error| error.to_string())
+            .and_then(|result| result)
+        {
+            log::warn(&format!("could not checkpoint the playlist queue before update: {error}"));
         }
     }
 
@@ -1391,7 +1497,10 @@ impl EngineHost {
         }
     }
 
-    fn shutdown_write(&self, committed: Option<&PersistedSnapshot>) -> Option<(PersistWrite, u64)> {
+    fn shutdown_write(
+        &self,
+        committed: Option<&PersistedSnapshot>,
+    ) -> Option<(PersistWrite, u64, u64)> {
         let pending = self.restore_pending.lock();
         let last_state = self.last_state.lock();
         let queue_generation = self.queue_generation.load(Ordering::Acquire);
@@ -1411,11 +1520,12 @@ impl EngineHost {
                                     durable: true,
                                 },
                                 committed.queue_generation,
+                                committed.queue_revision,
                             )
                         });
                 }
             }
-            return Some((PersistWrite::Snapshot(snapshot), queue_generation));
+            return Some((PersistWrite::Snapshot(snapshot), queue_generation, 0));
         }
         let state = last_state.as_ref().filter(|state| {
             self.has_authenticated_state.load(Ordering::Acquire)
@@ -1435,6 +1545,7 @@ impl EngineHost {
                                 durable: true,
                             },
                             queue_generation,
+                            state.queue_revision,
                         )
                     });
             }
@@ -1442,6 +1553,7 @@ impl EngineHost {
         Some((
             PersistWrite::Snapshot(PlaybackSnapshot::from_playback(state)),
             queue_generation,
+            state.queue_revision,
         ))
     }
 
@@ -1483,7 +1595,7 @@ impl EngineHost {
             Some(_) => None,
         };
         PersistDecision {
-            compared: Some(queue_generation),
+            compared: Some((queue_generation, state.queue_revision)),
             write,
         }
     }
@@ -1539,6 +1651,7 @@ fn run_persistence_writer(
                 schedule.committed = Some(PersistedSnapshot::new(
                     snapshot,
                     host.queue_generation.load(Ordering::Acquire),
+                    0,
                     Instant::now(),
                     true,
                 ));
@@ -1563,12 +1676,19 @@ fn run_persistence_writer(
             }
             Some(PersistCommand::Checkpoint(result_tx)) => {
                 let result = match host.shutdown_write(schedule.committed.as_ref()) {
-                    Some((write, queue_gen)) => {
+                    Some((write, queue_gen, queue_rev)) => {
                         let res = flush_write(&write);
                         if res.is_ok() {
                             let pos = write.position_ms();
                             let latest = host.persist_generation.load(Ordering::Acquire);
-                            schedule.record_success(write, latest, latest, queue_gen, Instant::now());
+                            schedule.record_success(
+                                write,
+                                latest,
+                                latest,
+                                queue_gen,
+                                queue_rev,
+                                Instant::now(),
+                            );
                             host.last_persisted_position_ms
                                 .store(u64::from(pos), Ordering::Release);
                         }
@@ -1583,7 +1703,7 @@ fn run_persistence_writer(
                 result_tx,
             }) => {
                 let result = match host.shutdown_write(schedule.committed.as_ref()) {
-                    Some((write, queue_gen)) => {
+                    Some((write, queue_gen, queue_rev)) => {
                         let res = flush_write(&write);
                         if res.is_ok() {
                             let pos = write.position_ms();
@@ -1592,6 +1712,7 @@ fn run_persistence_writer(
                                 generation,
                                 generation,
                                 queue_gen,
+                                queue_rev,
                                 Instant::now(),
                             );
                             host.last_persisted_position_ms
@@ -1618,7 +1739,7 @@ fn run_persistence_writer(
                         );
                     }
                     Some(write) => {
-                        let queue_gen = decision.compared.unwrap_or(0);
+                        let (queue_gen, queue_rev) = decision.compared.unwrap_or((0, 0));
                         match flush_write(&write) {
                             Ok(()) => {
                                 let pos = write.position_ms();
@@ -1628,6 +1749,7 @@ fn run_persistence_writer(
                                     attempted,
                                     latest,
                                     queue_gen,
+                                    queue_rev,
                                     Instant::now(),
                                 );
                                 host.last_persisted_position_ms

@@ -20,21 +20,27 @@ export function scrollbar(node, options = {}) {
 
   function measure() {
     const viewH = node.clientHeight;
-    range = Math.max(0, node.scrollHeight - viewH);
-    const trackH = Math.max(0, viewH - insetTop - insetBottom);
-    track.style.top = `${node.offsetTop + insetTop}px`;
-    track.style.left = `${node.offsetLeft + node.offsetWidth - 12}px`;
-    track.style.height = `${trackH}px`;
-    const thumbH = range > 0 ? Math.max(MIN_THUMB, Math.round((trackH * viewH) / (range + viewH))) : 0;
-    thumb.style.height = `${thumbH}px`;
-    travel = Math.max(0, trackH - thumbH - PAD * 2);
-    track.classList.toggle("none", range <= 0);
+    const scrollH = node.scrollHeight;
+    const offTop = node.offsetTop;
+    const offLeft = node.offsetLeft;
+    const offWidth = node.offsetWidth;
+    const top = node.scrollTop;
     edge = node.getBoundingClientRect().right;
-    place();
+
+    range = Math.max(0, scrollH - viewH);
+    const trackH = Math.max(0, viewH - insetTop - insetBottom);
+    const thumbH = range > 0 ? Math.max(MIN_THUMB, Math.round((trackH * viewH) / (range + viewH))) : 0;
+    travel = Math.max(0, trackH - thumbH - PAD * 2);
+
+    track.style.top = `${offTop + insetTop}px`;
+    track.style.left = `${offLeft + offWidth - 12}px`;
+    track.style.height = `${trackH}px`;
+    thumb.style.height = `${thumbH}px`;
+    track.classList.toggle("none", range <= 0);
+    place(top);
   }
 
-  function place() {
-    const top = node.scrollTop;
+  function place(top = node.scrollTop) {
     const y = PAD + (range > 0 ? (Math.min(top, range) / range) * travel : 0);
     thumb.style.transform = `translate3d(0, ${y}px, 0)`;
     const foot = range > 0 && top < range - 1;

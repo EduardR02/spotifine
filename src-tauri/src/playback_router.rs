@@ -21,11 +21,11 @@ use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::app::AppState;
-use crate::engine_host::{EngineHost, StateLine};
+use crate::engine_host::{EngineHost, PlayedPlaylistRow, PlaylistRowStart, StateLine};
 use crate::media_keys;
 use crate::personal_api::{self, player_path, Device, PersonalApi, PlayerState};
 use crate::types::{
-    ConnectDevice, LoopRange, PlaybackEvent, PlaybackState, PlaylistRows, QueueReceipt, TimeRange,
+    ConnectDevice, LoopRange, PlaybackEvent, PlaybackState, PlaylistRows, TimeRange,
     Track,
 };
 
@@ -60,20 +60,14 @@ const MOVED_AWAY: &str = "Spotify playback moved away from the selected device; 
 const RELEASED: &str = "The selected output was released";
 const DEVICES_OFF: &str = "Spotify devices are turned off in Settings";
 
-#[derive(Serialize)]
-pub struct PlayedPlaylistRow {
-    pub receipt: QueueReceipt,
-    /// The revision shown on the selected output. Remote revisions also
-    /// distinguish a device's foreign queue, so aren't engine revisions.
-    pub queue_revision: u64,
-}
-
 pub enum Action {
     Play, Pause, Toggle, Next, Previous, Seek(u32), Volume(u8), Shuffle(bool), Repeat(String), Speed(f32),
     /// Rows, start index, context, automatic start, start paused.
     Queue(Vec<Track>, usize, String, bool, bool), Index(usize), Add(Track, String), AddBatch(Vec<Track>, String), Remove(usize), Move(usize, usize),
     Preview(Track, Vec<TimeRange>, Option<LoopRange>, u32, u64),
     RestorePreview(u64),
+    ResumePlaylistQueue(String, Option<Vec<(String, Option<i64>)>>),
+    PlayOnlyTrack(Track, String),
 }
 
 /// A queue command for the paused engine. None of these load audio, except
@@ -110,8 +104,8 @@ pub(crate) trait Host: Sync {
     fn exclusions(&self, context: &str) -> impl Future<Output = Result<Vec<String>, String>> + Send;
     fn pause_engine(&self) -> impl Future<Output = Result<(), String>> + Send;
     fn local(&self, action: Action) -> impl Future<Output = Result<(), String>> + Send;
-    fn playlist_row(&self, selection: PlaylistRows<Vec<Track>>, index: usize, context: &str, output: &str, automatic_start: bool)
-        -> impl Future<Output = Result<Option<QueueReceipt>, String>> + Send;
+    fn playlist_row(&self, selection: PlaylistRows<Vec<Track>>, index: usize, context: &str, output: &str, start: PlaylistRowStart)
+        -> impl Future<Output = Result<Option<PlayedPlaylistRow>, String>> + Send;
     fn local_state(&self) -> PlaybackState;
     /// Shows the engine's own state, rows included.
     fn publish_local(&self);
@@ -476,16 +470,16 @@ impl PlaybackRouter {
         self.core.run(&self.app_host(app), action).await
     }
 
-    pub async fn play_playlist_row(
+    pub(crate) async fn play_playlist_row(
         &self,
         app: &AppHandle,
         selection: PlaylistRows<Vec<Track>>,
         index: usize,
         context: String,
-        automatic_start: bool,
+        start: PlaylistRowStart,
     ) -> Result<Option<PlayedPlaylistRow>, String> {
         self.core
-            .play_playlist_row(&self.app_host(app), selection, index, &context, automatic_start)
+            .play_playlist_row(&self.app_host(app), selection, index, &context, start)
             .await
     }
 
@@ -536,8 +530,21 @@ impl Core {
         if !reset && removed.is_empty() && added.is_empty() { return; }
         let mut guard = self.remote.lock();
         let Some(remote) = guard.as_mut() else { return; };
+        let use_sets = added.len() + removed.len() > 4;
+        let added_set: Option<HashSet<&str>> =
+            use_sets.then(|| added.iter().map(String::as_str).collect());
+        let removed_set: Option<HashSet<&str>> =
+            use_sets.then(|| removed.iter().map(String::as_str).collect());
+        let is_added = |id: &str| match &added_set {
+            Some(set) => set.contains(id),
+            None => added.iter().any(|item| item == id),
+        };
+        let is_removed = |id: &str| match &removed_set {
+            Some(set) => set.contains(id),
+            None => removed.iter().any(|item| item == id),
+        };
         let cached = |track: &Track| {
-            added.contains(&track.id) || (!reset && track.cached && !removed.contains(&track.id))
+            is_added(&track.id) || (!reset && track.cached && !is_removed(&track.id))
         };
         if remote.state.queue.iter().any(|track| track.cached != cached(track)) {
             for track in Arc::make_mut(&mut remote.state.queue) { track.cached = cached(track); }
@@ -549,29 +556,34 @@ impl Core {
     }
 
     fn publish<H: Host>(&self, host: &H) {
-        let mut guard = self.remote.lock();
-        let Some(remote) = guard.as_mut() else { return; };
-        remote.rebase();
-        let include_queue = remote.published_queue != Some(remote.state.queue_revision);
-        let include_order = remote.published_order != Some(remote.state.order_revision);
-        self.remote_generation.fetch_add(1, Ordering::Relaxed);
-        host.emit("state", PlaybackEvent::new(&remote.state, include_queue, include_order));
-        remote.published_queue = Some(remote.state.queue_revision);
-        remote.published_order = Some(remote.state.order_revision);
-        host.media(&remote.state);
-        remote.record_shown(true);
+        let (state, include_queue, include_order) = {
+            let mut guard = self.remote.lock();
+            let Some(remote) = guard.as_mut() else { return; };
+            remote.rebase();
+            let include_queue = remote.published_queue != Some(remote.state.queue_revision);
+            let include_order = remote.published_order != Some(remote.state.order_revision);
+            self.remote_generation.fetch_add(1, Ordering::Relaxed);
+            remote.published_queue = Some(remote.state.queue_revision);
+            remote.published_order = Some(remote.state.order_revision);
+            remote.record_shown(true);
+            (remote.state.clone(), include_queue, include_order)
+        };
+        host.emit("state", PlaybackEvent::new(&state, include_queue, include_order));
+        host.media(&state);
     }
 
     /// Transport-only changes must not serialize a long queue or its order.
     fn publish_transport<H: Host>(&self, host: &H) {
-        let mut guard = self.remote.lock();
-        let Some(remote) = guard.as_mut() else { return; };
-        remote.rebase();
-        let state = &remote.state;
+        let state = {
+            let mut guard = self.remote.lock();
+            let Some(remote) = guard.as_mut() else { return; };
+            remote.rebase();
+            remote.record_shown(false);
+            remote.state.clone()
+        };
         host.emit("state", json!({ "playing": state.playing, "position_ms": state.position_ms, "volume": state.volume,
             "shuffle": state.shuffle, "repeat": state.repeat, "error": state.error }));
-        host.media(state);
-        remote.record_shown(false);
+        host.media(&state);
     }
 
     /// A reading publishes only what it changed: a confirmed playhead is no
@@ -796,7 +808,7 @@ impl Core {
         selection: PlaylistRows<Vec<Track>>,
         index: usize,
         context: &str,
-        automatic_start: bool,
+        start: PlaylistRowStart,
     ) -> Result<Option<PlayedPlaylistRow>, String> {
         let _operation = self.operation.lock().await;
         let target = {
@@ -815,28 +827,31 @@ impl Core {
         };
         let result = async {
             if target.is_some() {
+                if start.force_shuffle {
+                    return Err("Starting a fresh local shuffle requires This computer".into());
+                }
                 if let PlaylistRows::Rows(rows) = &selection {
                     validate_remote_track(rows.get(index).ok_or("queue index is out of range")?)?;
                 }
             }
             let output = target.as_ref().map_or("", |(_, id)| id.as_str());
             let reused = matches!(&selection, PlaylistRows::Reuse(_));
-            let Some(receipt) = host
-                .playlist_row(selection, index, context, output, automatic_start)
+            let Some(mut played) = host
+                .playlist_row(selection, index, context, output, start)
                 .await?
             else {
                 return Ok(None);
             };
-            let queue_revision = if target.is_some() {
+            if target.is_some() {
                 let view = host.engine(None).await?;
-                if !view.state.as_ref().is_some_and(|state| state.queue_revision == receipt.revision) {
+                if !view.state.as_ref().is_some_and(|state| state.queue_revision == played.queue_revision) {
                     if reused { return Ok(None); }
                     return Err("The engine queue changed before the Spotify device could start".into());
                 }
                 self.start_installed_queue(host, view, false).await?;
-                self.remote.lock().as_ref().ok_or(RELEASED)?.state.queue_revision
-            } else { receipt.revision };
-            Ok(Some(PlayedPlaylistRow { receipt, queue_revision }))
+                played.queue_revision = self.remote.lock().as_ref().ok_or(RELEASED)?.state.queue_revision;
+            }
+            Ok(Some(played))
         }.await;
         // A miss did not act on the output, clear an error or wake its watcher.
         if !matches!(result, Ok(None)) {
@@ -849,6 +864,8 @@ impl Core {
         let foreign = kind == Kind::Foreign;
         match action {
             Action::Speed(_) | Action::Preview(..) | Action::RestorePreview(_) => Err(LOCAL_ONLY.into()),
+            Action::ResumePlaylistQueue(..) | Action::PlayOnlyTrack(..) =>
+                Err("Resume queue and Play only this song require This computer".into()),
             Action::Volume(percent) => self.volume(host, percent).await,
             Action::Seek(position_ms) => self.seek(host, kind, position_ms).await,
             Action::Pause => self.pause(host, kind).await,
@@ -1994,6 +2011,8 @@ impl Host for AppHost<'_> {
             Action::Move(from, to) => self.host.move_queue(from, to).await,
             Action::Preview(track, cuts, loop_range, ms, lease) => self.host.preview_track_edit(&track, &cuts, loop_range, ms, lease).await,
             Action::RestorePreview(lease) => self.host.restore_preview(lease).await,
+            Action::ResumePlaylistQueue(id, members) => self.host.resume_playlist_queue(id, members).await,
+            Action::PlayOnlyTrack(track, context) => self.host.play_only_track(track, context).await,
         }
     }
 
@@ -2003,9 +2022,9 @@ impl Host for AppHost<'_> {
         index: usize,
         context: &str,
         output: &str,
-        automatic_start: bool,
-    ) -> Result<Option<QueueReceipt>, String> {
-        self.host.play_playlist_row(selection, index, context, output, automatic_start).await
+        start: PlaylistRowStart,
+    ) -> Result<Option<PlayedPlaylistRow>, String> {
+        self.host.play_playlist_row(selection, index, context, output, start).await
     }
 
     fn local_state(&self) -> PlaybackState {
@@ -2016,10 +2035,9 @@ impl Host for AppHost<'_> {
     }
 
     fn publish_local(&self) {
-        let managed = self.app.state::<Mutex<AppState>>();
-        let guard = managed.lock();
-        let _ = self.app.emit("state", PlaybackEvent::new(&guard.playback, true, true));
-        media_keys::update_state(&guard.playback);
+        let playback = self.app.state::<Mutex<AppState>>().lock().playback.clone();
+        let _ = self.app.emit("state", PlaybackEvent::new(&playback, true, true));
+        media_keys::update_state(&playback);
     }
 
     fn emit<S: Serialize + Clone>(&self, event: &str, payload: S) { let _ = self.app.emit(event, payload); }
@@ -2031,6 +2049,7 @@ impl Host for AppHost<'_> {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use crate::types::QueueReceipt;
 
     fn track(id: &str) -> Track { Track { id: id.into(), uri: format!("spotify:track:{id}"), name: id.into(), duration_ms: 100_000, ..Track::default() } }
 
@@ -2218,8 +2237,8 @@ mod tests {
             index: usize,
             _: &str,
             output: &str,
-            _: bool,
-        ) -> Result<Option<QueueReceipt>, String> {
+            _: PlaylistRowStart,
+        ) -> Result<Option<PlayedPlaylistRow>, String> {
             let mut engine = self.engine.lock();
             match selection {
                 PlaylistRows::Rows(rows) => { engine.rows = rows; engine.revision += 1; }
@@ -2229,7 +2248,10 @@ mod tests {
             engine.current = Some(index);
             engine.position_ms = 0;
             engine.playing = output.is_empty();
-            Ok(Some(QueueReceipt { revision: engine.revision, install: output.into() }))
+            Ok(Some(PlayedPlaylistRow {
+                receipt: Some(QueueReceipt { revision: engine.revision, install: output.into() }),
+                queue_revision: engine.revision,
+            }))
         }
         fn local_state(&self) -> PlaybackState { self.engine.lock().state() }
         fn publish_local(&self) { *self.local_shown.lock() += 1; }
@@ -2900,16 +2922,30 @@ mod tests {
     async fn playlist_row_restarts_the_remote_window_and_refuses_a_foreign_queue() {
         let (core, host) = owned(3).await;
         let rows = PlaylistRows::Rows(vec![track("dup"), track("other"), track("dup")]);
-        let first = core.play_playlist_row(&host, rows, 0, "playlist:p", false).await.unwrap().unwrap();
-        let reuse = PlaylistRows::Reuse(first.receipt);
-        let second = core.play_playlist_row(&host, reuse.clone(), 2, "playlist:p", false).await.unwrap().unwrap();
+        let start = PlaylistRowStart::default;
+        let first = core.play_playlist_row(&host, rows, 0, "playlist:p", start()).await.unwrap().unwrap();
+        let reuse = PlaylistRows::Reuse(first.receipt.unwrap());
+        let second = core.play_playlist_row(&host, reuse.clone(), 2, "playlist:p", start()).await.unwrap().unwrap();
         assert_eq!(first.queue_revision, second.queue_revision);
         assert_eq!(host.engine.lock().current, Some(2));
         assert!(!host.engine.lock().playing);
         assert_eq!(core.snapshot().unwrap().current_index, Some(2));
         remote(&core, |remote| remote.mode = Mode::Foreign);
-        assert!(core.play_playlist_row(&host, reuse, 1, "playlist:p", false).await.unwrap().is_none());
+        assert!(core.play_playlist_row(&host, reuse, 1, "playlist:p", start()).await.unwrap().is_none());
         assert_eq!(host.engine.lock().current, Some(2));
+    }
+
+    #[tokio::test]
+    async fn local_queue_continuations_do_not_interrupt_a_spotify_device() {
+        let (core, host) = owned(3).await;
+        for action in [
+            Action::ResumePlaylistQueue("p".into(), None),
+            Action::PlayOnlyTrack(track("detour"), "playlist:p".into()),
+        ] {
+            assert!(core.run(&host, action).await.unwrap_err().contains("This computer"));
+            assert_eq!(core.snapshot().unwrap().current_index, Some(0));
+            assert!(host.spotify.lock().writes().is_empty());
+        }
     }
 
     /// The router owns the phone, which plays `t0` of a queue of `rows`.

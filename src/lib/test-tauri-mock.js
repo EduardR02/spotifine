@@ -2,6 +2,7 @@
 
 export function installStateStub() {
   globalThis.$state ??= Object.assign((value) => value, { raw: (value) => value });
+  globalThis.$derived ??= Object.assign((value) => value, { by: (fn) => fn() });
 }
 
 export async function settle(ticks = 12) {

@@ -944,7 +944,7 @@ pub fn load_playlist_list(dir: &Path) -> Option<PlaylistListCache> {
 }
 
 pub fn save_playlist_list(dir: &Path, cache: &PlaylistListCache) {
-    if let Err(error) = write_json_atomic(dir.join("playlist_list.json"), cache, true) {
+    if let Err(error) = write_json_atomic(dir.join("playlist_list.json"), cache, false) {
         eprintln!("Spotifine: could not persist library: {error}");
     }
 }
@@ -1538,6 +1538,8 @@ fn write_json_cache<T: Serialize + ?Sized>(path: PathBuf, value: &T) {
     }
 }
 
+static NEXT_JSON_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn write_json_atomic<T: Serialize + ?Sized>(
     path: PathBuf,
     value: &T,
@@ -1546,10 +1548,39 @@ fn write_json_atomic<T: Serialize + ?Sized>(
     if !persistent() {
         return Ok(());
     }
-    let bytes = serde_json::to_vec(value)
-        .map_err(|error| format!("could not serialize {}: {error}", path.display()))?;
-    renderer_engine::atomic::write_bytes_atomic(&path, &bytes, durable)
-        .map_err(|error| format!("could not replace {}: {error}", path.display()))
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("could not replace {}: {error}", path.display()))?;
+        }
+    }
+    let seq = NEXT_JSON_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let temp = path.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()));
+    let result = (|| {
+        let file = std::fs::File::create(&temp)
+            .map_err(|error| format!("could not replace {}: {error}", path.display()))?;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        serde_json::to_writer(&mut writer, value)
+            .map_err(|error| format!("could not serialize {}: {error}", path.display()))?;
+        let file = writer
+            .into_inner()
+            .map_err(|error| format!("could not replace {}: {}", path.display(), error.error()))?;
+        if durable {
+            file.sync_all()
+                .map_err(|error| format!("could not replace {}: {error}", path.display()))?;
+        }
+        drop(file);
+        renderer_engine::atomic::replace_file_atomically(&temp, &path, durable)
+            .map_err(|error| format!("could not replace {}: {error}", path.display()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------

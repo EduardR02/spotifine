@@ -12,7 +12,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    sync::{Condvar, Mutex},
+    sync::{Condvar, Mutex, RwLock},
     time::Duration,
 };
 
@@ -57,6 +57,74 @@ static CACHE_COMMIT_EPOCH: Mutex<u64> = Mutex::new(0);
 /// One bound per process, for the cache root it was installed on; a cache
 /// rooted elsewhere is unbounded here, exactly as an uninstalled one is.
 static AUDIO_LIMIT: Mutex<Option<AudioLimit>> = Mutex::new(None);
+
+struct CachedFiles {
+    root: std::path::PathBuf,
+    files: HashSet<FileId>,
+}
+
+/// Authoritative in-memory set of cached audio files for the installed cache
+/// root, updated O(1) on commits, removals, prunes, and clears so bulk cache
+/// probes avoid filesystem `stat` syscalls.
+static CACHED_FILES: RwLock<Option<CachedFiles>> = RwLock::new(None);
+
+/// Runs `f` with a read-locked view of the authoritative cached `FileId` set
+/// when `install_audio_cache` has been called for `cache`'s root; otherwise
+/// passes `None` so callers (such as isolated unit tests) fall back to disk.
+pub fn with_cached_files<R>(
+    cache: &Cache,
+    f: impl FnOnce(Option<&HashSet<FileId>>) -> R,
+) -> R {
+    let root = cache_root(cache);
+    let guard = CACHED_FILES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let set = guard
+        .as_ref()
+        .filter(|entry| root.as_ref() == Some(&entry.root))
+        .map(|entry| &entry.files);
+    f(set)
+}
+
+fn record_cached_file(cache: &Cache, file_id: FileId) {
+    let Some(root) = cache_root(cache) else { return };
+    {
+        let guard = CACHED_FILES
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some(entry) if entry.root == root && entry.files.contains(&file_id) => return,
+            Some(entry) if entry.root == root => {}
+            _ => return,
+        }
+    }
+    let mut guard = CACHED_FILES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = guard.as_mut().filter(|entry| entry.root == root) {
+        entry.files.insert(file_id);
+    }
+}
+
+fn forget_cached_file(cache: &Cache, file_id: FileId) {
+    let Some(root) = cache_root(cache) else { return };
+    let mut guard = CACHED_FILES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = guard.as_mut().filter(|entry| entry.root == root) {
+        entry.files.remove(&file_id);
+    }
+}
+
+fn clear_cached_files(cache: &Cache) {
+    let Some(root) = cache_root(cache) else { return };
+    let mut guard = CACHED_FILES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = guard.as_mut().filter(|entry| entry.root == root) {
+        entry.files.clear();
+    }
+}
 
 struct AudioLimit {
     root: std::path::PathBuf,
@@ -137,6 +205,7 @@ fn prune_over_limit(cache: &Cache, epoch: u64, mut on_removed: impl FnMut(FileId
         let Some(path) = cache.file_path(file_id) else { continue };
         match fs::remove_file(&path) {
             Ok(()) => {
+                forget_cached_file(cache, file_id);
                 keys::forget_cached_audio_key(cache, file_id);
                 if let Some(sender) = AUDIO_CACHE_EVENT_SENDER.get() {
                     let _ = sender.send(AudioCacheEvent::Removed { track_uri: None, file_id, epoch });
@@ -182,6 +251,12 @@ pub fn install_audio_cache(cache: &Cache, limit: Option<u64>) -> HashSet<FileId>
         *AUDIO_LIMIT.lock().expect("audio limit mutex poisoned") = Some(bound);
         prune_over_limit(cache, cache_epoch(), |file_id| { files.remove(&file_id); });
     }
+    *CACHED_FILES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedFiles {
+        root,
+        files: files.clone(),
+    });
     files
 }
 
@@ -189,6 +264,7 @@ pub fn install_audio_cache(cache: &Cache, limit: Option<u64>) -> HashSet<FileId>
 pub fn remove_audio_file(cache: &Cache, file_id: FileId) -> Result<(), Error> {
     cache.remove_file(file_id)?;
     with_limit(cache, |limit| limit.remove(file_id));
+    forget_cached_file(cache, file_id);
     Ok(())
 }
 
@@ -215,11 +291,15 @@ pub fn clear_cached_audio(cache: &Cache) -> Result<(), Error> {
     if fs::symlink_metadata(root).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err(Error::failed_precondition("audio cache root is a symbolic link"));
     }
-    match fs::read_dir(root) {
+    let result = match fs::read_dir(root) {
         Ok(entries) => clear_audio_directory(cache, root, root, entries),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
+    };
+    if result.is_ok() {
+        clear_cached_files(cache);
     }
+    result
 }
 
 fn clear_audio_directory(cache: &Cache, root: &std::path::Path, directory: &std::path::Path, entries: fs::ReadDir) -> Result<(), Error> {
@@ -719,6 +799,7 @@ fn commit_completed_download(
         error!("Error caching file {file_id} to {cache_id:?}: {e}");
     } else {
         debug!("File {file_id} cached to {cache_id:?}");
+        record_cached_file(cache, file_id);
         send_cache_event(&track_uri, file_id, true, epoch);
         if let Ok(size) = size {
             with_limit(cache, |limit| {
@@ -745,6 +826,7 @@ impl AudioFile {
             }
             if let Some((cache, file)) = cache.as_ref().and_then(|cache| Some((cache, cache.file(file_id)?))) {
                 debug!("File {file_id} already in cache");
+                record_cached_file(cache, file_id);
                 with_limit(cache, |limit| limit.touch(file_id));
                 send_cache_event(track_uri, file_id, false, epoch);
                 return Ok(AudioFile::Cached(file));
@@ -893,7 +975,7 @@ impl AudioFileStreaming {
                 downloaded: RangeSet::new(),
             }),
             download_streaming: AtomicBool::new(false),
-            download_slots: Semaphore::new(1),
+            download_slots: Semaphore::new(2),
             ping_time_ms: AtomicUsize::new(0),
             read_position: AtomicUsize::new(0),
             throughput: AtomicUsize::new(0),
@@ -927,6 +1009,16 @@ impl AudioFileStreaming {
             stream_loader_command_rx,
             complete_tx,
         ));
+
+        // Speculatively prefetch the Ogg tail in parallel with the head + audio
+        // key so Symphonia's container probe avoids a serial CDN round-trip.
+        if file_size > minimum_download_size {
+            let tail_len = 65_536.min(file_size);
+            let _ = stream_loader_command_tx.send(StreamLoaderCommand::Fetch(Range::new(
+                file_size.saturating_sub(tail_len),
+                tail_len,
+            )));
+        }
 
         Ok(AudioFileStreaming {
             read_file,

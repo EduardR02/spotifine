@@ -23,6 +23,7 @@ use crate::auth::{
 use crate::browse::FILE_IDS_CAPACITY;
 use crate::customization::{EditTimeline, TrackEditStore, validate_definition};
 use crate::history::ListeningHistory;
+use crate::playlist_queue::{PlaylistCheckpoints, PlaylistOrigins, PlaylistRun, ResolvedRun};
 use crate::spotify_listening::LoadId;
 use crate::types::{
     AuthState, LoopRange, PlaybackState as PublishedPlaybackState, PositionHeartbeat,
@@ -59,6 +60,19 @@ pub enum EngineCommand {
         automatic_start: bool,
         start_paused: bool,
     },
+    PlayPlaylistQueue {
+        queue: Vec<TrackRef>,
+        index: usize,
+        context: String,
+        automatic_start: bool,
+        force_shuffle: bool,
+        occurrences: Option<Vec<usize>>,
+    },
+    /// `occurrence` is the zero-based rank of this (URI, added-at) pair.
+    JumpPlaylistRow { context: String, track: TrackRef, occurrence: usize },
+    PlayOnlyTrack { track: TrackRef, context: String },
+    /// Membership is supplied only when the caller has the complete playlist.
+    ResumePlaylistQueue { playlist_id: String, members: Option<Vec<(String, Option<i64>)>> },
     PlayExistingQueueRow {
         expected_revision: u64,
         index: usize,
@@ -232,12 +246,17 @@ pub struct Engine {
     credentials_file: std::path::PathBuf,
     track_edits: TrackEditStore,
     state: PlaybackState,
+    queue_kind: QueueKind,
+    preview_queue: Option<PreviewQueue>,
+    playlist_checkpoints: PlaylistCheckpoints,
     /// Monotonic generation of queue rows; bumped on install, append, remove, move.
     rows_revision: u64,
     /// Shared queue slice reused across unchanged emissions for O(1) handoff.
     cached_queue_arc: Option<Arc<[TrackRef]>>,
     /// Monotonic generation of play order derived from rows (cursor, shuffle, repeat).
     order_revision: u64,
+    /// Shared upcoming-indices slice reused across unchanged order revisions.
+    cached_upcoming_arc: Option<(u64, Arc<[usize]>)>,
     /// Queue track ids newly discovered in the audio cache since the last emitted state.
     cached_marks: Vec<String>,
     uncached_marks: Vec<String>,
@@ -351,6 +370,27 @@ impl PlayerFailure {
     }
 }
 
+#[derive(Default)]
+enum QueueKind {
+    #[default]
+    Generic,
+    Playlist(PlaylistOrigins),
+    ExhaustedPlaylist,
+    OnlyTrack,
+}
+
+enum PreviewQueue {
+    Playlist(Arc<PlaylistRun>),
+    OnlyTrack,
+}
+
+enum QueueStart {
+    Generic,
+    Playlist { origins: PlaylistOrigins, force_shuffle: bool },
+    OnlyTrack,
+    Preview(u64),
+}
+
 struct PlaybackState {
     ready: bool,
     auth_state: AuthState,
@@ -398,12 +438,6 @@ impl PlaybackSpeeds {
     }
 }
 
-#[derive(Clone, Copy)]
-enum PositionSpace {
-    Source,
-    Transport,
-}
-
 struct UnavailableBurst {
     /// Clustered failures suppress cache eviction because the service, not the file, is failing.
     clustered: bool,
@@ -445,6 +479,11 @@ impl Engine {
         } else {
             (state_directory.clone(), TrackEditStore::load_or_empty(&state_directory))
         };
+        let playlist_root = if presentation || state_directory.as_os_str().is_empty() {
+            std::path::PathBuf::new()
+        } else {
+            state_directory.join("playlist-checkpoints")
+        };
         let mut spotify_listening = crate::spotify_listening::SpotifyListening::new();
         if presentation {
             spotify_listening.set_enabled(false);
@@ -476,6 +515,9 @@ impl Engine {
                 queue: Vec::new(),
                 error: None,
             },
+            queue_kind: QueueKind::Generic,
+            preview_queue: None,
+            playlist_checkpoints: PlaylistCheckpoints::new(playlist_root),
             player: None,
             mixer: None,
             session: None,
@@ -483,6 +525,7 @@ impl Engine {
             rows_revision: 1,
             cached_queue_arc: None,
             order_revision: 1,
+            cached_upcoming_arc: None,
             cached_marks: Vec::new(),
             uncached_marks: Vec::new(),
             invalidated_cache_ids: HashSet::new(),
@@ -573,6 +616,8 @@ impl Engine {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         // Stop native consumption first, without invalidating the authenticated
         // session that the bounded delivery drain still needs.
+        self.save_playlist_checkpoint(false);
+        self.commit_preview_playlist();
         audio::pause_output();
         self.detach_player();
         while let Some(mut task) = self.player_event_tasks.pop_front() {
@@ -657,6 +702,42 @@ impl Engine {
         })
     }
 
+    pub fn playlist_queue_status(&self, playlist_id: &str) -> &'static str {
+        if self.is_active_playlist(playlist_id) {
+            "active"
+        } else if self.playlist_checkpoints.contains(playlist_id)
+            || self.preview_playlist().is_some_and(|run| run.origins.id == playlist_id)
+        {
+            "saved"
+        } else if matches!(self.queue_kind, QueueKind::OnlyTrack)
+            && automatic_playlist_id(self.current_context()) == Some(playlist_id)
+        {
+            "detour"
+        } else {
+            "none"
+        }
+    }
+
+    fn is_active_playlist(&self, playlist_id: &str) -> bool {
+        matches!(&self.queue_kind, QueueKind::Playlist(origins) if origins.id == playlist_id)
+    }
+
+    pub async fn load_playlist_checkpoints(&mut self) {
+        self.playlist_checkpoints.load().await;
+    }
+
+    pub async fn flush_playlist_checkpoints(&mut self) -> Result<(), String> {
+        self.playlist_checkpoints.flush().await
+    }
+
+    pub async fn checkpoint_playlist_queue(&mut self) -> Result<(), String> {
+        self.save_playlist_checkpoint(true);
+        if let Some(run) = self.preview_playlist().cloned() {
+            self.playlist_checkpoints.put(run);
+        }
+        self.flush_playlist_checkpoints().await
+    }
+
     fn current_context(&self) -> &str {
         self.state.current_index.and_then(|index| self.state.queue.get(index))
             .map_or("", |track| track.context.as_str())
@@ -674,7 +755,13 @@ impl Engine {
         // Exclusion changes never stop or reload the current track. They do
         // change every future choice, including a pending shuffle/preload
         // decision, so fix up those cheap plans immediately.
-        self.repair_shuffle_pool_for_eligibility();
+        if matches!(self.queue_kind, QueueKind::Playlist(_)) {
+            // Eligibility is evaluated when this plan is read or consumed. Keep
+            // the bag itself so a re-enabled unplayed row keeps its place.
+            self.order_changed();
+        } else {
+            self.repair_shuffle_pool_for_eligibility();
+        }
         self.preload_next();
         Ok(())
     }
@@ -704,21 +791,102 @@ impl Engine {
     /// automatic playback respects.
     fn order_changed(&mut self) {
         self.order_revision = self.order_revision.wrapping_add(1);
+        self.cached_upcoming_arc = None;
     }
 
-    fn sync_positive_cache_ids(&mut self, extra: &[String]) {
-        self.positive_cache_ids.extend(extra.iter().cloned());
-        self.positive_cache_ids.extend(
-            self.state
-                .queue
-                .iter()
-                .filter(|track| track.cached && track.uri.starts_with("spotify:track:"))
-                .map(|track| track.id.clone()),
-        );
+    fn shared_queue_rows(&mut self) -> Arc<[TrackRef]> {
+        let rows = &self.state.queue;
+        Arc::clone(self.cached_queue_arc.get_or_insert_with(|| Arc::from(rows.as_slice())))
+    }
+
+    fn shared_upcoming_indices(&mut self) -> Arc<[usize]> {
+        if let Some((revision, upcoming)) = &self.cached_upcoming_arc {
+            if *revision == self.order_revision {
+                return Arc::clone(upcoming);
+            }
+        }
+        let upcoming: Arc<[usize]> = self.upcoming_indices().into();
+        self.cached_upcoming_arc = Some((self.order_revision, Arc::clone(&upcoming)));
+        upcoming
+    }
+
+    fn playlist_snapshot(&mut self, keep_running: bool) -> Option<PlaylistRun> {
+        let QueueKind::Playlist(origins) = &self.queue_kind else { return None; };
+        let origins = if keep_running {
+            origins.clone()
+        } else {
+            let QueueKind::Playlist(origins) = std::mem::take(&mut self.queue_kind) else {
+                unreachable!()
+            };
+            origins
+        };
+        let current = self.state.current_index?;
+        self.tick_position();
+        Some(PlaylistRun {
+            origins,
+            rows: self.shared_queue_rows(),
+            current,
+            position_ms: self.state.position_ms,
+            loop_pass: self.loop_pass,
+            shuffle: self.state.shuffle,
+            repeat: self.state.repeat,
+            shuffle_pool: if keep_running { self.shuffle_pool.clone() } else { std::mem::take(&mut self.shuffle_pool) },
+            history: if keep_running { self.history.clone() } else { std::mem::take(&mut self.history) },
+        })
+    }
+
+    fn save_playlist_checkpoint(&mut self, keep_running: bool) {
+        if let Some(run) = self.playlist_snapshot(keep_running) {
+            self.playlist_checkpoints.put(Arc::new(run));
+        }
+    }
+
+    fn preview_playlist(&self) -> Option<&Arc<PlaylistRun>> {
+        match &self.preview_queue {
+            Some(PreviewQueue::Playlist(run)) => Some(run),
+            _ => None,
+        }
+    }
+
+    fn commit_preview_playlist(&mut self) {
+        if let Some(PreviewQueue::Playlist(run)) = self.preview_queue.take() {
+            self.playlist_checkpoints.put(run);
+        }
+    }
+
+    fn prepare_queue_replacement(&mut self, preview: bool) {
+        if preview {
+            if let Some(run) = self.playlist_snapshot(false) {
+                self.preview_queue = Some(PreviewQueue::Playlist(Arc::new(run)));
+            } else if matches!(self.queue_kind, QueueKind::OnlyTrack) {
+                self.preview_queue = Some(PreviewQueue::OnlyTrack);
+            }
+        } else {
+            self.save_playlist_checkpoint(false);
+        }
+        self.queue_kind = QueueKind::Generic;
+    }
+
+    fn finish_playlist_run(&mut self) {
+        if let QueueKind::Playlist(origins) = &self.queue_kind {
+            self.playlist_checkpoints.remove(&origins.id);
+            self.queue_kind = QueueKind::ExhaustedPlaylist;
+        }
+    }
+
+    fn seed_positive_cache_ids(&mut self, start: usize) {
+        for track in &self.state.queue[start..] {
+            if track.cached
+                && track.uri.starts_with("spotify:track:")
+                && !self.positive_cache_ids.contains(&track.id)
+            {
+                self.positive_cache_ids.insert(track.id.clone());
+            }
+        }
         trim_cache_set(&mut self.positive_cache_ids);
     }
 
-    /// Publishes full authoritative state, reusing a cached `Arc<[TrackRef]>` when rows didn't change.
+    /// Publishes full authoritative state, reusing cached `Arc` slices when rows and order didn't change.
     pub fn emit_state(&mut self) -> Result<(), String> {
         let current_uri = self
             .state
@@ -729,22 +897,14 @@ impl Engine {
         let (position_ms, duration_ms) = self.transport_position_and_duration();
         let queue_revision = self.rows_revision;
         let order_revision = self.order_revision;
-        let queue = match &self.cached_queue_arc {
-            Some(shared) => Arc::clone(shared),
-            None => {
-                let shared: Arc<[TrackRef]> = Arc::from(self.state.queue.as_slice());
-                self.cached_queue_arc = Some(Arc::clone(&shared));
-                shared
-            }
-        };
-        let upcoming: Arc<[usize]> = self.upcoming_indices().into();
+        let queue = self.shared_queue_rows();
+        let upcoming = self.shared_upcoming_indices();
         let cached_ids = std::mem::take(&mut self.cached_marks);
         let uncached_ids = std::mem::take(&mut self.uncached_marks);
         let preload_uri = self
             .preload_row()
             .map(|row| row.uri.clone())
             .unwrap_or_default();
-        self.sync_positive_cache_ids(&cached_ids);
         let state = PublishedPlaybackState {
             ready: self.state.ready,
             auth_state: self.state.auth_state.as_str().to_owned(),
@@ -1067,6 +1227,8 @@ impl Engine {
             && matches!(command, EngineCommand::Play | EngineCommand::Pause
                 | EngineCommand::PlayQueue { .. } | EngineCommand::PlayExistingQueueRow { .. }
                 | EngineCommand::PlayQueueIndex { .. } | EngineCommand::RestoreQueue { .. }
+                | EngineCommand::PlayPlaylistQueue { .. } | EngineCommand::JumpPlaylistRow { .. }
+                | EngineCommand::PlayOnlyTrack { .. } | EngineCommand::ResumePlaylistQueue { .. }
                 | EngineCommand::SetQueueCursor { .. })
     }
 
@@ -1280,6 +1442,8 @@ impl Engine {
     }
 
     fn clear_queue_state(&mut self) {
+        self.queue_kind = QueueKind::Generic;
+        self.preview_queue = None;
         self.state.playing = false;
         self.state.position_ms = 0;
         self.state.duration_ms = 0;
@@ -1292,6 +1456,9 @@ impl Engine {
 
     /// Tears down playback, clears queue/session state, and prepares a fresh OAuth authorize URL.
     fn enter_needs_login(&mut self) {
+        self.save_playlist_checkpoint(false);
+        self.commit_preview_playlist();
+        self.playlist_checkpoints.set_account(None);
         self.shutdown_playback();
         self.clear_queue_state();
         self.state.ready = false;
@@ -1460,6 +1627,18 @@ impl Engine {
                 self.oauth_cancel = None;
                 match result {
                     Ok(connected) => {
+                        let username = connected.session.username();
+                        let account = (!username.is_empty()).then_some(username);
+                        if self.playlist_checkpoints.account() != account.as_deref()
+                            && (self.playlist_checkpoints.account().is_some()
+                                || !matches!(self.queue_kind, QueueKind::Generic)
+                                || self.preview_queue.is_some())
+                        {
+                            self.save_playlist_checkpoint(false);
+                            self.leave_preview_mode();
+                            self.clear_queue_state();
+                        }
+                        self.playlist_checkpoints.set_account(account);
                         let had_queue = self.state.current_index.is_some();
                         let restored_volume = self.state.volume;
                         let resume = had_queue && self.state.playing;
@@ -1723,6 +1902,11 @@ impl Engine {
                 return Ok(false);
             }
         }
+        if let EngineCommand::JumpPlaylistRow { context, .. } = &command {
+            if !automatic_playlist_id(context).is_some_and(|id| self.is_active_playlist(id)) {
+                return Ok(false);
+            }
+        }
         if !self.runs_without_output_device(&command) && !self.runs_during_reconnect(&command) {
             self.ensure_ready()?;
         }
@@ -1739,10 +1923,16 @@ impl Engine {
                 automatic_start,
                 ..
             } => {
-                if local {
-                    self.play_resolved_queue(None, index, 0, PositionSpace::Transport, false, 0, automatic_start, true)
+                if !local {
+                    self.restore_resolved_queue(None, index, 0, false, automatic_start, false)
                 } else {
-                    self.restore_resolved_queue(None, index, 0, false, automatic_start)
+                    match self.queue_kind {
+                        QueueKind::Playlist(_) if !automatic_start => self.play_queue_index(index),
+                        QueueKind::Playlist(_) | QueueKind::ExhaustedPlaylist => Ok(false),
+                        _ => self.play_resolved_queue(
+                            None, index, 0, automatic_start, true, QueueStart::Generic,
+                        ),
+                    }
                 }
             }
             EngineCommand::PlayQueue {
@@ -1760,6 +1950,19 @@ impl Engine {
                 automatic_start,
                 !start_paused,
             ),
+            EngineCommand::PlayPlaylistQueue {
+                queue,
+                index,
+                context,
+                automatic_start,
+                force_shuffle,
+                occurrences,
+            } => self.play_playlist_queue(queue, index, context, automatic_start, force_shuffle, occurrences),
+            EngineCommand::JumpPlaylistRow { context, track, occurrence } =>
+                self.jump_playlist_row(&context, track, occurrence),
+            EngineCommand::PlayOnlyTrack { track, context } => self.play_only_track(track, &context),
+            EngineCommand::ResumePlaylistQueue { playlist_id, members } =>
+                self.resume_playlist_queue(&playlist_id, members.as_deref()).await,
             EngineCommand::RestoreQueue {
                 queue,
                 index,
@@ -1850,6 +2053,7 @@ impl Engine {
         librespot_audio::advance_cache_epoch();
         self.cancel_cache_evictions();
         self.finalize_listening(false);
+        self.tick_position();
         crate::audio::pause_output();
         self.invalidate_audio_signals();
         self.state.playing = false;
@@ -1872,6 +2076,7 @@ impl Engine {
             self.emit_state()?;
             return Err(error);
         }
+        self.save_playlist_checkpoint(false);
         self.leave_preview_mode();
         self.clear_queue_state();
         self.cached_marks.clear();
@@ -1905,8 +2110,7 @@ impl Engine {
         self.selected_cache_files.insert(id.clone(), file_id);
         crate::browse::remember_cached_file(&id, file_id);
         if self.invalidated_cache_ids.contains(&id)
-            || !self.cache.file_path(file_id)
-                .is_some_and(|path| std::fs::exists(path).unwrap_or(false))
+            || !crate::cache_index::on_disk(&self.cache, file_id)
         {
             return false;
         }
@@ -1978,8 +2182,20 @@ impl Engine {
     }
 
     fn revalidate_cache_marks(&mut self) -> bool {
-        self.positive_cache_ids.extend(self.cached_marks.iter().cloned());
-        self.sync_positive_cache_ids(&[]);
+        for id in &self.cached_marks {
+            if !self.positive_cache_ids.contains(id) {
+                self.positive_cache_ids.insert(id.clone());
+            }
+        }
+        for track in &self.state.queue {
+            if track.cached
+                && track.uri.starts_with("spotify:track:")
+                && !self.positive_cache_ids.contains(&track.id)
+            {
+                self.positive_cache_ids.insert(track.id.clone());
+            }
+        }
+        trim_cache_set(&mut self.positive_cache_ids);
         let ids: Vec<String> = self.positive_cache_ids.iter().cloned().collect();
         let missing = crate::browse::missing_cached_track_ids(&ids, &self.cache);
         for id in &missing {
@@ -2232,6 +2448,8 @@ impl Engine {
     }
 
     pub fn shutdown(&mut self) {
+        self.save_playlist_checkpoint(false);
+        self.commit_preview_playlist();
         self.cancel_oauth_listener();
         self.auth_running = false;
         self.generation = self.generation.wrapping_add(1);
@@ -2365,14 +2583,15 @@ impl Engine {
     }
 
     fn leave_preview_mode(&mut self) {
+        self.commit_preview_playlist();
         self.preview_mode = false;
         self.preview_lease_id = 0;
         self.finalize_listening(false);
     }
 
-    fn apply_preview_mode(&mut self, preview: bool, preview_lease_id: u64) {
-        if preview {
-            self.preview_lease_id = preview_lease_id;
+    fn apply_preview_mode(&mut self, lease: Option<u64>) {
+        if let Some(lease) = lease {
+            self.preview_lease_id = lease;
             self.enter_preview_mode();
         } else {
             self.leave_preview_mode();
@@ -2451,12 +2670,119 @@ impl Engine {
             Some(queue),
             index,
             position_ms,
-            PositionSpace::Transport,
-            false,
-            0,
             automatic_start,
             start_playing,
+            QueueStart::Generic,
         )
+    }
+
+    fn play_playlist_queue(
+        &mut self,
+        mut queue: Vec<TrackRef>,
+        index: usize,
+        context: String,
+        automatic_start: bool,
+        force_shuffle: bool,
+        occurrences: Option<Vec<usize>>,
+    ) -> Result<bool, String> {
+        let context = context.trim();
+        let id = automatic_playlist_id(context).ok_or("expected a playlist queue context")?;
+        if !self.presentation && self.playlist_checkpoints.account().is_none() {
+            return Err("a playlist run requires an authenticated Spotify account".to_owned());
+        }
+        fill_queue_context(&mut queue, context);
+        self.resolve_queue_edits(&mut queue);
+        let origins = PlaylistOrigins::new(id.to_owned(), context, &queue, occurrences.as_deref())?;
+        self.play_resolved_queue(
+            Some(queue), index, 0, automatic_start || force_shuffle, true,
+            QueueStart::Playlist { origins, force_shuffle },
+        )
+    }
+
+    fn jump_playlist_row(&mut self, context: &str, track: TrackRef, occurrence: usize) -> Result<bool, String> {
+        let QueueKind::Playlist(origins) = &self.queue_kind else { return Ok(false); };
+        if automatic_playlist_id(context) != Some(origins.id.as_str()) {
+            return Ok(false);
+        }
+        match origins.find(&self.state.queue, &track, occurrence) {
+            Some(index) => self.play_queue_index(index),
+            None => self.play_only_track(track, context),
+        }
+    }
+
+    fn play_only_track(&mut self, mut track: TrackRef, context: &str) -> Result<bool, String> {
+        playable_track_uri(&track)?;
+        if !context.trim().is_empty() {
+            track.context = context.trim().to_owned();
+        }
+        let mut rows = vec![track];
+        self.resolve_queue_edits(&mut rows);
+        self.play_resolved_queue(
+            Some(rows), 0, 0, false, true, QueueStart::OnlyTrack,
+        )
+    }
+
+    async fn resume_playlist_queue(
+        &mut self,
+        playlist_id: &str,
+        members: Option<&[(String, Option<i64>)]>,
+    ) -> Result<bool, String> {
+        if self.is_active_playlist(playlist_id) {
+            return Ok(false);
+        }
+        let preview = self.preview_playlist().filter(|run| run.origins.id == playlist_id).cloned();
+        let saved = match preview.as_ref() {
+            Some(run) => Arc::clone(run),
+            None => match self.playlist_checkpoints.load_entry(playlist_id).await {
+                Some(run) => run,
+                None => return Ok(false),
+            },
+        };
+        let run = saved.resolve(members, false, |rows| self.resolve_checkpoint_edits(rows),
+            |row| automatic_track_eligible(&self.track_edits, row));
+        if preview.is_some() {
+            self.preview_queue = None;
+        }
+        let Some(run) = run else {
+            self.playlist_checkpoints.remove(playlist_id);
+            return Ok(false);
+        };
+        playable_track_uri(&run.rows[run.current])?;
+        self.install_playlist_continuation(run, true)
+    }
+
+    fn resolve_checkpoint_edits(&self, rows: &mut [TrackRef]) {
+        for row in rows.iter_mut() {
+            row.cached = false;
+        }
+        self.resolve_queue_edits(rows);
+    }
+
+    fn install_playlist_continuation(&mut self, run: ResolvedRun, start_playing: bool) -> Result<bool, String> {
+        self.prepare_queue_replacement(false);
+        self.leave_preview_mode();
+        self.install_rows(Some(run.rows));
+        self.queue_kind = QueueKind::Playlist(run.origins);
+        self.state.shuffle = run.shuffle;
+        self.state.repeat = run.repeat;
+        self.state.current_index = Some(run.current);
+        self.state.duration_ms = self.state.queue[run.current].duration_ms;
+        self.update_position(run.position_ms);
+        self.loop_pass = run.loop_pass;
+        self.shuffle_pool = run.shuffle_pool;
+        self.history = run.history;
+        self.clear_error();
+        if start_playing {
+            self.request_current_load_at_loop_pass(true)?;
+        } else {
+            if let Some(player) = &self.player {
+                player.stop();
+            }
+            self.invalidate_audio_signals();
+            self.reset_load_state(true);
+            self.state.playing = false;
+        }
+        Ok(true)
     }
 
     fn preview_track_edit(
@@ -2479,17 +2805,16 @@ impl Engine {
             Some(vec![track]),
             0,
             position_ms,
-            PositionSpace::Source,
-            true,
-            preview_lease_id,
             false,
             true,
+            QueueStart::Preview(preview_lease_id),
         )
     }
 
     fn install_rows(&mut self, queue: Option<Vec<TrackRef>>) {
         if let Some(rows) = queue {
             self.state.queue = rows;
+            self.seed_positive_cache_ids(0);
             self.rows_changed();
         }
     }
@@ -2516,12 +2841,14 @@ impl Engine {
         queue: Option<Vec<TrackRef>>,
         index: usize,
         position_ms: u32,
-        position_space: PositionSpace,
-        preview: bool,
-        preview_lease_id: u64,
         automatic_start: bool,
         start_playing: bool,
+        start: QueueStart,
     ) -> Result<bool, String> {
+        let lease = match &start {
+            QueueStart::Preview(lease) => Some(*lease),
+            _ => None,
+        };
         let rows = self.checked_rows(&queue, index)?;
         let candidate = if automatic_start {
             first_automatic_wrapping(rows, index, &self.track_edits)
@@ -2529,10 +2856,14 @@ impl Engine {
             first_available_from(rows, index)
         };
         let Some(playable_index) = candidate else {
-            if (preview || self.preview_mode) && !(self.auth_running || self.awaiting_transport_retry) {
+            if matches!(start, QueueStart::Playlist { .. } | QueueStart::OnlyTrack) {
+                return Err("no eligible tracks remain for playback".to_owned());
+            }
+            if (lease.is_some() || self.preview_mode) && !(self.auth_running || self.awaiting_transport_retry) {
                 self.player()?;
             }
-            self.apply_preview_mode(preview, preview_lease_id);
+            self.prepare_queue_replacement(lease.is_some());
+            self.apply_preview_mode(lease);
             let result = self.install_empty_or_unavailable_queue(queue);
             if automatic_start && result.is_ok() {
                 self.state.error =
@@ -2540,20 +2871,33 @@ impl Engine {
             }
             return result;
         };
-        self.apply_preview_mode(preview, preview_lease_id);
+        self.prepare_queue_replacement(lease.is_some());
+        if matches!(&start, QueueStart::Playlist { force_shuffle: true, .. }) {
+            self.state.shuffle = true;
+        }
+        self.apply_preview_mode(lease);
 
         let playable_index = self
             .install_queue_start(queue, Some(playable_index), automatic_start)
             .expect("validated queue has an eligible starting row");
         self.state.duration_ms = self.state.queue[playable_index].duration_ms;
         let position_ms = if playable_index == index { position_ms } else { 0 };
-        match position_space {
-            PositionSpace::Source => self.update_position(position_ms),
-            PositionSpace::Transport => self.update_transport_position(position_ms),
+        if lease.is_some() {
+            self.update_position(position_ms);
+        } else {
+            self.update_transport_position(position_ms);
         }
         self.clear_error();
         self.history.clear();
+        self.queue_kind = match start {
+            QueueStart::Playlist { origins, .. } => QueueKind::Playlist(origins),
+            QueueStart::OnlyTrack => QueueKind::OnlyTrack,
+            QueueStart::Generic | QueueStart::Preview(_) => QueueKind::Generic,
+        };
         self.request_current_load(start_playing)?;
+        if let QueueKind::Playlist(origins) = &self.queue_kind {
+            self.playlist_checkpoints.remove(&origins.id);
+        }
         Ok(true)
     }
 
@@ -2583,9 +2927,16 @@ impl Engine {
         if self.is_stale_preview_restore(only_if_preview, preview_lease_id) {
             return Ok(false);
         }
+        if let Some(saved) = self.preview_playlist().filter(|_| only_if_preview) {
+            let run = saved.resolve(None, true, |rows| self.resolve_checkpoint_edits(rows), |_| true)
+                .expect("an exact preview restore always retains its cursor");
+            self.preview_queue = None;
+            return self.install_playlist_continuation(run, resume_playing);
+        }
+        let only_track = only_if_preview && matches!(self.preview_queue, Some(PreviewQueue::OnlyTrack));
         fill_queue_context(&mut queue, &context);
         self.resolve_queue_edits(&mut queue);
-        self.restore_resolved_queue(Some(queue), index, position_ms, resume_playing, automatic_start)
+        self.restore_resolved_queue(Some(queue), index, position_ms, resume_playing, automatic_start, only_track)
     }
 
     fn restore_resolved_queue(
@@ -2595,6 +2946,7 @@ impl Engine {
         position_ms: u32,
         resume_playing: bool,
         automatic_start: bool,
+        only_track: bool,
     ) -> Result<bool, String> {
         let rows = self.checked_rows(&queue, index)?;
         let playable_index = if automatic_start {
@@ -2603,6 +2955,7 @@ impl Engine {
             first_available_wrapping(rows, index)
         };
 
+        self.prepare_queue_replacement(false);
         self.leave_preview_mode();
         if let Some(player) = &self.player {
             player.stop();
@@ -2620,6 +2973,9 @@ impl Engine {
         self.reset_loop_pass_for_position(self.state.position_ms);
         self.recent_track_changes.clear();
         self.recent_unavailable.clear();
+        if only_track && playable_index.is_some() {
+            self.queue_kind = QueueKind::OnlyTrack;
+        }
 
         if resume_playing {
             if let Err(error) = self.play() {
@@ -2689,6 +3045,12 @@ impl Engine {
         if self.state.playing {
             return Err("remote queue cursor requires paused local playback".to_owned());
         }
+        if matches!(self.queue_kind, QueueKind::Playlist(_)) {
+            // Connect can keep navigating this queue, but its cursor is not a
+            // local bookmark. Preserve the plan that Connect is about to use.
+            self.save_playlist_checkpoint(true);
+        }
+        self.queue_kind = QueueKind::Generic;
         let current = self.state.current_index;
         if current != Some(index) {
             let upcoming = if current.is_some() { self.upcoming_indices() } else { Vec::new() };
@@ -2979,6 +3341,7 @@ impl Engine {
                     self.invalidate_audio_signals();
                     self.reset_load_state(true);
                 }
+                self.finish_playlist_run();
                 self.state.playing = false;
                 self.update_position(self.state.duration_ms);
                 let finished = self.loaded_track_id.take();
@@ -3100,6 +3463,12 @@ impl Engine {
         }
         let first_new = self.state.queue.len();
         self.state.queue.extend(tracks);
+        self.seed_positive_cache_ids(first_new);
+        if let QueueKind::Playlist(origins) = &mut self.queue_kind {
+            origins.ranks.resize(self.state.queue.len(), None);
+        } else if matches!(self.queue_kind, QueueKind::OnlyTrack) {
+            self.queue_kind = QueueKind::Generic;
+        }
         self.rows_changed();
         self.splice_new_rows_into_shuffle_pool(first_new);
         self.preload_next();
@@ -3116,6 +3485,9 @@ impl Engine {
             self.leave_preview_mode();
         }
         self.state.queue.remove(index);
+        if let QueueKind::Playlist(origins) = &mut self.queue_kind {
+            origins.ranks.remove(index);
+        }
         self.rows_changed();
         self.history.retain_mut(|visited| {
             if *visited == index {
@@ -3174,6 +3546,9 @@ impl Engine {
                 Some(pooled)
             }
         });
+        if self.state.current_index.is_none() {
+            self.finish_playlist_run();
+        }
         if reload {
             self.request_current_load(was_playing)?;
         } else {
@@ -3192,6 +3567,10 @@ impl Engine {
         }
         let track = self.state.queue.remove(from);
         self.state.queue.insert(to, track);
+        if let QueueKind::Playlist(origins) = &mut self.queue_kind {
+            let rank = origins.ranks.remove(from);
+            origins.ranks.insert(to, rank);
+        }
         self.rows_changed();
         if let Some(current) = self.state.current_index {
             self.state.current_index = Some(remap_current_index_after_move(current, from, to));
@@ -3544,6 +3923,9 @@ impl Engine {
         at_end: bool,
         skip_current_for_repeat: bool,
     ) -> Option<usize> {
+        if matches!(self.queue_kind, QueueKind::OnlyTrack) {
+            return None;
+        }
         let current = self.state.current_index?;
         if at_end
             && !skip_current_for_repeat
@@ -3557,6 +3939,7 @@ impl Engine {
             return Some(current);
         }
         if self.state.shuffle {
+            let had_pool = !self.shuffle_pool.is_empty();
             if self.shuffle_pool.is_empty() && self.state.repeat == RepeatMode::Context {
                 self.rebuild_shuffle_pool();
             }
@@ -3564,6 +3947,12 @@ impl Engine {
                 if self.automatic_track_eligible(index) {
                     return Some(index);
                 }
+            }
+            if had_pool && self.state.repeat == RepeatMode::Context
+                && matches!(self.queue_kind, QueueKind::Playlist(_))
+            {
+                self.rebuild_shuffle_pool();
+                return self.shuffle_pool.pop();
             }
             return None;
         }
@@ -3576,6 +3965,9 @@ impl Engine {
     }
 
     fn peek_next_index(&self) -> Option<usize> {
+        if matches!(self.queue_kind, QueueKind::OnlyTrack) {
+            return None;
+        }
         let current = self.state.current_index?;
         if self.state.repeat == RepeatMode::Track
             && self
@@ -3604,6 +3996,9 @@ impl Engine {
 
     /// Planned upcoming queue indices (excluding current; ignores repeat-one).
     fn upcoming_indices(&self) -> Vec<usize> {
+        if matches!(self.queue_kind, QueueKind::OnlyTrack) {
+            return Vec::new();
+        }
         let mut cache = self.eligibility_cache.lock();
         let fresh = cache.as_ref().is_some_and(|entry| {
             entry.rows_revision == self.rows_revision
@@ -3696,9 +4091,37 @@ impl Engine {
             .collect();
     }
 
-    fn splice_into_shuffle_pool(&mut self, index: usize) {
-        let position = (self.next_random() as usize) % (self.shuffle_pool.len() + 1);
-        self.shuffle_pool.insert(position, index);
+    /// Uniformly interleaves `added` into `self.shuffle_pool` in O(N + K) time
+    /// while preserving the existing pool's relative order.
+    fn splice_many_into_shuffle_pool(&mut self, mut added: Vec<usize>) {
+        if added.is_empty() {
+            return;
+        }
+        if added.len() == 1 {
+            let position = (self.next_random() as usize) % (self.shuffle_pool.len() + 1);
+            self.shuffle_pool.insert(position, added[0]);
+            return;
+        }
+        for i in (1..added.len()).rev() {
+            let swap = (self.next_random() as usize) % (i + 1);
+            added.swap(i, swap);
+        }
+        let mut old_rem = self.shuffle_pool.len();
+        let mut new_rem = added.len();
+        self.shuffle_pool.resize(old_rem + new_rem, 0);
+        let mut write = old_rem + new_rem;
+        while new_rem > 0 {
+            write -= 1;
+            let pick_new = old_rem == 0
+                || ((self.next_random() as usize) % (old_rem + new_rem)) < new_rem;
+            if pick_new {
+                new_rem -= 1;
+                self.shuffle_pool[write] = added[new_rem];
+            } else {
+                old_rem -= 1;
+                self.shuffle_pool[write] = self.shuffle_pool[old_rem];
+            }
+        }
     }
 
     fn splice_new_rows_into_shuffle_pool(&mut self, first_new: usize) {
@@ -3707,11 +4130,10 @@ impl Engine {
             self.shuffle_pool.clear();
             return;
         }
-        for index in first_new..self.state.queue.len() {
-            if self.automatic_track_eligible(index) && self.state.current_index != Some(index) {
-                self.splice_into_shuffle_pool(index);
-            }
-        }
+        let added: Vec<usize> = (first_new..self.state.queue.len())
+            .filter(|&index| self.automatic_track_eligible(index) && self.state.current_index != Some(index))
+            .collect();
+        self.splice_many_into_shuffle_pool(added);
     }
 
     fn repair_shuffle_pool_for_eligibility(&mut self) {
@@ -3727,11 +4149,10 @@ impl Engine {
         self.shuffle_pool
             .retain(|index| eligible.get(*index).copied().unwrap_or(false));
         let current = self.state.current_index;
-        for index in 0..eligible.len() {
-            if eligible[index] && Some(index) != current && !pooled.contains(&index) {
-                self.splice_into_shuffle_pool(index);
-            }
-        }
+        let added: Vec<usize> = (0..eligible.len())
+            .filter(|&index| eligible[index] && Some(index) != current && !pooled.contains(&index))
+            .collect();
+        self.splice_many_into_shuffle_pool(added);
     }
 
     fn next_random(&mut self) -> u64 {
@@ -4470,6 +4891,238 @@ mod tests {
         engine.player = Some(player);
         engine.session = Some(session);
         (engine, probe, events)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playlist_queue_duplicate_jump_preview_detour_and_exact_resume() {
+        let (mut engine, _probe, _events) = engine_with_player();
+        engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
+        engine.track_edits = TrackEditStore::in_memory();
+        engine.state.shuffle = true;
+        engine.state.repeat = RepeatMode::Track;
+        let (auth, _) = mpsc::unbounded_channel();
+        let mut rows = five_track_state().queue;
+        rows[0].added_at = Some(42);
+        let mut duplicate = rows[0].clone();
+        duplicate.name = "second occurrence".to_owned();
+        rows.push(duplicate.clone());
+        let song = duplicate.id.clone();
+        engine.save_track_edit(song.clone(), 240_000, vec![range(1_000, 4_000)],
+            Some(loop_range(20_000, 50_000, 3))).unwrap();
+        engine.set_playlist_track_edit_enabled("mix", &song, true).unwrap();
+        assert_eq!(engine.process_command(Command::PlayPlaylistQueue {
+            queue: rows, index: 1, context: "playlist:mix".to_owned(),
+            automatic_start: false, force_shuffle: false, occurrences: None,
+        }, &auth).await, Ok(true));
+        let outgoing_plan = engine.upcoming_indices();
+        assert_eq!(engine.process_command(Command::JumpPlaylistRow {
+            context: "playlist:mix".to_owned(), track: duplicate.clone(), occurrence: 1,
+        }, &auth).await, Ok(true));
+        assert_eq!(engine.current_track().unwrap().name, "second occurrence");
+        let plan: Vec<_> = outgoing_plan.into_iter().filter(|&index| index != 5).collect();
+        assert_eq!(engine.upcoming_indices(), plan);
+        engine.update_position(25_000);
+        engine.loop_pass = 2;
+
+        assert_eq!(engine.process_command(Command::PreviewTrackEdit {
+            track: duplicate.clone(), cuts: vec![range(70_000, 80_000)], loop_range: None,
+            position_ms: 10_000, preview_lease_id: 7,
+        }, &auth).await, Ok(true));
+        let restore = |preview_lease_id| Command::RestoreQueue {
+            queue: Vec::new(), index: 0, position_ms: 0, context: String::new(),
+            preview_lease_id, only_if_preview: true, resume_playing: false, automatic_start: false,
+        };
+        assert_eq!(engine.process_command(restore(6), &auth).await, Ok(false));
+        assert_eq!(engine.process_command(restore(7), &auth).await, Ok(true));
+        assert_eq!(engine.playlist_queue_status("mix"), "active");
+        assert_eq!(engine.current_track().unwrap().name, "second occurrence");
+        assert_eq!(engine.upcoming_indices(), plan);
+        assert_eq!((engine.transport_position_and_duration().0, engine.loop_pass), (22_000, 2));
+        assert!(!engine.state.playing);
+
+        duplicate.name = "newly added copy".to_owned();
+        assert_eq!(engine.process_command(Command::JumpPlaylistRow {
+            context: "playlist:mix".to_owned(), track: duplicate, occurrence: 2,
+        }, &auth).await, Ok(true));
+        assert_eq!(engine.current_track().unwrap().name, "newly added copy");
+        assert_eq!(engine.playlist_queue_status("mix"), "saved");
+        assert_eq!(engine.state.queue.len(), 1);
+        assert!(engine.advance(true).unwrap());
+        assert!(!engine.state.playing, "the detour must stop even with Repeat Track");
+        assert!(engine.state.shuffle);
+        assert_eq!(engine.state.repeat, RepeatMode::Track);
+        assert_eq!(engine.process_command(Command::JumpPlaylistRow {
+            context: "playlist:mix".to_owned(), track: track_ref(), occurrence: 0,
+        }, &auth).await, Ok(false));
+
+        engine.save_track_edit(song, 240_000, vec![range(1_000, 11_000)],
+            Some(loop_range(20_000, 50_000, 3))).unwrap();
+        assert_eq!(engine.process_command(Command::ResumePlaylistQueue {
+            playlist_id: "mix".to_owned(), members: None,
+        }, &auth).await, Ok(true));
+        assert_eq!(engine.current_track().unwrap().name, "second occurrence");
+        assert_eq!(engine.upcoming_indices(), plan);
+        assert_eq!((engine.transport_position_and_duration().0, engine.loop_pass), (15_000, 2));
+        engine.seek_transport(0).unwrap();
+        engine.previous().unwrap();
+        assert_eq!(engine.state.current_index, Some(1), "Previous follows the original run's history");
+        engine.play_only_track(track_ref(), "search:detour").unwrap();
+        assert_eq!(engine.resume_playlist_queue("mix", Some(&[])).await, Ok(false));
+        assert_eq!(engine.playlist_queue_status("mix"), "none");
+        assert_eq!(engine.current_context(), "search:detour");
+        engine.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playlist_queue_membership_and_exclusions_filter_without_reordering_the_run() {
+        let (mut engine, _probe, _events) = engine_with_player();
+        engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
+        engine.track_edits = TrackEditStore::in_memory();
+        engine.state.shuffle = true;
+        let mut rows = five_track_state().queue;
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.name = format!("playlist row {index}");
+            row.cached = true;
+            row.added_at = Some(42);
+        }
+        let mut duplicate = rows[0].clone();
+        duplicate.name = "deleted duplicate".to_owned();
+        let mut members = rows.iter().rev().map(|row| (row.uri.clone(), row.added_at)).collect::<Vec<_>>();
+        let mut manual = rows[0].clone();
+        manual.name = "manual occurrence".to_owned();
+        manual.context = "album:another".to_owned();
+        let independent = TrackRef {
+            id: "0123456789ABCDEFGHIJKR".to_owned(),
+            uri: "spotify:track:0123456789ABCDEFGHIJKR".to_owned(),
+            duration_ms: 90_000,
+            ..TrackRef::default()
+        };
+        members.insert(0, (independent.uri.clone(), independent.added_at));
+        members.push((rows[0].uri.clone(), Some(99)));
+        rows.push(duplicate);
+        engine.play_playlist_queue(rows, 5, "playlist:mix".to_owned(), false, false, None).unwrap();
+        engine.move_queue(5, 0).unwrap();
+        engine.add_queue(manual, String::new()).unwrap();
+        assert_eq!(engine.current_track().unwrap().name, "deleted duplicate");
+        let plan = engine.upcoming_indices();
+        let skip = plan.iter().copied().find(|&index| {
+            engine.state.queue[index].context == "playlist:mix" && index > 1
+        }).unwrap();
+        let excluded = engine.state.queue[skip].id.clone();
+        let expected = plan.iter().copied().filter(|&index| index != skip)
+            .map(|index| engine.state.queue[index].name.clone()).collect::<Vec<_>>();
+        engine.update_position(81_000);
+        engine.play_only_track(independent, "playlist:another").unwrap();
+        assert_eq!(engine.playlist_queue_status("another"), "detour");
+        engine.set_playlist_track_excluded("mix", &excluded, true).unwrap();
+        assert_eq!(engine.resume_playlist_queue("mix", Some(&members)).await, Ok(true));
+        assert_eq!(engine.current_track().unwrap().name, expected[0].as_str());
+        assert_eq!(engine.transport_position_and_duration().0, 0);
+        let upcoming = engine.upcoming_indices().into_iter()
+            .map(|index| engine.state.queue[index].name.as_str()).collect::<Vec<_>>();
+        assert_eq!(upcoming, expected[1..].iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(engine.state.queue.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["playlist row 0", "playlist row 1", "playlist row 2", "playlist row 3", "playlist row 4", "manual occurrence"]);
+        assert!(!engine.state.queue.iter().any(|row| row.cached));
+        while !engine.upcoming_indices().is_empty() {
+            engine.advance_with_current_skip(false, false, true).unwrap();
+        }
+        assert!(engine.advance(true).unwrap());
+        assert_eq!(engine.playlist_queue_status("mix"), "none");
+        assert_eq!(engine.resume_playlist_queue("mix", None).await, Ok(false));
+        assert!(!engine.state.playing);
+        engine.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playlist_queue_restarts_are_account_scoped_lru_and_generic_restore_cannot_replace_them() {
+        let scratch = TempDir::new("playlist-checkpoints");
+        let root = scratch.path().join("playlists");
+        let playlist_rows = || two_track_state().queue;
+        let (mut engine, _probe, _events) = engine_with_player();
+        engine.playlist_checkpoints = crate::playlist_queue::PlaylistCheckpoints::new(root.clone());
+        engine.playlist_checkpoints.set_account(Some("Listener".to_owned()));
+        engine.load_playlist_checkpoints().await;
+        for number in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 10] {
+            engine.play_playlist_queue(playlist_rows(), 1, format!("playlist:p{number}"), false, number == 1, None).unwrap();
+            engine.update_position(20_000 + number * 1_000);
+            if number == 1 {
+                assert!(!engine.playlist_checkpoints.get_loaded("p0").unwrap().shuffle);
+            }
+        }
+        engine.shutdown();
+        engine.flush_playlist_checkpoints().await.unwrap();
+
+        let (mut reopened, _probe, _events) = engine_with_player();
+        reopened.playlist_checkpoints = crate::playlist_queue::PlaylistCheckpoints::new(root.clone());
+        reopened.playlist_checkpoints.set_account(Some("listener".to_owned()));
+        reopened.load_playlist_checkpoints().await;
+        assert_eq!(reopened.playlist_queue_status("p10"), "none");
+        reopened.playlist_checkpoints.set_account(Some("Listener".to_owned()));
+        reopened.load_playlist_checkpoints().await;
+        assert_eq!(reopened.playlist_queue_status("p0"), "saved");
+        assert_eq!(reopened.playlist_queue_status("p1"), "none");
+        assert_eq!(reopened.playlist_queue_status("p10"), "saved");
+        reopened.restore_queue(playlist_rows(), 1, 4_000, "playlist:p10".to_owned(), 0, false, false, false).unwrap();
+        assert_eq!(reopened.playlist_queue_status("p10"), "saved");
+        assert_eq!(reopened.resume_playlist_queue("p10", None).await, Ok(true));
+        assert_eq!(reopened.transport_position_and_duration().0, 30_000);
+
+        reopened.update_position(44_000);
+        reopened.checkpoint_playlist_queue().await.unwrap();
+        assert_eq!(reopened.playlist_queue_status("p10"), "active");
+        let mut observer = crate::playlist_queue::PlaylistCheckpoints::new(root);
+        observer.set_account(Some("Listener".to_owned()));
+        observer.load().await;
+        assert_eq!(observer.load_entry("p10").await.unwrap().position_ms, 44_000);
+        reopened.shutdown();
+        reopened.flush_playlist_checkpoints().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playlist_queue_preserves_canonical_occurrences_across_sorted_starts_and_detour_adds() {
+        let (mut engine, _probe, _events) = engine_with_player();
+        engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
+        let (auth, _) = mpsc::unbounded_channel();
+        let mut first = five_track_state().queue[0].clone();
+        first.added_at = Some(7);
+        first.name = "first copy".to_owned();
+        let mut second = first.clone();
+        second.name = "second copy".to_owned();
+        let other = five_track_state().queue[1].clone();
+        // Projected/sorted order reverses the two duplicate copies: canonical ranks [1, 0, 0].
+        let sorted = vec![second.clone(), other.clone(), first.clone()];
+        assert_eq!(engine.process_command(Command::PlayPlaylistQueue {
+            queue: sorted,
+            index: 1,
+            context: "playlist:sorted".to_owned(),
+            automatic_start: false,
+            force_shuffle: false,
+            occurrences: Some(vec![1, 0, 0]),
+        }, &auth).await, Ok(true));
+        // Jumping to canonical occurrence 0 lands on "first copy" at index 2, not "second copy".
+        assert_eq!(engine.process_command(Command::JumpPlaylistRow {
+            context: "playlist:sorted".to_owned(), track: first.clone(), occurrence: 0,
+        }, &auth).await, Ok(true));
+        assert_eq!(engine.current_track().unwrap().name, "first copy");
+
+        // Detouring with PlayOnlyTrack saves the run; appending to queue promotes the detour so queued tracks play.
+        engine.play_only_track(other.clone(), "playlist:sorted").unwrap();
+        assert_eq!(engine.playlist_queue_status("sorted"), "saved");
+        assert!(engine.upcoming_indices().is_empty());
+        engine.add_queue(first.clone(), String::new()).unwrap();
+        assert_eq!(engine.upcoming_indices(), vec![1]);
+        assert_eq!(engine.playlist_queue_status("sorted"), "saved");
+
+        // Removing one copy of the duplicate drops rank 1 ("second copy") and retains rank 0 ("first copy").
+        let members = vec![(first.uri.clone(), first.added_at), (other.uri.clone(), other.added_at)];
+        assert_eq!(engine.resume_playlist_queue("sorted", Some(&members)).await, Ok(true));
+        assert_eq!(engine.current_track().unwrap().name, "first copy");
+        assert_eq!(
+            engine.state.queue.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            vec![other.name.as_str(), "first copy"],
+        );
+        engine.shutdown();
     }
 
     fn fail_current_row(engine: &mut Engine, play_request_id: u64) -> bool {

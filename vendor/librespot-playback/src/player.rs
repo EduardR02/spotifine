@@ -1200,8 +1200,15 @@ impl PlayerTrackLoader {
                 &track_uri,
                 self.cache_epoch,
             );
+            let key = key_unless_abandoned(abandoned, || {
+                crate::audio::audio_key(&self.session, &track_uri, track_id, file_id, self.cache_epoch)
+            });
+            let (encrypted_file, key) = future::join(encrypted_file, key).await;
+            if abandoned() {
+                return None;
+            }
 
-            let encrypted_file = match encrypted_file.await {
+            let encrypted_file = match encrypted_file {
                 Ok(encrypted_file) => encrypted_file,
                 Err(e) => {
                     error!("Unable to load encrypted file: {e:?}");
@@ -1215,10 +1222,7 @@ impl PlayerTrackLoader {
                 return Some(Err(LoadFailure::Unavailable));
             };
 
-            let key = key_unless_abandoned(abandoned, || {
-                crate::audio::audio_key(&self.session, &track_uri, track_id, file_id, self.cache_epoch)
-            });
-            let Some(key) = key.await else {
+            let Some(key) = key else {
                 return None;
             };
             let (key, key_source, key_failure) = match key {
@@ -1334,17 +1338,21 @@ impl PlayerTrackLoader {
                 position_ms
             };
 
-            // Ensure the starting position. Even when we want to play from the beginning,
-            // the cursor may have been moved by parsing normalisation data. This may not
-            // matter for playback (but won't hurt either), but may be useful for the
-            // passthrough decoder.
-            let stream_position_ms = match decoder.seek(position_ms) {
-                Ok(new_position_ms) => new_position_ms,
-                Err(e) => {
-                    error!(
-                        "PlayerTrackLoader::load_track error seeking to starting position {position_ms}: {e}"
-                    );
-                    return Some(Err(LoadFailure::Unavailable));
+            // A freshly created SymphoniaDecoder already sits at frame 0 after
+            // Subfile::new + probe; calling seek(0) forces OggReader to
+            // binary-search the file over the CDN. Only seek when starting
+            // mid-track or using the passthrough decoder.
+            let stream_position_ms = if position_ms == 0 && !self.config.passthrough {
+                0
+            } else {
+                match decoder.seek(position_ms) {
+                    Ok(new_position_ms) => new_position_ms,
+                    Err(e) => {
+                        error!(
+                            "PlayerTrackLoader::load_track error seeking to starting position {position_ms}: {e}"
+                        );
+                        return Some(Err(LoadFailure::Unavailable));
+                    }
                 }
             };
 

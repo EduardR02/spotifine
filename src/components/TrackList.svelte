@@ -7,8 +7,7 @@
     playback,
     isPlayingSource,
     togglePlay,
-    library,
-    isWritablePlaylist,
+    writablePlaylists,
     promotePlaylist,
     openCredits,
     ui,
@@ -38,6 +37,7 @@
     trackKeys = null,
     projectedCurrent = null,
     playFrom,
+    onPlayOnly = null,
     showAlbum = true,
     showArt = true,
     showHead = true,
@@ -79,8 +79,7 @@
 
   // Drag source & reorder target.
   const canReorder = $derived(!!onReorder);
-  const writablePlaylists = $derived(library.filter(isWritablePlaylist));
-  const canAddToPlaylist = $derived(allowAddToPlaylist && !presentation.name && writablePlaylists.length > 0);
+  const canAddToPlaylist = $derived(allowAddToPlaylist && !presentation.name && writablePlaylists().length > 0);
   const dragEnabled = $derived(canAddToPlaylist || !!onReorder);
   const zoneEl = $derived(bodyEl);
   const engaged = $derived(trackDrag.active && !!zoneEl && trackDrag.listEl === zoneEl);
@@ -401,6 +400,14 @@
     if (track) fn(track);
   }
 
+  function playOnlyRow() {
+    const track = menuRow;
+    if (!onPlayOnly || !menuIsTrack || track.unavailable
+      || !menuTargetCurrent(menu.generation, playlistId, track, menu.index)) return;
+    closeMenus(true);
+    onPlayOnly(track);
+  }
+
   // Windowed rendering via shared createRowWindow.
   const ROW_H = 48; // must track --row-h
   let bodyEl = $state(null);
@@ -666,6 +673,11 @@
 {#if menu.open}
   <Menu class="track-menu" placement={menu} anchor={menu.anchor} group bind:element={menuEl} label="Track actions" onclose={closeMenus}>
     <div class="menu-scroll" use:scrollbar style:max-height="{menu.maxH}px">
+      {#if onPlayOnly && menuIsTrack && !menu.track.unavailable}
+        <button class="menu-item" onclick={playOnlyRow}>
+          <Icon name="play" size={16} /><span class="menu-label">Play only this song</span>
+        </button>
+      {/if}
       <button class="menu-item" onclick={() => runMenuAction((t) => api.addQueue(t, queueSource).catch(() => {}))}>
         <Icon name="queue-add" size={16} /><span class="menu-label">Add to queue</span>
       </button>
@@ -765,7 +777,7 @@
 {#if picker.open}
   <Menu class="track-submenu submenu" placement={picker} returnTo={picker.trigger} group label="Add to playlist" onclose={() => (picker.open = false)}>
     <div class="menu-scroll" use:scrollbar style:max-height="{picker.maxH}px">
-      {#each writablePlaylists as pl (pl.id)}
+      {#each writablePlaylists() as pl (pl.id)}
         <button class="menu-item" title={pl.name} onclick={() => addToPlaylist(pl)}><span class="menu-label">{pl.name}</span></button>
       {/each}
     </div>

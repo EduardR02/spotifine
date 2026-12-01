@@ -117,7 +117,7 @@
     settingErrors[key] = "";
     try {
       await tick();
-      await update();
+      await update(requested);
     } catch (error) {
       settingErrors[key] = String(error || fallbackMessage);
     } finally {
@@ -198,7 +198,7 @@
         aria-describedby={descId}
         {checked}
         disabled={!settingsState.loaded || !!settingBusy}
-        onchange={(event) => updateSetting(key, event.currentTarget.checked, () => apply(event.currentTarget.checked), fallback)}
+        onchange={(event) => updateSetting(key, event.currentTarget.checked, apply, fallback)}
       />
     </div>
   </div>
@@ -368,7 +368,7 @@
                 aria-label="Device access"
                 checked={requestedSettings.devices ?? appSettings?.devices_enabled ?? true}
                 disabled={!settingsState.loaded || !!settingBusy}
-                onchange={(e) => updateSetting("devices", e.currentTarget.checked, () => api.setDevicesEnabled(e.currentTarget.checked), "Could not update device access.")}
+                onchange={(e) => updateSetting("devices", e.currentTarget.checked, api.setDevicesEnabled, "Could not update device access.")}
               />
             {:else}
               <button class="pill accent" disabled={personalBusy || personal.status?.authorization_pending} onclick={() => personalAction(allowDevices)}>Allow</button>
@@ -411,7 +411,7 @@
             options={CACHE_LIMITS}
             value={requestedSettings.audioCacheLimit ?? cacheLimitMb}
             disabled={!settingsState.loaded || !!settingBusy}
-            onchange={(mb) => Number.isFinite(mb) && updateSetting("audioCacheLimit", mb, () => api.setAudioCacheLimit(mb), "Could not save the cache limit.")}
+            onchange={(mb) => Number.isFinite(mb) && updateSetting("audioCacheLimit", mb, api.setAudioCacheLimit, "Could not save the cache limit.")}
           />
         </div>
       </div>

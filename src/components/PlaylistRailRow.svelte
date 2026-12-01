@@ -8,13 +8,14 @@
      drag; a row that cannot move (a filtered list) passes none. */
   let { playlist, active = false, playing = false, pinned = false, depth = 0, parent = null, onmenu, onpress = null, observeCover } = $props();
   const writable = $derived(isWritablePlaylist(playlist));
+  const needsCover = $derived(!playlist.cover_url && !playlist.cover_urls?.length);
 </script>
 
 <button class="lib-row" class:active class:playing
   class:no-drop={trackDrag.active && (!writable || trackDrag.sourcePlaylistId === playlist.id)}
   class:drag-source={railDrag.item?.kind === "playlist" && railDrag.item.id === playlist.id}
   data-pid={writable ? playlist.id : undefined} data-parent={parent ?? ""}
-  use:observeCover={playlist.id}
+  use:observeCover={needsCover ? playlist.id : null}
   style:padding-left={`${8 + depth * 16}px`}
   aria-haspopup="menu"
   onclick={() => navigate(libraryKind(playlist), playlist.id)}

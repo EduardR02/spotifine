@@ -34,6 +34,12 @@ enum Update {
         transport: Transport,
         metadata: Metadata,
     },
+    /// Locally cached `w=320` cover bytes resolved off the media-controls thread.
+    #[cfg(windows)]
+    Thumbnail {
+        generation: u64,
+        bytes: Arc<[u8]>,
+    },
     /// Nothing playable (logged out, empty queue).
     Stopped,
 }
@@ -152,6 +158,17 @@ impl Metadata {
             duration: Some(Duration::from_millis(self.duration_ms as u64)),
         }
     }
+
+    #[cfg(windows)]
+    fn as_media_without_cover(&self) -> MediaMetadata<'_> {
+        MediaMetadata {
+            title: Some(&self.title),
+            artist: Some(&self.artist),
+            album: Some(&self.album),
+            cover_url: None,
+            duration: Some(Duration::from_millis(self.duration_ms as u64)),
+        }
+    }
 }
 
 fn publish_metadata<E>(
@@ -167,22 +184,67 @@ fn publish_metadata<E>(
 }
 
 #[cfg(windows)]
+enum WindowsCoverAction {
+    None,
+    FetchAsync { url: String, generation: u64 },
+}
+
+#[cfg(windows)]
 fn publish_windows_metadata(
-    hwnd: usize,
+    smtc: &windows::Media::SystemMediaTransportControls,
     controls: &mut MediaControls,
     previous: &mut Option<Metadata>,
+    cover_generation: &mut u64,
     next: Metadata,
-) -> Result<(), souvlaki::Error> {
-    let remove_cover = next.cover.is_empty()
-        && previous.as_ref().is_some_and(|metadata| !metadata.cover.is_empty());
+) -> Result<WindowsCoverAction, souvlaki::Error> {
+    if previous.as_ref() == Some(&next) {
+        return Ok(WindowsCoverAction::None);
+    }
+    let had_cover = previous
+        .as_ref()
+        .is_some_and(|metadata| !metadata.cover.is_empty());
+    let cover_changed = previous.as_ref().map(|metadata| metadata.cover.as_str())
+        != Some(next.cover.as_str());
+
+    if next.cover.starts_with("https://") {
+        if cover_changed {
+            *cover_generation = cover_generation.wrapping_add(1);
+            let generation = *cover_generation;
+            if let Some(bytes) = crate::covers::cached_w320_in_memory(&next.cover) {
+                controls.set_metadata(next.as_media_without_cover())?;
+                if let Err(error) = set_windows_thumbnail_bytes(smtc, &bytes) {
+                    log::warn(&format!("could not apply cached media thumbnail: {error}"));
+                }
+                *previous = Some(next);
+                return Ok(WindowsCoverAction::None);
+            }
+            if had_cover {
+                clear_windows_metadata(smtc)?;
+            }
+            controls.set_metadata(next.as_media_without_cover())?;
+            let url = next.cover.clone();
+            *previous = Some(next);
+            return Ok(WindowsCoverAction::FetchAsync { url, generation });
+        }
+        // Same cover URL as previous: keep the existing SMTC thumbnail untouched.
+        controls.set_metadata(next.as_media_without_cover())?;
+        *previous = Some(next);
+        return Ok(WindowsCoverAction::None);
+    }
+
+    if cover_changed {
+        *cover_generation = cover_generation.wrapping_add(1);
+    }
+    let remove_cover = next.cover.is_empty() && had_cover;
     publish_metadata(previous, next, |metadata| {
         // Souvlaki skips SetThumbnail for None; it does not remove the old
         // artwork. Clear and retype before publishing the replacement fields.
         if remove_cover {
-            clear_windows_metadata(hwnd)?;
+            clear_windows_metadata(smtc)?;
         }
         controls.set_metadata(metadata)
-    })
+    })?;
+    Ok(WindowsCoverAction::None)
 }
 
 /// Attaches system media controls. Failures are warnings, never fatal: a
@@ -224,13 +286,20 @@ fn run_controls(
         return;
     }
     #[cfg(windows)]
-    if let Some(hwnd) = hwnd {
-        if let Err(error) = disable_unsupported_seek_buttons(hwnd) {
-            log::warn(&format!(
-                "could not disable unsupported fast-forward/rewind controls: {error}"
-            ));
+    let smtc = hwnd.and_then(|hwnd| match windows_controls(hwnd) {
+        Ok(smtc) => {
+            if let Err(error) = disable_unsupported_seek_buttons(&smtc) {
+                log::warn(&format!(
+                    "could not disable unsupported fast-forward/rewind controls: {error}"
+                ));
+            }
+            Some(smtc)
         }
-    }
+        Err(error) => {
+            log::warn(&format!("could not obtain Windows SMTC handle: {error}"));
+            None
+        }
+    });
 
     // Updates published before the sender existed were dropped. Publish it
     // first, then read what they would have shown: the device's state when
@@ -251,6 +320,8 @@ fn run_controls(
     let mut last_metadata = None;
     let mut last_transport: Option<Published> = None;
     let mut confirmed_rate = None;
+    #[cfg(windows)]
+    let mut cover_generation: u64 = 0;
     for update in current.into_iter().chain(receiver) {
         let result = match update {
             Update::State {
@@ -259,14 +330,48 @@ fn run_controls(
             } => {
                 let item_changed = last_metadata.as_ref() != Some(&metadata);
                 #[cfg(windows)]
-                let publication = publish_windows_metadata(
-                    hwnd.expect("Windows media controls require a window"),
-                    &mut controls, &mut last_metadata, metadata,
-                );
+                {
+                    let publication = match smtc.as_ref() {
+                        Some(smtc) => publish_windows_metadata(
+                            smtc,
+                            &mut controls,
+                            &mut last_metadata,
+                            &mut cover_generation,
+                            metadata,
+                        ),
+                        None => publish_metadata(&mut last_metadata, metadata, |metadata| {
+                            controls.set_metadata(metadata)
+                        })
+                        .map(|()| WindowsCoverAction::None),
+                    };
+                    match publication {
+                        Ok(WindowsCoverAction::FetchAsync { url, generation }) => {
+                            tauri::async_runtime::spawn(async move {
+                                match crate::covers::cached_or_fetch_w320(&url).await {
+                                    Ok(bytes) => {
+                                        if let Some(sender) = UPDATES.get() {
+                                            let _ = sender
+                                                .send(Update::Thumbnail { generation, bytes });
+                                        }
+                                    }
+                                    Err(error) => {
+                                        log::warn(&format!(
+                                            "could not load media thumbnail from cover cache: {error}"
+                                        ));
+                                    }
+                                }
+                            });
+                        }
+                        Ok(WindowsCoverAction::None) => {}
+                        Err(error) => {
+                            log::warn(&format!("could not update media metadata: {error:?}"));
+                        }
+                    }
+                }
                 #[cfg(not(windows))]
-                let publication = publish_metadata(&mut last_metadata, metadata,
-                    |metadata| controls.set_metadata(metadata));
-                if let Err(error) = publication {
+                if let Err(error) = publish_metadata(&mut last_metadata, metadata,
+                    |metadata| controls.set_metadata(metadata))
+                {
                     log::warn(&format!("could not update media metadata: {error:?}"));
                 }
                 let now = Instant::now();
@@ -274,7 +379,13 @@ fn run_controls(
                     &mut last_transport, &mut confirmed_rate, next, item_changed, now,
                     |rate| {
                         #[cfg(windows)]
-                        { set_windows_playback_rate(hwnd.expect("Windows media controls require a window"), rate) }
+                        {
+                            if let Some(smtc) = smtc.as_ref() {
+                                set_windows_playback_rate(smtc, rate)
+                            } else {
+                                Ok(())
+                            }
+                        }
                         #[cfg(not(windows))]
                         { let _ = rate; Ok::<_, ()>(()) }
                     },
@@ -285,13 +396,27 @@ fn run_controls(
                 }
                 timeline_result
             }
+            #[cfg(windows)]
+            Update::Thumbnail { generation, bytes } => {
+                if generation == cover_generation {
+                    if let Some(smtc) = smtc.as_ref() {
+                        if let Err(error) = set_windows_thumbnail_bytes(smtc, &bytes) {
+                            log::warn(&format!("could not update media thumbnail: {error}"));
+                        }
+                    }
+                }
+                Ok(())
+            }
             Update::Stopped => {
                 // The producer owns current intent. A queued stop is historical
                 // and must never overwrite a newer playing state.
                 #[cfg(windows)]
-                if let Some(hwnd) = hwnd {
-                    if let Err(error) = clear_windows_metadata(hwnd) {
-                        log::warn(&format!("could not clear media metadata: {error}"));
+                {
+                    cover_generation = cover_generation.wrapping_add(1);
+                    if let Some(smtc) = smtc.as_ref() {
+                        if let Err(error) = clear_windows_metadata(smtc) {
+                            log::warn(&format!("could not clear media metadata: {error}"));
+                        }
                     }
                 }
                 #[cfg(not(windows))]
@@ -403,27 +528,56 @@ fn windows_controls(
 /// Publish the declared progress rate independently of Playing/Paused intent.
 /// Buffering declares a held playhead (zero); resuming restores audible speed.
 #[cfg(windows)]
-fn set_windows_playback_rate(hwnd: usize, rate: f32) -> windows::core::Result<()> {
-    windows_controls(hwnd)?.SetPlaybackRate(f64::from(rate))
+fn set_windows_playback_rate(
+    smtc: &windows::Media::SystemMediaTransportControls,
+    rate: f32,
+) -> windows::core::Result<()> {
+    smtc.SetPlaybackRate(f64::from(rate))
 }
 
 #[cfg(windows)]
-fn disable_unsupported_seek_buttons(hwnd: usize) -> windows::core::Result<()> {
-    let controls = windows_controls(hwnd)?;
-    controls.SetIsFastForwardEnabled(false)?;
-    controls.SetIsRewindEnabled(false)
+fn disable_unsupported_seek_buttons(
+    smtc: &windows::Media::SystemMediaTransportControls,
+) -> windows::core::Result<()> {
+    smtc.SetIsFastForwardEnabled(false)?;
+    smtc.SetIsRewindEnabled(false)
 }
 
 #[cfg(windows)]
-fn clear_windows_metadata(hwnd: usize) -> windows::core::Result<()> {
+fn clear_windows_metadata(
+    smtc: &windows::Media::SystemMediaTransportControls,
+) -> windows::core::Result<()> {
     use windows::Media::MediaPlaybackType;
 
-    let updater = windows_controls(hwnd)?.DisplayUpdater()?;
+    let updater = smtc.DisplayUpdater()?;
     updater.ClearAll()?;
     updater.Update()?;
     // `ClearAll` resets type to `Unknown` (breaking future `MusicProperties` calls); retype after `Update` so the card stays empty.
     updater.SetType(MediaPlaybackType::Music)?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn set_windows_thumbnail_bytes(
+    smtc: &windows::Media::SystemMediaTransportControls,
+    bytes: &[u8],
+) -> windows::core::Result<()> {
+    use windows::Storage::Streams::{
+        DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
+    };
+
+    let stream = InMemoryRandomAccessStream::new()?;
+    let output = stream.GetOutputStreamAt(0)?;
+    let writer = DataWriter::CreateDataWriter(&output)?;
+    writer.WriteBytes(bytes)?;
+    writer.StoreAsync()?.get()?;
+    writer.FlushAsync()?.get()?;
+    let _ = writer.DetachStream()?;
+    stream.Seek(0)?;
+    let reference = RandomAccessStreamReference::CreateFromStream(&stream)?;
+    let updater = smtc.DisplayUpdater()?;
+    updater.SetThumbnail(&reference)?;
+    updater.Update()
 }
 
 /// Mirrors one full engine state into the media session. Cheap: a channel
@@ -641,21 +795,10 @@ mod tests {
             dbus_name: "spotifine-test", display_name: "Spotifine test",
             hwnd: Some(hwnd as *mut std::ffi::c_void),
         }).unwrap();
-        clear_windows_metadata(hwnd).unwrap();
-        let updater = windows_controls(hwnd).unwrap().DisplayUpdater().unwrap();
-        let mut previous = None;
-        for (title, artwork) in [
-            ("With artwork", cover.as_str()), ("Without artwork", ""),
-            ("Restored artwork", cover.as_str()), ("Restored artwork", ""),
-        ] {
-            publish_windows_metadata(hwnd, &mut controls, &mut previous, Metadata {
-                duration_ms: 30_000, title: title.into(), artist: "Artist".into(),
-                album: "Album".into(), cover: artwork.into(),
-            }).unwrap();
-            let properties = updater.MusicProperties().unwrap();
-            assert_eq!(properties.Title().unwrap().to_string(), title);
-            assert_eq!(properties.Artist().unwrap().to_string(), "Artist");
-            assert_eq!(properties.AlbumTitle().unwrap().to_string(), "Album");
+        let smtc = windows_controls(hwnd).unwrap();
+        clear_windows_metadata(&smtc).unwrap();
+        let updater = smtc.DisplayUpdater().unwrap();
+        let has_thumbnail = || {
             // The native getter returns S_OK plus a null interface for no
             // artwork. windows 0.44's non-null wrapper converts that to an
             // Err(S_OK), so inspect the ABI result separately from its pointer.
@@ -671,8 +814,29 @@ mod tests {
                 Some(unsafe { <windows::core::IUnknown as windows::core::Vtable>::from_raw(thumbnail) })
             };
             result.ok().expect("native thumbnail getter must succeed");
-            assert_eq!(thumbnail.is_some(), !artwork.is_empty(),
+            thumbnail.is_some()
+        };
+        let mut previous = None;
+        let mut cover_generation = 0;
+        for (title, artwork) in [
+            ("With artwork", cover.as_str()), ("Without artwork", ""),
+            ("Restored artwork", cover.as_str()), ("Restored artwork", ""),
+        ] {
+            publish_windows_metadata(&smtc, &mut controls, &mut previous, &mut cover_generation, Metadata {
+                duration_ms: 30_000, title: title.into(), artist: "Artist".into(),
+                album: "Album".into(), cover: artwork.into(),
+            }).unwrap();
+            let properties = updater.MusicProperties().unwrap();
+            assert_eq!(properties.Title().unwrap().to_string(), title);
+            assert_eq!(properties.Artist().unwrap().to_string(), "Artist");
+            assert_eq!(properties.AlbumTitle().unwrap().to_string(), "Album");
+            assert_eq!(has_thumbnail(), !artwork.is_empty(),
                 "artwork presence follows the current metadata, including removal and restoration");
         }
+        // In-memory stream thumbnail (used for local w320 cover cache) applies and clears cleanly.
+        set_windows_thumbnail_bytes(&smtc, include_bytes!("../icons/32x32.png")).unwrap();
+        assert!(has_thumbnail(), "in-memory thumbnail bytes must populate SMTC thumbnail");
+        clear_windows_metadata(&smtc).unwrap();
+        assert!(!has_thumbnail(), "clearing metadata must remove in-memory thumbnail");
     }
 }

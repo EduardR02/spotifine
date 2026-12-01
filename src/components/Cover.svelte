@@ -1,3 +1,19 @@
+<script module>
+  // Remember decoded resolved URLs across mounts so virtualized scroll-back and
+  // shelf transitions paint at full opacity immediately without a pending flash.
+  const DECODED_MAX = 512;
+  const decodedUrls = new Set();
+  function rememberDecoded(resolved) {
+    if (!resolved) return;
+    if (decodedUrls.has(resolved)) return;
+    if (decodedUrls.size >= DECODED_MAX) {
+      const oldest = decodedUrls.values().next().value;
+      if (oldest !== undefined) decodedUrls.delete(oldest);
+    }
+    decodedUrls.add(resolved);
+  }
+</script>
+
 <script>
   import { untrack } from "svelte";
   import { coverUrl, isCoverProtocolUrl } from "../lib/state.svelte.js";
@@ -39,8 +55,11 @@
     });
   });
 
+  const isShown = (raw, resolved) => !!shown[raw] || (!!resolved && decodedUrls.has(resolved));
   const revealed = $derived(
-    tier === "mosaic" ? pool.every((u) => shown[u]) : !!shown[primary],
+    tier === "mosaic"
+      ? pool.every((u) => isShown(u, coverUrl(u, mosaicCellSize)))
+      : isShown(primary, primarySrc),
   );
   const lost = $derived(
     tier === "mosaic" ? pool.some((u) => failed[u]) : !!failed[primary],
@@ -66,14 +85,18 @@
 
   function bindArt(node, url) {
     let gate = null;
+    const mark = (u) => {
+      rememberDecoded(node.getAttribute("src") || node.currentSrc);
+      shown[u] = true;
+    };
     const arm = (u) => {
       gate?.abort();
       gate = new AbortController();
       if (node.complete && node.naturalWidth > 0) {
-        shown[u] = true;
+        mark(u);
         return;
       }
-      node.addEventListener("load", () => (shown[u] = true), { once: true, signal: gate.signal });
+      node.addEventListener("load", () => mark(u), { once: true, signal: gate.signal });
       node.addEventListener("error", () => (failed[u] = true), { once: true, signal: gate.signal });
     };
     arm(url);
@@ -100,10 +123,10 @@
     {#if tier === "mosaic"}
       {#each pool as url (url)}
         {@const cellSrc = coverUrl(url, mosaicCellSize)}
-        <img use:bindArt={url} class:fresh={!shown[url]} src={cellSrc} crossorigin={imageCrossOrigin(cellSrc)} alt="" width={Math.round(size / 2)} height={Math.round(size / 2)} draggable="false" loading="lazy" decoding="async" />
+        <img use:bindArt={url} class:fresh={!isShown(url, cellSrc)} src={cellSrc} crossorigin={imageCrossOrigin(cellSrc)} alt="" width={Math.round(size / 2)} height={Math.round(size / 2)} draggable="false" loading="lazy" decoding="async" />
       {/each}
     {:else}
-      <img use:bindArt={primary} class:fresh={!shown[primary]} src={primarySrc} crossorigin={imageCrossOrigin(primarySrc)} alt={name} width={size} height={size} draggable="false" loading="lazy" decoding="async" />
+      <img use:bindArt={primary} class:fresh={!isShown(primary, primarySrc)} src={primarySrc} crossorigin={imageCrossOrigin(primarySrc)} alt={name} width={size} height={size} draggable="false" loading="lazy" decoding="async" />
     {/if}
   </span>
 {:else}

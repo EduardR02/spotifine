@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 globalThis.$state = Object.assign((v) => v, { raw: (v) => v });
+globalThis.$derived = Object.assign((v) => v, { by: (fn) => fn() });
 const { applyPlayback, isCached, clearCache, api, playback } = await import("./state.svelte.js");
 
 const track = (id, cached = false) => ({ id, uri: `spotify:track:${id}`, name: id, cached });

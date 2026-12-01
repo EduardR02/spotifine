@@ -34,6 +34,9 @@ const LOCAL_MOCK = new Set([
   "set_repeat",
   "set_playback_speed",
   "play_queue_index",
+  "playlist_queue_status",
+  "resume_playlist_queue",
+  "play_only_track",
   "remove_queue",
   "move_queue",
   "clear_queue",
@@ -202,23 +205,20 @@ export async function createRealMode(h) {
         return h.playPlaylistRow(args, (rows, context) =>
           rows.map((track) => ({ ...clone(track), context: track.context || context })));
       case "play_queue": {
-        playback.queue = Array.isArray(args.queue)
+        const rows = Array.isArray(args.queue)
           ? args.queue.map((track) => ({ ...clone(track), context: track.context || args.context || "" }))
           : [];
         let start = Number(args.index ?? 0);
         if (args.automaticStart) {
-          for (let step = 0; step < playback.queue.length; step += 1) {
-            const at = (start + step) % playback.queue.length;
-            if (!playback.queue[at].unavailable) {
+          for (let step = 0; step < rows.length; step += 1) {
+            const at = (start + step) % rows.length;
+            if (!rows[at].unavailable) {
               start = at;
               break;
             }
           }
         }
-        setCurrent(start);
-        h.redrawShuffleBag();
-        playback.playing = true;
-        playback.preview = false;
+        h.installQueue(rows, start, args.startPaused);
         emitState();
         return null;
       }

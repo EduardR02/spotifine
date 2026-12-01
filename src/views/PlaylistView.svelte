@@ -54,7 +54,7 @@
   import SkeletonRows from "../components/SkeletonRows.svelte";
   import { coverTone } from "../lib/covertone.svelte.js";
   import { detailArtSize } from "../lib/layout.js";
-  import { occurrenceKeys, occurrenceIdentity } from "../lib/occurrence-keys.js";
+  import { occurrenceKeys, occurrenceIdentity, playlistOccurrenceRanks } from "../lib/occurrence-keys.js";
   import HeaderMenu from "../components/HeaderMenu.svelte";
   import PlaylistActions, { playlistRequest } from "../components/PlaylistActions.svelte";
 
@@ -129,19 +129,86 @@
   const shownTrackKeys = $derived(found ? found.keys : sortedTrackKeys);
   const playlistId = $derived(pl?.id);
   const playlistRevision = $derived(pl?.snapshot_id);
+  const localPlaylist = $derived(
+    route.name === "playlist" && !!playlistId && route.id === playlistId && !playback.output_device_id
+    && playback.ready && playback.auth_state === "ready" && !!session.username,
+  );
+  let queueStatusRefresh = $state(0);
+  const queueStatusTarget = $derived(localPlaylist ? {
+    id: playlistId, account: session.username, epoch: session.accountEpoch,
+    revision: playback.queue_revision, order: playback.order_revision, shuffle: playback.shuffle,
+    context: playback.context, refresh: queueStatusRefresh,
+  } : null);
+  let queueStatusReply = $state.raw(null);
+  const queueStatus = $derived.by(() => {
+    const target = queueStatusTarget;
+    const reply = queueStatusReply;
+    if (!target || !reply) return null;
+    if (reply.target === target) return reply.status;
+    if (reply.target.id === target.id && reply.target.account === target.account && reply.target.epoch === target.epoch) {
+      return reply.status;
+    }
+    return null;
+  });
+  let resuming = $state.raw(null);
+  const resumeBusy = $derived(resuming?.id === playlistId && resuming?.epoch === session.accountEpoch);
+  const resumeUnavailable = $derived(detail.playlistMembershipUnavailable
+    ? "Could not verify this playlist. Reopen it to try again."
+    : pl?.membership_fresh !== true ? "Checking this playlist for changes…" : "");
+
+  $effect(() => {
+    const target = queueStatusTarget;
+    if (!target) return;
+    let live = true;
+    const accept = (status) => {
+      if (live && target === queueStatusTarget) queueStatusReply = { target, status };
+    };
+    api.playlistQueueStatus(target.id).then(accept, () => accept("none"));
+    return () => { live = false; };
+  });
+
   const rowQueue = $derived.by(() => {
     playlistRevision;
-    return new PlaylistRowQueue(sortedTracks, `playlist:${playlistId ?? ""}`);
+    const origin = reorderSession?.rows === tracks ? reorderSession.origin : null;
+    const context = `playlist:${playlistId ?? ""}`;
+    if (sorted.order === null && !origin) return new PlaylistRowQueue(sortedTracks, context);
+    const sourceRows = origin?.rows ?? tracks;
+    const sourceKeys = origin?.tokens ?? baseKeys;
+    const projectedKeys = sortedTrackKeys;
+    let ranks;
+    return new PlaylistRowQueue(sortedTracks, context, () => ranks ??= playlistOccurrenceRanks(sourceRows, sourceKeys, projectedKeys));
+  });
+  const sortedTrackIndexByUri = $derived.by(() => {
+    const map = new Map();
+    for (let i = 0; i < sortedTracks.length; i++) {
+      const uri = sortedTracks[i]?.uri;
+      if (!uri) continue;
+      const prev = map.get(uri);
+      if (prev === undefined) map.set(uri, i);
+      else if (typeof prev === "number") map.set(uri, [prev, i]);
+      else prev.push(i);
+    }
+    return map;
   });
   const playingRow = $derived.by(() => {
-    if (!isPlayingSource(rowQueue.context)) return -1;
+    if (!playingThis || !matchingSource) return -1;
     let at = playback.current_index;
     if (!rowQueue.installed) {
+      const current = queueStatus === "active" ? playback.queue[at] : null;
+      const uri = playback.current_uri;
+      const matchAdded = current?.uri === uri;
+      const targetAdded = matchAdded ? (current.added_at ?? null) : null;
+      const hit = uri ? sortedTrackIndexByUri.get(uri) : undefined;
       at = -1;
-      for (let i = 0; i < sortedTracks.length; i++) {
-        if (sortedTracks[i].uri !== playback.current_uri) continue;
-        if (at !== -1) return -1;
-        at = i;
+      if (typeof hit === "number") {
+        if (!matchAdded || (sortedTracks[hit].added_at ?? null) === targetAdded) at = hit;
+      } else if (hit) {
+        for (let k = 0; k < hit.length; k++) {
+          const i = hit[k];
+          if (matchAdded && (sortedTracks[i].added_at ?? null) !== targetAdded) continue;
+          if (at !== -1) return -1;
+          at = i;
+        }
       }
     }
     return found ? found.at.indexOf(at) : at;
@@ -240,9 +307,13 @@
           }
           const list = fresh.tracks.slice();
           const freshTokens = occurrenceKeys(list);
-          s.tokens = freshTokens.length === s.confirmedTokens.length
-            && freshTokens.every((t, i) => occurrenceIdentity(t) === occurrenceIdentity(s.confirmedTokens[i]))
-            ? s.confirmedTokens.slice() : freshTokens;
+          if (freshTokens.length === s.confirmedTokens.length
+            && freshTokens.every((t, i) => occurrenceIdentity(t) === occurrenceIdentity(s.confirmedTokens[i]))) {
+            s.tokens = s.confirmedTokens.slice();
+          } else {
+            s.origin = { rows: fresh.tracks, tokens: freshTokens };
+            s.tokens = freshTokens.slice();
+          }
           s.confirmedTokens = s.tokens.slice();
           for (const pending of s.pending.splice(0)) {
             const from = s.tokens.indexOf(pending.token);
@@ -279,13 +350,14 @@
     if (!reorderSession || reorderSession.id !== id || (!reorderSession.pending.length && reorderSession.rows !== list)) {
       const tokens = occurrenceKeys(list);
       reorderSession = {
-        id, tokens, confirmedTokens: tokens.slice(), pending: [], running: false,
+        id, tokens, origin: { rows: list, tokens }, confirmedTokens: tokens.slice(), pending: [], running: false,
         startSnapshot: pl.snapshot_id, successes: 0, refreshGeneration: 0, cancelRefresh: null,
       };
     }
     const s = reorderSession;
     const rows = list.slice();
     move(rows, actualFrom, actualTo);
+    s.tokens = s.tokens.slice();
     move(s.tokens, actualFrom, actualTo);
     showOrder(rows);
     s.pending.push({
@@ -455,22 +527,64 @@
     finally { delete recommendationAdds[key]; }
   }
 
-  function playQueue(_queue, index, options = undefined) {
+  function recordPlaylistPlay(id, epoch) {
+    if (!id || epoch !== sessionEpoch()) return;
+    promotePlaylist(id, { played: true });
+    api.touchPlaylist(id).catch(() => {});
+  }
+
+  function playQueue(index, options = undefined) {
     const sourceId = pl?.id, epoch = sessionEpoch();
     return rowQueue.play(index, options).then((played) => {
-      if (played === false || !sourceId || epoch !== sessionEpoch()) return;
-      promotePlaylist(sourceId, { played: true });
-      api.touchPlaylist(sourceId).catch(() => {});
+      if (played) recordPlaylistPlay(sourceId, epoch);
     });
   }
 
   function playFrom(i) {
     if (!pl) return;
     const at = found ? found.at[i] : i;
-    if (sortedTracks[at]) playQueue(sortedTracks, at).catch(() => {});
+    if (sortedTracks[at]) playQueue(at).catch(() => {});
   }
 
-  const playingThis = $derived(isPlayingSource(`playlist:${pl?.id ?? ""}`));
+  const matchingSource = $derived(isPlayingSource(rowQueue.context));
+  const sourceStatusPending = $derived(localPlaylist && queueStatus === null);
+  // The detour carries its playlist source for song edits, not for the header's transport toggle.
+  const playingThis = $derived(queueStatus === "active"
+    || (matchingSource && !sourceStatusPending && queueStatus !== "saved" && queueStatus !== "detour"));
+
+  async function resumeQueue() {
+    const target = queueStatusTarget;
+    if (!target || queueStatus !== "saved" || resumeBusy || resumeUnavailable) return;
+    let members = null;
+    if (pl.rows_complete === true) {
+      members = [];
+      for (const track of tracks) {
+        if (track.uri) members.push([track.uri, track.added_at ?? null]);
+      }
+    }
+    resuming = target;
+    try {
+      await api.resumePlaylistQueue(target.id, members);
+      recordPlaylistPlay(target.id, target.epoch);
+    } catch (error) {
+      if (localPlaylist && target.id === playlistId && target.epoch === sessionEpoch()) {
+        ui.error = String(error?.message ?? error);
+      }
+    } finally {
+      if (resuming === target) resuming = null;
+      if (localPlaylist && target.id === playlistId && target.epoch === sessionEpoch()) queueStatusRefresh++;
+    }
+  }
+
+  function playOnly(track) {
+    if (!localPlaylist) return;
+    const target = queueStatusTarget;
+    api.playOnlyTrack(track, rowQueue.context).catch((error) => {
+      if (localPlaylist && target.id === playlistId && target.epoch === sessionEpoch()) {
+        ui.error = String(error?.message ?? error);
+      }
+    });
+  }
 
   // Live skip overlay preserving optimistic order against authoritative snapshots.
   const excludedSnapshot = $derived(pl?.excluded_track_ids ?? null);
@@ -529,14 +643,20 @@
 
   function playOrToggle() {
     if (playingThis) togglePlay();
-    else if (sortedTracks.length && automaticStartIndex >= 0) playQueue(sortedTracks, automaticStartIndex, { automaticStart: true }).catch(() => {});
+    else if (automaticStartIndex >= 0) playQueue(automaticStartIndex, { automaticStart: true }).catch(() => {});
   }
 
   async function shufflePlay() {
-    if (!sortedTracks.length || automaticStartIndex < 0) return;
+    const index = automaticStartIndex;
+    if (index < 0) return;
+    const output = playback.output_device_id;
+    const queue = rowQueue;
     try {
-      await api.setShuffle(true);
-      await playQueue(sortedTracks, automaticStartIndex, { automaticStart: true });
+      if (output) {
+        await api.setShuffle(true);
+        if (queue !== rowQueue || output !== playback.output_device_id) return;
+      }
+      await playQueue(index, { automaticStart: true, forceShuffle: !output });
     } catch {}
   }
 
@@ -642,12 +762,18 @@
     {tracks}
     {playingThis}
     onPlay={playOrToggle}
+    playDisabled={!tracks.length || sourceStatusPending}
     onShuffle={shufflePlay}
     bind:actionsElement={headerActions}
   >
     {#snippet byline()}
       <button class="who" title="Open {pl.owner}'s profile" onclick={() => navigate("profile", pl.owner_id || pl.owner)}>{pl.owner}</button>
     {/snippet}
+    {#if queueStatus === "saved"}
+      <button class="pill" disabled={resumeBusy || !!resumeUnavailable} aria-busy={resumeBusy}
+        title={resumeUnavailable || undefined} aria-describedby={resumeUnavailable ? "resume-queue-note" : undefined} onclick={resumeQueue}>Resume queue</button>
+      {#if resumeUnavailable}<span id="resume-queue-note" class="sr-only">{resumeUnavailable}</span>{/if}
+    {/if}
     <HeaderMenu label="Playlist actions">
       {#snippet children(close)}
         <PlaylistActions playlist={pl} trackCount={tracks.length} {close} onRename={startRename} onCleanup={() => (cleanupId = pl.id)} onDelete={requestDelete} />
@@ -678,6 +804,7 @@
         trackKeys={shownTrackKeys}
         projectedCurrent={playingRow}
         {playFrom}
+        onPlayOnly={localPlaylist ? playOnly : null}
         playlistId={editable ? pl.id : null}
         queueContext={`playlist:${pl?.id ?? ""}`}
         showAdded

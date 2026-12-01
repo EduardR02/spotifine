@@ -76,6 +76,13 @@ Songs can be added or reordered by drag and drop, cleaned up in bulk by rules
 (artist, album, title, length) with a preview of what goes, and browsed with
 Spotify's playlist recommendations underneath.
 
+On **This computer**, **Resume queue** in a playlist picks up the suspended run
+at the same song and position, with the same remaining shuffle order. The last
+10 playlist runs are kept per account, including across restarts. Use **Play only
+this song** in a row's menu for a detour without changing the saved run. When
+playlist changes can be verified, removed songs drop out of the saved run;
+added songs wait for a fresh run.
+
 Some extra things I added because we control playback here:
 
 - Paste a shared Spotify link (song, album, artist, playlist, podcast, episode

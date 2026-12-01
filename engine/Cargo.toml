@@ -38,7 +38,7 @@ rand = { version = "0.9", default-features = false, features = ["thread_rng"] }
 # get_access_token). Feature flags mirror librespot-oauth's so the shared
 # reqwest/oauth2 dependency graphs stay unified.
 oauth2 = { version = "5.0", default-features = false, features = ["reqwest", "reqwest-blocking"] }
-reqwest = { version = "0.12", default-features = false, features = ["native-tls", "system-proxy"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "native-tls-alpn", "http2", "system-proxy"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha1 = "0.10"

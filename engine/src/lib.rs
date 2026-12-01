@@ -10,6 +10,7 @@ pub mod edits;
 mod engine;
 pub mod follow;
 mod history;
+mod playlist_queue;
 #[cfg(any(windows, target_os = "macos"))]
 mod output_device;
 mod resample;
@@ -103,6 +104,13 @@ enum ActorRequest {
     QueueMetadata {
         context: Option<String>,
         reply: oneshot::Sender<Result<QueueMetadata, String>>,
+    },
+    PlaylistQueueStatus {
+        playlist_id: String,
+        reply: oneshot::Sender<&'static str>,
+    },
+    CheckpointPlaylistQueue {
+        reply: oneshot::Sender<Result<(), String>>,
     },
     GetHistory {
         query: HistoryQuery,
@@ -237,6 +245,16 @@ impl EngineHandle {
             .await?
     }
 
+    /// Reports an active run, a saved run, a current one-song detour, or no run.
+    pub async fn playlist_queue_status(&self, playlist_id: String) -> Result<&'static str, String> {
+        self.call(|reply| ActorRequest::PlaylistQueueStatus { playlist_id, reply }).await
+    }
+
+    /// Persists an exact bookmark without interrupting the current local run.
+    pub async fn checkpoint_playlist_queue(&self) -> Result<(), String> {
+        self.call(|reply| ActorRequest::CheckpointPlaylistQueue { reply }).await?
+    }
+
     pub async fn get_history(&self, query: HistoryQuery) -> Result<HistoryPage, String> {
         self.call(|reply| ActorRequest::GetHistory { query, reply })
             .await?
@@ -320,6 +338,14 @@ fn drain_audio_cache_events(
     changed
 }
 
+async fn finish_cache_install(task: &mut Option<tokio::task::JoinHandle<()>>) {
+    if let Some(handle) = task.take() {
+        if let Err(error) = handle.await {
+            log::warn!("audio cache initialization worker failed: {error}");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_actor(
     mut requests: mpsc::UnboundedReceiver<ActorRequest>,
@@ -341,12 +367,12 @@ async fn run_actor(
     let _ = AudioFetchParams::set(audio_fetch_params());
     audio::install_signal_sender(audio_sender);
     librespot_audio::install_cache_event_sender(audio_cache_sender);
-    let cached_files =
-        librespot_audio::install_audio_cache(&cache, config.audio_cache_limit_bytes);
-    cache_index::install(config.state_directory.join("audio-index.json"), cached_files);
     let connect_service = connect::ConnectService::default();
 
     let state_directory = config.state_directory.clone();
+    let cache_for_install = cache.clone();
+    let cache_limit = config.audio_cache_limit_bytes;
+    let cache_index_path = state_directory.join("audio-index.json");
     let mut engine = Engine::new(
         events,
         cache,
@@ -374,8 +400,18 @@ async fn run_actor(
     #[cfg(not(any(windows, target_os = "macos")))]
     drop(output_sender);
 
+    // Start Spotify authentication immediately, then walk the audio and
+    // waveform caches concurrently on blocking workers so cold-start login is
+    // never stalled behind directory crawls.
     engine.start_authentication(auth_sender.clone());
+    let mut cache_install_task = Some(tokio::task::spawn_blocking(move || {
+        let cached_files = librespot_audio::install_audio_cache(&cache_for_install, cache_limit);
+        cache_index::install(cache_index_path, cached_files);
+    }));
+    waveform_service.warm_disk_cache();
+
     if engine.emit_state().is_err() {
+        finish_cache_install(&mut cache_install_task).await;
         engine.shutdown();
         return;
     }
@@ -394,6 +430,7 @@ async fn run_actor(
                             let _ = tx.send(Err("waveform service is shutting down".to_owned()));
                         }
                     }
+                    finish_cache_install(&mut cache_install_task).await;
                     engine.drain_spotify_listening(&mut player_receiver).await;
                     engine.shutdown();
                     break;
@@ -402,6 +439,7 @@ async fn run_actor(
                     && engine.tick_session_health(&auth_sender)
                     && engine.emit_state().is_err()
                 {
+                    finish_cache_install(&mut cache_install_task).await;
                     engine.shutdown();
                     break;
                 }
@@ -412,8 +450,10 @@ async fn run_actor(
                                 let _ = tx.send(Err("waveform service is shutting down".to_owned()));
                             }
                         }
+                        finish_cache_install(&mut cache_install_task).await;
                         engine.drain_spotify_listening(&mut player_receiver).await;
                         engine.shutdown();
+                        let _ = engine.flush_playlist_checkpoints().await;
                         let _ = reply.send(());
                         break;
                     }
@@ -444,6 +484,12 @@ async fn run_actor(
                     }
                     ActorRequest::QueueMetadata { context, reply } => {
                         let _ = reply.send(engine.queue_metadata(context.as_deref()));
+                    }
+                    ActorRequest::PlaylistQueueStatus { playlist_id, reply } => {
+                        let _ = reply.send(engine.playlist_queue_status(&playlist_id));
+                    }
+                    ActorRequest::CheckpointPlaylistQueue { reply } => {
+                        let _ = reply.send(engine.checkpoint_playlist_queue().await);
                     }
                     ActorRequest::GetHistory { query, reply } => {
                         let reader = engine.history_reader();
@@ -502,6 +548,9 @@ async fn run_actor(
                         }
                     }
                     ActorRequest::Command { command, reply } => {
+                        if matches!(command, EngineCommand::ClearAudioCache) {
+                            finish_cache_install(&mut cache_install_task).await;
+                        }
                         let result = engine.process_command(command, &auth_sender).await;
                         let changed = matches!(result, Ok(true));
                         let outcome = result.map(|changed| CommandOutcome {
@@ -511,6 +560,7 @@ async fn run_actor(
                         });
                         if changed && engine.emit_state().is_err() {
                             let _ = reply.send(outcome);
+                            finish_cache_install(&mut cache_install_task).await;
                             engine.shutdown();
                             break;
                         }
@@ -519,11 +569,15 @@ async fn run_actor(
                 }
             }
             Some(signal) = auth_receiver.recv() => {
-                if engine.on_auth_signal(signal, player_sender.clone())
-                    && engine.emit_state().is_err()
-                {
-                    engine.shutdown();
-                    break;
+                // Ensure the audio cache index and size limiter finish initializing
+                // before the authenticated session or player is exposed.
+                finish_cache_install(&mut cache_install_task).await;
+                if engine.on_auth_signal(signal, player_sender.clone()) {
+                    engine.load_playlist_checkpoints().await;
+                    if engine.emit_state().is_err() {
+                        engine.shutdown();
+                        break;
+                    }
                 }
             }
             Some(signal) = player_receiver.recv() => {
@@ -602,6 +656,7 @@ async fn run_actor(
             }
         }
     }
+    let _ = engine.flush_playlist_checkpoints().await;
 }
 
 async fn wait_for_work(deadline: Option<std::time::Instant>) {

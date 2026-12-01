@@ -15,6 +15,19 @@ export function occurrenceIdentity(key) {
   return key.slice(0, key.lastIndexOf(SEPARATOR));
 }
 
+/** Project the native (URI, added_at) ranks onto the visible queue order. */
+export function playlistOccurrenceRanks(rows, canonicalKeys, projectedKeys) {
+  const counts = new Map(), ranks = new Map();
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const identity = `${row.uri ?? ""}${SEPARATOR}${row.added_at ?? ""}`;
+    const rank = counts.get(identity) ?? 0;
+    counts.set(identity, rank + 1);
+    ranks.set(canonicalKeys[i], rank);
+  }
+  return projectedKeys.map((key) => ranks.get(key));
+}
+
 /** Lazy index of key positions and identity multiplicities. */
 export function occurrences(keys) {
   let indices = null;

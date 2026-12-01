@@ -49,10 +49,17 @@ fn file_from_hex(hex: &str) -> Option<FileId> {
     Some(FileId::from_raw(&bytes))
 }
 
-pub(crate) fn on_disk(cache: &Cache, file_id: FileId) -> bool {
+pub(crate) fn on_disk_fs(cache: &Cache, file_id: FileId) -> bool {
     cache
         .file_path(file_id)
         .is_some_and(|path| std::fs::exists(path).unwrap_or(false))
+}
+
+pub(crate) fn on_disk(cache: &Cache, file_id: FileId) -> bool {
+    librespot_audio::with_cached_files(cache, |cached| match cached {
+        Some(files) => files.contains(&file_id),
+        None => on_disk_fs(cache, file_id),
+    })
 }
 
 fn is_dirty() -> bool {
@@ -169,7 +176,10 @@ pub fn cached_among<'a>(
     ids: impl IntoIterator<Item = &'a str>,
     cache: &Cache,
 ) -> Option<Vec<String>> {
-    cached_among_by(&INDEX, ids, |file_id| on_disk(cache, file_id))
+    librespot_audio::with_cached_files(cache, |cached| match cached {
+        Some(files) => cached_among_by(&INDEX, ids, |file_id| files.contains(&file_id)),
+        None => cached_among_by(&INDEX, ids, |file_id| on_disk_fs(cache, file_id)),
+    })
 }
 
 fn cached_among_by<'a>(
@@ -224,28 +234,32 @@ fn cached_among_by<'a>(
 fn write_pending_now() -> bool {
     let _write = WRITE_LOCK.lock().expect("cache index write mutex poisoned");
     loop {
-        let (path, bytes) = {
+        let (path, snapshot) = {
             let mut guard = INDEX.lock().expect("cache index mutex poisoned");
             let Some(index) = guard.as_mut().filter(|index| index.dirty) else {
                 return true;
             };
-            let stored = Stored {
-                tracks: index
-                    .tracks
-                    .iter()
-                    .map(|(track, files)| {
-                        (
-                            track.clone(),
-                            files.iter().copied().filter_map(file_hex).collect(),
-                        )
-                    })
-                    .collect(),
-            };
-            let Ok(bytes) = serde_json::to_vec(&stored) else {
-                return true;
-            };
+            let snapshot: Vec<(String, Arc<Vec<FileId>>)> = index
+                .tracks
+                .iter()
+                .map(|(track, files)| (track.clone(), Arc::clone(files)))
+                .collect();
             index.dirty = false;
-            (index.path.clone(), bytes)
+            (index.path.clone(), snapshot)
+        };
+        let stored = Stored {
+            tracks: snapshot
+                .into_iter()
+                .map(|(track, files)| {
+                    (
+                        track,
+                        files.iter().copied().filter_map(file_hex).collect(),
+                    )
+                })
+                .collect(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&stored) else {
+            return true;
         };
         if let Err(error) = crate::atomic::write_bytes_atomic(&path, &bytes, false) {
             eprintln!("could not save the audio cache index: {error}");

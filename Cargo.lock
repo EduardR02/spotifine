@@ -4059,10 +4059,12 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
  "hyper",
+ "hyper-rustls",
  "hyper-tls",
  "hyper-util",
  "js-sys",
@@ -4825,7 +4827,7 @@ dependencies = [
 
 [[package]]
 name = "spotifine"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "auto-launch",
  "base64 0.22.1",

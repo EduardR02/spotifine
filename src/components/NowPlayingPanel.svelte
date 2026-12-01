@@ -51,6 +51,7 @@
   let headOver = $state(false);
 
   let loops = $state.raw({});
+  let decodedLoops = $state.raw({});
   const frontEl = $derived(loops[shown.loop] ?? null);
   let panelEl = $state(null);
   let scrollEl = $state(null);
@@ -101,6 +102,7 @@
       enabled: appSettings.animated_canvas && !frame.reducedMotion,
       visible: open && frame.visible,
       ahead: aheadKey,
+      ready: playback.ready === true && playback.auth_state === "ready",
     };
     untrack(() => canvasOwner.update(update));
   });
@@ -112,16 +114,21 @@
   let leavingUnder = $state(false);
   let leaveTimer = 0;
   $effect(() => () => clearTimeout(leaveTimer));
-  const sources = $derived([...new Set([leaving, shown.loop, canvasUrl, warmUrl])].filter(Boolean));
+  const sources = $derived(open ? [...new Set([leaving, shown.loop, canvasUrl, warmUrl])].filter(Boolean) : []);
 
   // Unload removed video elements immediately to release hardware decoders.
   function holdLoop(node, source) {
     loops = { ...loops, [source]: node };
+    if (node.readyState >= 2) decodedLoops = { ...decodedLoops, [source]: node };
     return {
       destroy() {
         if (loops[source] === node) {
           const { [source]: _, ...rest } = loops;
           loops = rest;
+        }
+        if (decodedLoops[source] === node) {
+          const { [source]: _, ...rest } = decodedLoops;
+          decodedLoops = rest;
         }
         node.removeAttribute("src");
         node.load();
@@ -130,7 +137,11 @@
   }
 
   function handleCanvasReady(event) {
-    canvasOwner.arrive(event.currentTarget.getAttribute("src"));
+    const source = event.currentTarget.getAttribute("src");
+    if (source && decodedLoops[source] !== event.currentTarget) {
+      decodedLoops = { ...decodedLoops, [source]: event.currentTarget };
+    }
+    canvasOwner.arrive(source);
   }
 
   function handleCanvasError(event) {
@@ -163,7 +174,8 @@
   });
 
   $effect(() => {
-    haze.video = open && hazeSource === "video" && canvasUrl && shown.loop === canvasUrl ? frontEl : null;
+    const readyEl = frontEl && decodedLoops[shown.loop] === frontEl ? frontEl : null;
+    haze.video = open && hazeSource === "video" && canvasUrl && shown.loop === canvasUrl ? readyEl : null;
   });
 
   // Cap Canvas upscale at CANVAS_LIMIT device pixels per video pixel; dissolve floating edges into haze.
@@ -182,9 +194,10 @@
   const DISSOLVE_STOPS = [
     [0, 0], [0.15, 0.06], [0.3, 0.22], [0.5, 0.5], [0.7, 0.78], [0.85, 0.94], [1, 1],
   ];
-  const EDGE_CPU = { willReadFrequently: true };
-  let edgeMaskScratch = null;
+  let edgeMaskCanvases = [null, null, null, null];
+  let edgeMaskCache = { layout: null, dpr: 0, specs: null };
   let detailsScratch = null;
+  let detailsOffsetTop = 0;
 
   function drawHazeSlice(ctx, dx, dy, dw, dh, winX, winY, winW, winH) {
     const src = hazeBackdrop?.canvas;
@@ -218,23 +231,64 @@
   function paintEdgeStrips() {
     const layout = floatLayout;
     if (!layout) return;
+    const dpr = frame.dpr;
+    const scale = Math.min(dpr, 1.5);
     const { box, x0, x1, y0, y1, floatX, floatY, dx, dy } = layout;
-    const vw = Math.max(0, x1 - x0);
-    const midTop = floatY ? y0 + dy : y0;
-    const midH = Math.max(0, (floatY ? y1 - dy : y1) - midTop);
-    const topStart = Math.max(0, y0 - 1);
-    const botStart = floatY ? Math.max(0, y1 - dy) : 0;
-    const leftStart = Math.max(0, x0 - 1);
-    const rightStart = floatX ? Math.max(0, x1 - dx) : 0;
 
-    const specs = [
-      floatY && { x: x0, y: topStart, w: vw, h: Math.max(0, y0 + dy - topStart), horiz: true, start: true, pad: y0 - topStart },
-      floatY && { x: x0, y: botStart, w: vw, h: Math.max(0, Math.min(box.height, y1 + 1) - botStart), horiz: true, start: false },
-      floatX && { x: leftStart, y: midTop, w: Math.max(0, x0 + dx - leftStart), h: midH, horiz: false, start: true, pad: x0 - leftStart },
-      floatX && { x: rightStart, y: midTop, w: Math.max(0, Math.min(box.width, x1 + 1) - rightStart), h: midH, horiz: false, start: false },
-    ];
+    if (edgeMaskCache.layout !== layout || edgeMaskCache.dpr !== dpr) {
+      const vw = Math.max(0, x1 - x0);
+      const midTop = floatY ? y0 + dy : y0;
+      const midH = Math.max(0, (floatY ? y1 - dy : y1) - midTop);
+      const topStart = Math.max(0, y0 - 1);
+      const botStart = floatY ? Math.max(0, y1 - dy) : 0;
+      const leftStart = Math.max(0, x0 - 1);
+      const rightStart = floatX ? Math.max(0, x1 - dx) : 0;
 
-    const scale = Math.min(frame.dpr, 1.5);
+      const specs = [
+        floatY && { x: x0, y: topStart, w: vw, h: Math.max(0, y0 + dy - topStart), horiz: true, start: true, pad: y0 - topStart },
+        floatY && { x: x0, y: botStart, w: vw, h: Math.max(0, Math.min(box.height, y1 + 1) - botStart), horiz: true, start: false },
+        floatX && { x: leftStart, y: midTop, w: Math.max(0, x0 + dx - leftStart), h: midH, horiz: false, start: true, pad: x0 - leftStart },
+        floatX && { x: rightStart, y: midTop, w: Math.max(0, Math.min(box.width, x1 + 1) - rightStart), h: midH, horiz: false, start: false },
+      ];
+
+      for (let i = 0; i < 4; i++) {
+        const spec = specs[i];
+        if (!spec || spec.w <= 0 || spec.h <= 0) continue;
+        const W = Math.max(1, Math.round(spec.w * scale));
+        const H = Math.max(1, Math.round(spec.h * scale));
+        spec.W = W;
+        spec.H = H;
+        const mask = (edgeMaskCanvases[i] ??= document.createElement("canvas"));
+        if (mask.width !== W) mask.width = W;
+        if (mask.height !== H) mask.height = H;
+        const m = mask.getContext("2d");
+        if (!m) continue;
+
+        m.setTransform(1, 0, 0, 1, 0, 0);
+        m.globalCompositeOperation = "source-over";
+        m.clearRect(0, 0, W, H);
+        const k = spec.horiz ? H / spec.h : W / spec.w;
+        const span = spec.horiz ? dy : dx;
+        const [a, b] = spec.start ? [spec.pad * k, (spec.pad + span) * k] : [span * k, 0];
+        const g = spec.horiz ? m.createLinearGradient(0, a, 0, b) : m.createLinearGradient(a, 0, b, 0);
+        addRampStops(g, 0, 1);
+        m.fillStyle = g;
+        m.fillRect(0, 0, W, H);
+
+        if (spec.horiz && floatX && dx > 0) {
+          const gx = m.createLinearGradient(0, 0, W, 0);
+          const fx = Math.min(0.5, dx / spec.w);
+          addRampStops(gx, 0, fx);
+          addRampStops(gx, 1 - fx, 1, true);
+          m.globalCompositeOperation = "destination-in";
+          m.fillStyle = gx;
+          m.fillRect(0, 0, W, H);
+        }
+      }
+      edgeMaskCache = { layout, dpr, specs };
+    }
+
+    const { specs } = edgeMaskCache;
     for (let i = 0; i < 4; i++) {
       const canvas = edgeEls[i];
       const spec = specs[i];
@@ -243,6 +297,8 @@
         canvas.hidden = true;
         continue;
       }
+      const mask = edgeMaskCanvases[i];
+      if (!mask) continue;
       canvas.hidden = false;
       Object.assign(canvas.style, {
         left: `${round(spec.x)}px`,
@@ -250,51 +306,28 @@
         width: `${round(spec.w)}px`,
         height: `${round(spec.h)}px`,
       });
-      const W = Math.max(1, Math.round(spec.w * scale));
-      const H = Math.max(1, Math.round(spec.h * scale));
+      const { W, H } = spec;
       if (canvas.width !== W) canvas.width = W;
       if (canvas.height !== H) canvas.height = H;
-      const ctx = canvas.getContext("2d", EDGE_CPU);
-      const mask = (edgeMaskScratch ??= document.createElement("canvas"));
-      if (mask.width !== W) mask.width = W;
-      if (mask.height !== H) mask.height = H;
-      const m = mask.getContext("2d", EDGE_CPU);
-      if (!ctx || !m) continue;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) continue;
 
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.globalCompositeOperation = "copy";
       drawHazeSlice(ctx, 0, 0, W, H, box.left + spec.x, box.top + spec.y, spec.w, spec.h);
-
-      m.setTransform(1, 0, 0, 1, 0, 0);
-      m.globalCompositeOperation = "source-over";
-      m.clearRect(0, 0, W, H);
-      const k = spec.horiz ? H / spec.h : W / spec.w;
-      const span = spec.horiz ? dy : dx;
-      const [a, b] = spec.start ? [spec.pad * k, (spec.pad + span) * k] : [span * k, 0];
-      const g = spec.horiz ? m.createLinearGradient(0, a, 0, b) : m.createLinearGradient(a, 0, b, 0);
-      addRampStops(g, 0, 1);
-      m.fillStyle = g;
-      m.fillRect(0, 0, W, H);
-
-      if (spec.horiz && floatX && dx > 0) {
-        const gx = m.createLinearGradient(0, 0, W, 0);
-        const fx = Math.min(0.5, dx / spec.w);
-        addRampStops(gx, 0, fx);
-        addRampStops(gx, 1 - fx, 1, true);
-        m.globalCompositeOperation = "destination-in";
-        m.fillStyle = gx;
-        m.fillRect(0, 0, W, H);
-      }
-
       ctx.globalCompositeOperation = "destination-out";
       ctx.drawImage(mask, 0, 0);
       ctx.globalCompositeOperation = "source-over";
     }
   }
 
+  function measureDetailsOffset() {
+    detailsOffsetTop = detailsEl?.offsetTop ?? 0;
+  }
+
   function alignDetailsCanvas() {
     if (!detailsCanvas || !scrollEl || !detailsEl) return;
-    detailsCanvas.style.transform = `translate3d(0, ${scrollEl.scrollTop - detailsEl.offsetTop}px, 0)`;
+    detailsCanvas.style.transform = `translate3d(0, ${scrollEl.scrollTop - detailsOffsetTop}px, 0)`;
   }
 
   // Render frosted details backdrop onto a 96x160 canvas matching --frost-video and --tint-video.
@@ -379,6 +412,7 @@
     const panel = panelEl;
     if (!panel || !stageEl) return;
     const box = panel.getBoundingClientRect();
+    measureDetailsOffset();
     panelMetrics = { left: box.left, top: box.top, width: box.width, height: box.height };
     panel.style.setProperty("--np-h", `${round(box.height)}px`);
     const left = box.left / window.innerWidth;
@@ -449,23 +483,27 @@
     untrack(placeCanvas);
   });
 
-  function observeInScroll(target, onChange, rootMargin) {
+  function observeInScroll(target, onChange, options = undefined) {
     const root = scrollEl;
     if (!root || !target) return undefined;
     const observer = new IntersectionObserver(
-      ([entry]) => onChange(entry.isIntersecting),
-      rootMargin ? { root, rootMargin } : { root },
+      ([entry]) => onChange(entry),
+      options ? { root, ...options } : { root },
     );
     observer.observe(target);
     return () => observer.disconnect();
   }
-  $effect(() => observeInScroll(headSentinel, (hit) => (headOver = !hit), "-56px 0px 0px 0px"));
+  $effect(() => observeInScroll(headSentinel, (entry) => (headOver = !entry.isIntersecting), { rootMargin: "-56px 0px 0px 0px" }));
   $effect(() => {
     if (!open) {
       detailsVisible = false;
       return;
     }
-    const stop = observeInScroll(detailsEl, (hit) => (detailsVisible = hit));
+    const stop = observeInScroll(
+      detailsEl,
+      (entry) => (detailsVisible = entry.isIntersecting && entry.intersectionRect.height > 0),
+      { threshold: [0, 0.001] },
+    );
     if (!stop) {
       detailsVisible = false;
       return;
@@ -474,6 +512,17 @@
       stop();
       detailsVisible = false;
     };
+  });
+  $effect(() => {
+    const details = detailsEl;
+    if (!open || !details) return;
+    measureDetailsOffset();
+    const observer = new ResizeObserver(() => {
+      measureDetailsOffset();
+      if (detailsVisible && videoShown) alignDetailsCanvas();
+    });
+    observer.observe(details);
+    return () => observer.disconnect();
   });
 
   $effect(() => {
@@ -498,30 +547,38 @@
   $effect(() => {
     const root = scrollEl;
     if (!open || !videoShown || !detailsVisible || !root || !detailsCanvas || !detailsEl) return;
+    measureDetailsOffset();
     alignDetailsCanvas();
     root.addEventListener("scroll", alignDetailsCanvas, { passive: true });
     return () => root.removeEventListener("scroll", alignDetailsCanvas);
   });
 
-  // Drive the ~96x160 details blur via requestVideoFrameCallback only while visible and playing.
+  // Drive the ~96x160 details blur via requestVideoFrameCallback (~15fps) only while visible and playing.
+  const DETAILS_BLUR_INTERVAL_MS = 66;
   $effect(() => {
     const video = frontEl;
     const canvas = detailsCanvas;
     const active = open && videoShown && detailsVisible && frame.visible;
     const playing = canvasPlaying;
     void videoGain;
+    void decodedLoops[shown.loop];
     if (!active || !canvas || !video) return;
+    let lastPaint = 0;
     untrack(() => {
       alignDetailsCanvas();
       paintDetailsBlur(video);
+      lastPaint = performance.now();
     });
     if (!playing || typeof video.requestVideoFrameCallback !== "function") return;
     let cancelled = false;
     let handle = 0;
-    const step = () => {
+    const step = (now) => {
       handle = 0;
       if (cancelled || !frame.visible) return;
-      paintDetailsBlur(video);
+      if (now - lastPaint >= DETAILS_BLUR_INTERVAL_MS) {
+        lastPaint = now;
+        paintDetailsBlur(video);
+      }
       handle = video.requestVideoFrameCallback(step);
     };
     handle = video.requestVideoFrameCallback(step);

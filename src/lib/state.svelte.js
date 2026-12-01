@@ -61,6 +61,7 @@ function clearStaleDetail(entry) {
     detail[slot] = slot === "album" ? albumMemory.get(entry.id) ?? null : null;
   }
   detail.error = "";
+  detail.playlistMembershipUnavailable = false;
 }
 
 function applyEntry(entry) {
@@ -275,9 +276,10 @@ function contextTracks(tracks, context) {
 export class PlaylistRowQueue {
   #held = $state.raw(null);
 
-  constructor(rows, context) {
+  constructor(rows, context, getOccurrences = null) {
     this.rows = rows;
     this.context = context;
+    this.getOccurrences = getOccurrences;
     this.epoch = sessionEpoch();
   }
 
@@ -293,25 +295,28 @@ export class PlaylistRowQueue {
     const sessionGen = dataReadGeneration;
     const output = playback.output_device_id;
     const automaticStart = Boolean(options?.automaticStart);
+    const forceShuffle = Boolean(options?.forceShuffle);
     const edits = queueEditGeneration, playing = playingRequestGeneration, seek = seekRequestGeneration;
     const ownsChoice = () => choice === lazyQueue.generation && this.epoch === sessionEpoch() &&
       sessionGen === dataReadGeneration && output === playback.output_device_id;
-    const send = (selection) =>
+    const send = (selection, occurrences = null) =>
       invoke("play_playlist_row", {
         selection,
         index,
         context: this.context,
         ...(automaticStart ? { automaticStart: true } : {}),
+        ...(forceShuffle ? { forceShuffle: true } : {}),
+        ...(occurrences ? { occurrences } : {}),
       });
     let answer;
-    if (this.#held && this.#held.session === sessionGen && this.#held.output === output) {
+    if (!forceShuffle && (!automaticStart || output) && this.#held && this.#held.session === sessionGen && this.#held.output === output) {
       answer = await send({ reuse: this.#held.receipt });
       if (!answer && (!ownsChoice() || edits !== queueEditGeneration ||
         playing !== playingRequestGeneration || seek !== seekRequestGeneration)) return false;
     }
-    if (!answer) answer = await send({ rows: contextTracks(this.rows, this.context) });
-    if (!answer?.receipt) throw new Error("Playlist playback did not acknowledge its queue.");
-    if (ownsChoice()) this.#held = { ...answer, session: sessionGen, output };
+    if (!answer) answer = await send({ rows: contextTracks(this.rows, this.context) }, output ? null : this.getOccurrences?.());
+    if (!answer) throw new Error("Playlist playback did not acknowledge its queue.");
+    if (ownsChoice()) this.#held = answer.receipt ? { ...answer, session: sessionGen, output } : null;
     return true;
   }
 }
@@ -615,6 +620,7 @@ export function applyPlayback(payload) {
     session.username = null;
   } else if (payload.username != null) {
     session.username = payload.username;
+    hydratePersonalizedDiscovery(payload.username);
   }
   const anchored = "position_ms" in payload || rateBoundaryPosition !== null;
   if ("position_ms" in payload) anchorPlayhead(payload.position_ms, { heartbeat: !clockBoundaryChanged });
@@ -651,6 +657,7 @@ export function applySession(payload) {
   } else if (payload.username != null) {
     session.username = payload.username;
     playback.username = payload.username;
+    hydratePersonalizedDiscovery(payload.username);
   }
   if (Object.prototype.hasOwnProperty.call(payload, "error")) session.error = payload.error;
   maybeStartDeferredSearch();
@@ -732,6 +739,7 @@ async function drainLibraryCovers() {
 
 class DetailPayloads {
   playlist = $state.raw(null);
+  playlistMembershipUnavailable = $state(false);
   radio = $state.raw(null);
   album = $state.raw(null);
   artist = $state.raw(null);
@@ -740,15 +748,18 @@ class DetailPayloads {
 export const detail = new DetailPayloads();
 
 let browseSeq = 0;
+let verifiedPlaylist = null;
 
 export function loadDetail(name = route.name, id = route.id) {
   const seq = ++browseSeq;
   const epoch = searchSessionEpoch;
   if (!id) return;
   const slot = detailSlot(name);
+  const heldPlaylist = slot === "playlist" ? detail.playlist : null;
   if (slot === "album" && detail.album && detail.album === albumMemory.peek(id)) return;
   if (slot === "artist" && detail.artist?.id === id && detail.artist !== artistAwaitingRefresh) return;
   detail.error = "";
+  if (slot === "playlist") detail.playlistMembershipUnavailable = false;
   const settle = (key) => (payload) => {
     if (epoch !== searchSessionEpoch) return;
     if (payload && key === "album") albumMemory.set(id, payload);
@@ -758,7 +769,14 @@ export function loadDetail(name = route.name, id = route.id) {
       artistMemory.set(id, payload);
     }
     if (seq !== browseSeq) return;
-    if (key === "playlist" && detail.playlist?.id === id) return;
+    if (key === "playlist") {
+      if (detail.playlist?.id === id && (detail.playlist !== heldPlaylist || detail.playlist.membership_fresh === true)) return;
+      if (payload && verifiedPlaylist?.seq === seq && verifiedPlaylist.id === id
+        && verifiedPlaylist.snapshot_id === payload.snapshot_id) {
+        payload = { ...payload, membership_fresh: true };
+      }
+      if (payload?.membership_fresh === true) detail.playlistMembershipUnavailable = false;
+    }
     if (key === "artist") artistAwaitingRefresh = null;
     detail[key] = payload ?? null;
   };
@@ -935,6 +953,8 @@ function observeSearchSession(payload) {
       dataReadGeneration += 1;
       browseSeq += 1;
       for (const cache of disconnectCaches) cache.dropPending();
+      if (detail.playlist?.membership_fresh) detail.playlist = { ...detail.playlist, membership_fresh: false };
+      detail.playlistMembershipUnavailable = false;
     }
     const actualLogout = loggedOut && !previous.loggedOut && (!!previous.username || previous.authState === "ready");
     const accountTransition = !!username && !!previous.username && username !== previous.username;
@@ -972,7 +992,7 @@ function observeSearchSession(payload) {
   observedSearchSession = { known: true, authState, username, loggedOut };
   if (authState === "ready" && previous.authState !== "ready" && route.id) {
     const key = detailSlot(route.name);
-    if (key && !detail[key]) {
+    if (key && (!detail[key] || (key === "playlist" && detail.playlist.membership_fresh === false))) {
       const epoch = searchSessionEpoch;
       queueMicrotask(() => {
         if (epoch === searchSessionEpoch && playback.auth_state === "ready") loadDetail();
@@ -1176,11 +1196,74 @@ const isDjPlaylist = (playlist) => /^dj(?:\b|$)/.test(normalizedPlaylistName(typ
 const PERSONALIZED_DISCOVERY_BACKOFF_MS = 5_000;
 const PERSONALIZED_DISCOVERY_QUERIES = Object.freeze(["Daily Mix", "Release Radar"]);
 const PERSONALIZED_SEARCH_LIMIT = 20;
+const MADE_FOR_YOU_PREFIX = "sr.made-for-you";
 
 const personalizedDiscovery = $state({
   playlists: [], status: "idle", error: "", retryAfter: 0, sessionEpoch: 0,
 });
 let personalizedDiscoveryPromise = null;
+
+function sameStrings(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function sameTree(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const l = a[i], r = b[i];
+    if (l === r) continue;
+    if (!l || !r || l.kind !== r.kind || l.id !== r.id || l.name !== r.name || l.last_activity !== r.last_activity) return false;
+    if (l.kind === "folder" && !sameTree(l.children, r.children)) return false;
+  }
+  return true;
+}
+
+function samePlaylistList(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const l = a[i], r = b[i];
+    if (l === r) continue;
+    if (!l || !r || l.id !== r.id || l.name !== r.name || l.description !== r.description
+      || l.owner !== r.owner || l.owner_id !== r.owner_id || l.cover_url !== r.cover_url
+      || l.tracks_total !== r.tracks_total || !sameStrings(l.cover_urls, r.cover_urls)) return false;
+  }
+  return true;
+}
+
+function personalizedStorageKey(account) {
+  return account ? `${MADE_FOR_YOU_PREFIX}.${encodeURIComponent(account)}` : "";
+}
+
+function hydratePersonalizedDiscovery(account) {
+  if (!account || presentation.name || typeof localStorage === "undefined") return;
+  if (personalizedDiscovery.status !== "idle" || personalizedDiscovery.playlists.length > 0) return;
+  try {
+    const raw = JSON.parse(localStorage.getItem(personalizedStorageKey(account)) ?? "[]");
+    if (!Array.isArray(raw) || !raw.length) return;
+    const cached = [];
+    const seen = new Set();
+    for (const item of raw) {
+      const playlist = normalizeSearchPlaylist(item);
+      if (playlist && !seen.has(playlist.id)) { seen.add(playlist.id); cached.push(playlist); }
+    }
+    if (cached.length) {
+      personalizedDiscovery.playlists = cached;
+      personalizedDiscovery.sessionEpoch = searchSessionEpoch;
+    }
+  } catch { /* storage unavailable or malformed */ }
+}
+
+function savePersonalizedDiscovery(account, playlists) {
+  if (!account || presentation.name || typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(personalizedStorageKey(account), JSON.stringify(playlists));
+  } catch { /* storage unavailable */ }
+}
 
 function resetPersonalizedDiscoveryForSession() {
   personalizedDiscoveryPromise = null;
@@ -1280,7 +1363,12 @@ export function ensurePersonalizedDiscovery(rootlist = library) {
         if (playlist && !seen.has(playlist.id)) { seen.add(playlist.id); found.push(playlist); }
       }
     }
-    if (found.length) personalizedDiscovery.playlists = found;
+    if (found.length) {
+      if (!samePlaylistList(personalizedDiscovery.playlists, found)) {
+        personalizedDiscovery.playlists = found;
+      }
+      savePersonalizedDiscovery(session.username, found);
+    }
     Object.assign(personalizedDiscovery, failures
       ? { status: "error", error: "Personalized playlists could not load.", retryAfter: Date.now() + PERSONALIZED_DISCOVERY_BACKOFF_MS }
       : { status: "ready", error: "", retryAfter: 0 });
@@ -1303,18 +1391,50 @@ const activityValue = (playlist) => {
 export const libraryKind = (row) => (row?.uri?.startsWith("spotify:album:") ? "album" : "playlist");
 export const isWritablePlaylist = (row) =>
   libraryKind(row) === "playlist" && !!row?.owner_id && !!session.username && row.owner_id === session.username;
+const writablePlaylistsDerived = $derived(library.filter(isWritablePlaylist));
+export const writablePlaylists = () => writablePlaylistsDerived;
+
+function reconcilePlaylistRow(target, incoming) {
+  for (const key of Object.keys(incoming)) {
+    const next = incoming[key];
+    if (key === "cover_urls") {
+      if (!next?.length && target.cover_urls?.length) continue;
+      if (!sameStrings(target.cover_urls, next)) target.cover_urls = next;
+    } else if (key === "cover_url") {
+      if (!next && target.cover_url) continue;
+      if (target.cover_url !== next) target.cover_url = next;
+    } else if (target[key] !== next) {
+      target[key] = next;
+    }
+  }
+  for (const key of Object.keys(target)) {
+    if (!(key in incoming) && key !== "cover_url" && key !== "cover_urls") delete target[key];
+  }
+  return target;
+}
 
 export function setLibrary(playlists, { fresh = false, tree } = {}) {
   if (presentation.name && !fresh) return;
   libraryAuthorityGeneration += 1;
-  if (tree !== undefined) libraryState.tree = tree;
+  if (tree !== undefined && !sameTree(libraryState.tree, tree)) libraryState.tree = tree;
   const ordered = [...(playlists ?? [])].sort((a, b) => {
     const av = activityValue(a), bv = activityValue(b);
     return av === bv ? 0 : bv - av;
   });
-  library.length = 0;
-  library.push(...ordered);
-  const present = new Set(ordered.map((p) => p.id));
+  // Reconcile existing playlist rows in place so unchanged cached rows never trigger DOM/cover churn.
+  const existingById = new Map();
+  for (const row of library) if (row?.id && !existingById.has(row.id)) existingById.set(row.id, row);
+  const nextRows = ordered.map((incoming) => {
+    const existing = incoming?.id ? existingById.get(incoming.id) : null;
+    if (!existing) return incoming;
+    existingById.delete(incoming.id);
+    return reconcilePlaylistRow(existing, incoming);
+  });
+  for (let i = 0; i < nextRows.length; i++) {
+    if (library[i] !== nextRows[i]) library[i] = nextRows[i];
+  }
+  if (library.length !== nextRows.length) library.length = nextRows.length;
+  const present = new Set(nextRows.map((p) => p.id));
   for (const id of libraryCoverRequests.keys()) if (!present.has(id)) libraryCoverRequests.delete(id);
   libraryState.loaded = true;
   if (fresh) libraryState.fresh = true;
@@ -1651,7 +1771,7 @@ export function allocatePreviewLeaseId() {
 
 let playbackSpeedRequestGeneration = 0;
 
-function requestPlaying(target) {
+function requestPlaying(target, startPlayback = null) {
   const previous = playback.playing;
   const at = currentPositionMs();
   const generation = ++playingRequestGeneration;
@@ -1670,8 +1790,8 @@ function requestPlaying(target) {
   const start = pendingStart?.generation === lazyQueue.generation ? pendingStart : null;
   const carried = start !== null && !start.queueSent;
   if (carried) start.startPaused = !target;
-  const sent = start
-    ? start.settled.then(() => {
+  const sent = startPlayback ? startPlayback()
+    : start ? start.settled.then(() => {
       if (generation !== playingRequestGeneration) return;
       if (start.generation !== lazyQueue.generation) return rollback();
       if (carried && start.landed) return;
@@ -1774,6 +1894,15 @@ export const api = {
     beginPlayback();
     const source = String(context ?? "").trim();
     return invoke("play_queue", { queue: contextTracks(queue, source), index, context: source, automaticStart });
+  },
+  playlistQueueStatus: (playlistId) => dataRead("playlist_queue_status", { playlistId }),
+  resumePlaylistQueue: (playlistId, members) => {
+    beginPlayback();
+    return requestPlaying(true, () => invoke("resume_playlist_queue", { playlistId, members }));
+  },
+  playOnlyTrack: (track, context) => {
+    beginPlayback();
+    return requestPlaying(true, () => invoke("play_only_track", { track: contextTrack(track, context), context }));
   },
   playQueueIndex: (index) => { beginPlayback(true); return invoke("play_queue_index", { index }); },
   addQueue: (track, context = "") => {
@@ -1962,16 +2091,36 @@ function handlePlaylistRefresh(e) {
   const fresh = e.payload;
   const id = fresh?.id;
   if (!id || route.name !== "playlist" || route.id !== id) return;
+  if (fresh.membership_fresh === true) detail.playlistMembershipUnavailable = false;
   const open = detail.playlist;
   if (!open) { detail.playlist = fresh; return; }
   detail.playlist = {
-    ...open, ...fresh, rows_complete: fresh.rows_complete === true,
+    ...open, ...fresh,
+    cover_urls: sameStrings(open.cover_urls, fresh.cover_urls) ? open.cover_urls : fresh.cover_urls,
+    rows_complete: fresh.rows_complete === true, membership_fresh: fresh.membership_fresh === true,
     tracks: refreshedRows(open.tracks ?? [], fresh.tracks ?? []),
   };
 }
 
+function handlePlaylistMembershipVerified({ payload }) {
+  const { id, snapshot_id } = payload;
+  if (route.name !== "playlist" || route.id !== id || playback.auth_state !== "ready") return;
+  verifiedPlaylist = { seq: browseSeq, id, snapshot_id };
+  const open = detail.playlist;
+  if (open?.id === id && open.snapshot_id === snapshot_id) {
+    detail.playlistMembershipUnavailable = false;
+    if (open.membership_fresh !== true) detail.playlist = { ...open, membership_fresh: true };
+  }
+}
+
+function handlePlaylistMembershipUnavailable({ payload: { id } }) {
+  if (route.name !== "playlist" || route.id !== id || playback.auth_state !== "ready") return;
+  verifiedPlaylist = null;
+  detail.playlistMembershipUnavailable = true;
+}
+
 function refreshedRows(current, incoming) {
-  if (current.length !== incoming.length || !current.every((t, i) => t.id === incoming[i]?.id)) return incoming;
+  if (current.length !== incoming.length || !current.every((t, i) => t.id === incoming[i]?.id && t.uri === incoming[i].uri)) return incoming;
   let rows = current;
   for (let i = 0; i < current.length; i++) {
     const into = current[i], from = incoming[i];
@@ -2007,6 +2156,8 @@ export async function initEvents() {
       syncPlayheadTicker(true);
     }],
     ["playlist", handlePlaylistRefresh],
+    ["playlist_membership_verified", handlePlaylistMembershipVerified],
+    ["playlist_membership_unavailable", handlePlaylistMembershipUnavailable],
     ["session", (e) => { sessionEvents += 1; applySession(e.payload); }],
     ["memberships_changed", (e) => { if (e.payload?.saved_tracks) savedTracksChanged(e.payload); }],
     ["library_cached", (e) => {

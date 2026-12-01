@@ -5,6 +5,7 @@ import { expect, test } from "bun:test";
    keeps — identity, not reactivity — so the stub has to exist before the
    module is evaluated. */
 globalThis.$state = Object.assign((value) => value, { raw: (value) => value });
+globalThis.$derived = Object.assign((value) => value, { by: (fn) => fn() });
 
 const { applyPlayback, detail, playback, isPlayingSource, isCached } = await import("./state.svelte.js");
 

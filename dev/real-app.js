@@ -134,11 +134,10 @@ async function main() {
   }
 
   const exe = path.join(root, "target", debug ? "debug" : "release", "Spotifine.exe");
-  const engine = path.join(root, "target", "release", "PlaybackEngine.exe");
-  if (!fs.existsSync(exe) || !fs.existsSync(engine)) {
+  if (!fs.existsSync(exe)) {
     throw new Error(debug
-      ? "Missing debug app or release engine. Run `bun dev/real-app.js --debug --build`."
-      : `No release build at ${exe} with ${engine}. Build it with \`bun tauri build\`.`);
+      ? "Missing debug app. Run `bun dev/real-app.js --debug --build`."
+      : `No release build at ${exe}. Build it with \`bun tauri build\`.`);
   }
   const child = spawn(exe, [], {
     cwd: path.dirname(exe),
@@ -146,7 +145,6 @@ async function main() {
     stdio: "ignore",
     env: {
       ...process.env,
-      ...(debug ? { SPOTIFY_ENGINE_PATH: engine } : {}),
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: browserArguments(process.env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS),
     },
   });

@@ -41,6 +41,13 @@
 
   // Render immediately from cached library on cold start; fresh rootlist updates rows in place.
   const homeReady = $derived(libraryState.fresh || (libraryState.loaded && uniqueLibrary.length > 0));
+  // Avoid flashing skeletons during the 5-30ms IPC round-trip that hydrates cached playlists.
+  let showHomeSkeleton = $state(false);
+  $effect(() => {
+    if (homeReady) { showHomeSkeleton = false; return; }
+    const timer = setTimeout(() => { showHomeSkeleton = true; }, 120);
+    return () => clearTimeout(timer);
+  });
 
   const recentlyPlayed = $derived.by(() => {
     if (!homeReady) return [];
@@ -202,26 +209,28 @@
   </div>
 
   {#if !homeReady}
-    <div class="section home-shelf-section" style="margin-top:0">
-      <div class="section-head"><h2 class="section-title">Recently played</h2></div>
-      <div class="grid home-shelf" style={`--shelf-columns:${cardsPerRow}`}>
-        <SkeletonRows kind="cards" count={cardsPerRow} />
+    {#if showHomeSkeleton}
+      <div class="section home-shelf-section" style="margin-top:0">
+        <div class="section-head"><h2 class="section-title">Recently played</h2></div>
+        <div class="grid home-shelf" style={`--shelf-columns:${cardsPerRow}`}>
+          <SkeletonRows kind="cards" count={cardsPerRow} />
+        </div>
       </div>
-    </div>
 
-    <div class="section home-shelf-section">
-      <div class="section-head"><h2 class="section-title">Made for you</h2></div>
-      <div class="grid home-shelf" style={`--shelf-columns:${cardsPerRow}`}>
-        <SkeletonRows kind="cards" count={madeForYouInitialCount} seedOffset={cardsPerRow} />
+      <div class="section home-shelf-section">
+        <div class="section-head"><h2 class="section-title">Made for you</h2></div>
+        <div class="grid home-shelf" style={`--shelf-columns:${cardsPerRow}`}>
+          <SkeletonRows kind="cards" count={madeForYouInitialCount} seedOffset={cardsPerRow} />
+        </div>
       </div>
-    </div>
 
-    <div class="section">
-      <div class="section-head"><h2 class="section-title">Your library</h2></div>
-      <div class="grid">
-        <SkeletonRows kind="cards" count={12} />
+      <div class="section">
+        <div class="section-head"><h2 class="section-title">Your library</h2></div>
+        <div class="grid">
+          <SkeletonRows kind="cards" count={12} />
+        </div>
       </div>
-    </div>
+    {/if}
   {:else}
     {#if recentShelf.length}
       <div class="section home-shelf-section" style="margin-top:0">

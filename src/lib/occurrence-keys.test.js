@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { occurrenceIdentity, occurrenceKeys, occurrences } from "./occurrence-keys.js";
+import { occurrenceIdentity, occurrenceKeys, occurrences, playlistOccurrenceRanks } from "./occurrence-keys.js";
 
 const song = (id, extra = {}) => ({ id, uri: `spotify:track:${id}`, ...extra });
 
@@ -38,4 +38,15 @@ test("the same song queued from two places, or added twice, is two rows", () => 
   // A row with no URI (a local file, an episode stub) is keyed by its id.
   const [local] = occurrenceKeys([{ id: "local-1" }]);
   expect(local.startsWith("local-1")).toBe(true);
+});
+
+test("native playlist ranks follow the original occurrence through a local move and display sort", () => {
+  const rows = [
+    song("duplicate", { added_at: 4 }),
+    song("duplicate", { added_at: 5 }),
+    song("duplicate", { added_at: 4, context: "playlist:source" }),
+    song("duplicate", { added_at: 4 }),
+  ];
+  const keys = occurrenceKeys(rows);
+  expect(playlistOccurrenceRanks(rows, keys, [keys[3], keys[2], keys[1], keys[0]])).toEqual([2, 1, 0, 0]);
 });

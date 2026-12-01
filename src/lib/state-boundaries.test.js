@@ -10,6 +10,7 @@ const {
   renameLibraryFolder, moveLibraryItem, lookupSavedIn, invalidateSavedIn, nowSaved, playCatalogueContext,
 } = await import("./state.svelte.js");
 const { setFollowingArtist } = await import("./personal.svelte.js");
+const { playPlaylistById } = await import("./play.js");
 
 const folder = (name) => ({ kind: "folder", id: "box", name, children: [] });
 const track = (id) => ({ id, uri: `spotify:track:${id}`, name: id });
@@ -78,6 +79,21 @@ test("logout clears private library/detail and late detail cannot publish into a
   await settle();
   expect(detail.playlist).toBeNull();
   expect(library).toHaveLength(0);
+});
+
+test("playlist cards start an automatic playlist run, without crediting a replaced account", async () => {
+  const playing = playPlaylistById("card");
+  const tracks = [track("first"), track("second"), track("first")];
+  requests[0].resolve({ id: "card", tracks });
+  await settle();
+  expect(requests[1]).toMatchObject({
+    command: "play_playlist_row",
+    args: { selection: { rows: tracks }, index: 0, context: "playlist:card", automaticStart: true },
+  });
+  applySession({ auth_state: "ready", username: "other-card-account" });
+  requests[1].resolve({ receipt: { install: "card", revision: 1 }, queue_revision: 1 });
+  await playing;
+  expect(requests.map((request) => request.command)).toEqual(["browse_playlist", "play_playlist_row"]);
 });
 
 test("same-account temporary disconnect preserves offline content but fences in-flight pages", async () => {

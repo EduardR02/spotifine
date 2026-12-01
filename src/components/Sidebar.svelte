@@ -64,11 +64,32 @@
   const coverRows = new Map();
   let coverObserver = null;
   function observeCover(node, id) {
-    coverRows.set(node, id);
-    coverObserver?.observe(node);
+    let current = id || null;
+    if (current) {
+      coverRows.set(node, current);
+      coverObserver?.observe(node);
+    }
     return {
-      update(nextId) { coverRows.set(node, nextId); coverObserver?.unobserve(node); coverObserver?.observe(node); },
-      destroy() { coverObserver?.unobserve(node); coverRows.delete(node); },
+      update(nextId) {
+        const next = nextId || null;
+        if (next === current) return;
+        if (current) {
+          coverObserver?.unobserve(node);
+          coverRows.delete(node);
+        }
+        current = next;
+        if (current) {
+          coverRows.set(node, current);
+          coverObserver?.observe(node);
+        }
+      },
+      destroy() {
+        if (current) {
+          coverObserver?.unobserve(node);
+          coverRows.delete(node);
+          current = null;
+        }
+      },
     };
   }
   $effect(() => {

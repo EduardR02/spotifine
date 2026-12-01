@@ -348,18 +348,25 @@ pub fn track_ref(track: &Track) -> TrackRef {
     }
 }
 
-/// Probes the app-owned audio cache via `fs::exists` (single `GetFileAttributesW`)
-/// and records hits into the persistent cache index.
+fn file_present(known: Option<&HashSet<FileId>>, cache: &Cache, file_id: FileId) -> bool {
+    match known {
+        Some(files) => files.contains(&file_id),
+        None => crate::cache_index::on_disk_fs(cache, file_id),
+    }
+}
+
+/// Probes the app-owned audio cache (in-memory set when installed, `fs::exists`
+/// fallback otherwise) and records hits into the persistent cache index.
+#[cfg(test)]
 fn track_is_cached(id: &str, files: &[FileId], cache: &Cache) -> bool {
-    let Some(file_id) = files.iter().copied().find(|file_id| crate::cache_index::on_disk(cache, *file_id)) else {
+    let found = librespot_audio::with_cached_files(cache, |known| {
+        files.iter().copied().find(|file_id| file_present(known, cache, *file_id))
+    });
+    let Some(file_id) = found else {
         return false;
     };
     crate::cache_index::record(id, file_id);
     true
-}
-
-fn any_file_on_disk(files: impl IntoIterator<Item = FileId>, cache: &Cache) -> bool {
-    files.into_iter().any(|file_id| crate::cache_index::on_disk(cache, file_id))
 }
 
 type FileIds = Arc<Vec<FileId>>;
@@ -473,10 +480,13 @@ pub fn cached_file_ids(id: &str) -> Vec<FileId> {
 fn resolve_cached(
     id: &str,
     index: &HashMap<String, TrackFiles>,
+    known: Option<&HashSet<FileId>>,
     cache: &Cache,
 ) -> Option<bool> {
     let entry = index.get(id)?;
-    let has_file = |entry: &TrackFiles| any_file_on_disk(entry.files.iter().copied(), cache);
+    let has_file = |entry: &TrackFiles| {
+        entry.files.iter().copied().any(|file_id| file_present(known, cache, file_id))
+    };
     Some(has_file(entry) || entry.alternatives.iter().filter_map(|alt| index.get(alt)).any(has_file))
 }
 
@@ -488,10 +498,12 @@ pub fn cached_track_ids(ids: &[String], cache: Option<&Cache>) -> Vec<String> {
     let Ok(index) = FILE_IDS.read() else {
         return Vec::new();
     };
-    ids.iter()
-        .filter(|id| resolve_cached(id, &index, cache) == Some(true))
-        .cloned()
-        .collect()
+    librespot_audio::with_cached_files(cache, |known| {
+        ids.iter()
+            .filter(|id| resolve_cached(id, &index, known, cache) == Some(true))
+            .cloned()
+            .collect()
+    })
 }
 
 /// Which of `ids` count `file_id` among their known files.
@@ -506,7 +518,12 @@ pub fn ids_holding_file<'a>(ids: impl IntoIterator<Item = &'a String>, file_id: 
 /// Known mappings with no remaining file; an unknown mapping proves nothing.
 pub fn missing_cached_track_ids(ids: &[String], cache: &Cache) -> Vec<String> {
     let Ok(index) = FILE_IDS.read() else { return Vec::new(); };
-    ids.iter().filter(|id| resolve_cached(id, &index, cache) == Some(false)).cloned().collect()
+    librespot_audio::with_cached_files(cache, |known| {
+        ids.iter()
+            .filter(|id| resolve_cached(id, &index, known, cache) == Some(false))
+            .cloned()
+            .collect()
+    })
 }
 
 /// Revision- and policy-keyed memo of resolved playlist track lists. Download
@@ -526,8 +543,8 @@ struct PlaylistMemo {
 
 impl PlaylistMemo {
     fn cached_ids(&self, cache: &Cache, file_index: &FileIndex) -> HashSet<&str> {
-        // Snapshot updates before doing any filesystem work. Playback must
-        // not wait for playlist stats to finish before writing to FILE_IDS.
+        // Snapshot updates before checking the audio cache so playback never
+        // waits on playlist lookups before writing to FILE_IDS.
         let updated: Vec<_> = if let Ok(index) = file_index.read() {
             self.files.iter().filter_map(|(id, saved)| {
                 let current = &index.get(id)?.files;
@@ -536,19 +553,24 @@ impl PlaylistMemo {
         } else {
             Vec::new()
         };
-        let mut cached: HashSet<_> = self.files.iter()
-            .filter(|(_, files)| any_file_on_disk(files.iter().copied(), cache))
-            .map(|(id, _)| id.as_str())
-            .collect();
-        for (id, saved, current) in updated {
-            if !cached.contains(id) && any_file_on_disk(
-                current.iter().copied().filter(|file| !saved.contains(file)),
-                cache,
-            ) {
-                cached.insert(id);
+        librespot_audio::with_cached_files(cache, |known| {
+            let mut cached: HashSet<_> = self.files.iter()
+                .filter(|(_, files)| files.iter().copied().any(|file_id| file_present(known, cache, file_id)))
+                .map(|(id, _)| id.as_str())
+                .collect();
+            for (id, saved, current) in updated {
+                if !cached.contains(id)
+                    && current
+                        .iter()
+                        .copied()
+                        .filter(|file| !saved.contains(file))
+                        .any(|file_id| file_present(known, cache, file_id))
+                {
+                    cached.insert(id);
+                }
             }
-        }
-        cached
+            cached
+        })
     }
 
     fn rows_with_marks(&self, cache: Option<&Cache>, file_index: &FileIndex) -> Arc<[TrackRef]> {
@@ -952,8 +974,24 @@ async fn fetch_tracks_with_policy<'a>(
         return Ok(tracks);
     };
     tokio::task::spawn_blocking(move || {
-        for track in &mut tracks {
-            track.row.cached = track_is_cached(&track.row.id, &track.files[..track.metadata_files], &cache);
+        let mut hits = Vec::new();
+        librespot_audio::with_cached_files(&cache, |known| {
+            for track in &mut tracks {
+                let files = &track.files[..track.metadata_files];
+                if let Some(file_id) = files
+                    .iter()
+                    .copied()
+                    .find(|file_id| file_present(known, &cache, *file_id))
+                {
+                    track.row.cached = true;
+                    hits.push((track.row.id.clone(), file_id));
+                } else {
+                    track.row.cached = false;
+                }
+            }
+        });
+        for (id, file_id) in hits {
+            crate::cache_index::record(&id, file_id);
         }
         tracks
     }).await.map_err(|error| format!("track cache lookup failed: {error}"))

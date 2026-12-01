@@ -1,12 +1,13 @@
 //! Direct cover delivery: the image URL carries its source, and a cache miss
-//! downloads it in the asynchronous protocol handler. Disk and HTTP caches are
-//! sufficient; no IPC resolution or second in-memory image cache is needed.
+//! downloads it in the asynchronous protocol handler. A bounded in-memory LRU
+//! cache serves hot thumbnails without disk syscalls, backed by the validated
+//! on-disk cover cache.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha1::{Digest, Sha1};
@@ -61,13 +62,158 @@ const COVER_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const COVER_CACHE_PRUNE_TARGET: u64 = 224 * 1024 * 1024;
 const UNINITIALIZED_CACHE_SIZE: u64 = u64::MAX;
 const THUMB_JPEG_QUALITY: u8 = 88;
+const HTTP_CONCURRENCY: usize = 16;
+const MEMORY_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
 
 /// Running byte estimate of the cover cache directory. Initialized lazily on
 /// the first write so startup pays zero directory walks, and avoids scanning
 /// thousands of files until the estimate exceeds [`COVER_CACHE_MAX_BYTES`].
 static ESTIMATED_CACHE_BYTES: AtomicU64 = AtomicU64::new(UNINITIALIZED_CACHE_SIZE);
 static PRUNE_RUNNING: AtomicBool = AtomicBool::new(false);
+static COVERS_DIR: OnceLock<PathBuf> = OnceLock::new();
 static PRODUCTION_COVER_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+fn production_covers_dir() -> &'static Path {
+    COVERS_DIR
+        .get_or_init(|| data_dir().join("covers"))
+        .as_path()
+}
+
+fn http_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEMAPHORE: LazyLock<tokio::sync::Semaphore> =
+        LazyLock::new(|| tokio::sync::Semaphore::new(HTTP_CONCURRENCY));
+    &SEMAPHORE
+}
+
+struct BlockingSemaphore {
+    available: StdMutex<usize>,
+    ready: Condvar,
+}
+
+struct BlockingPermit<'a> {
+    semaphore: &'a BlockingSemaphore,
+}
+
+impl BlockingSemaphore {
+    fn new(permits: usize) -> Self {
+        Self {
+            available: StdMutex::new(permits),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> BlockingPermit<'_> {
+        let mut available = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        while *available == 0 {
+            available = self.ready.wait(available).unwrap_or_else(|e| e.into_inner());
+        }
+        *available -= 1;
+        BlockingPermit { semaphore: self }
+    }
+}
+
+impl Drop for BlockingPermit<'_> {
+    fn drop(&mut self) {
+        let mut available = self
+            .semaphore
+            .available
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *available += 1;
+        self.semaphore.ready.notify_one();
+    }
+}
+
+fn resize_semaphore() -> &'static BlockingSemaphore {
+    static SEMAPHORE: LazyLock<BlockingSemaphore> = LazyLock::new(|| {
+        let permits = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
+        BlockingSemaphore::new(permits)
+    });
+    &SEMAPHORE
+}
+
+struct MemoryCache {
+    entries: HashMap<Arc<str>, (Arc<[u8]>, u64)>,
+    order: BTreeMap<u64, Arc<str>>,
+    total_bytes: usize,
+    max_bytes: usize,
+    clock: u64,
+}
+
+impl MemoryCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            clock: 0,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<Arc<[u8]>> {
+        let (bytes, tick) = self.entries.get_mut(key)?;
+        let old_tick = *tick;
+        self.clock += 1;
+        *tick = self.clock;
+        let result = Arc::clone(bytes);
+        if let Some(arc_key) = self.order.remove(&old_tick) {
+            self.order.insert(self.clock, arc_key);
+        }
+        Some(result)
+    }
+
+    fn insert(&mut self, key: &str, bytes: Arc<[u8]>) {
+        let len = bytes.len();
+        if len > self.max_bytes {
+            return;
+        }
+        if let Some((old_bytes, old_tick)) = self.entries.remove(key) {
+            self.order.remove(&old_tick);
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes.len());
+        }
+        while self.total_bytes.saturating_add(len) > self.max_bytes {
+            let Some((_, oldest_key)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((evicted, _)) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.clock += 1;
+        let arc_key: Arc<str> = Arc::from(key);
+        self.order.insert(self.clock, Arc::clone(&arc_key));
+        self.entries.insert(arc_key, (bytes, self.clock));
+        self.total_bytes = self.total_bytes.saturating_add(len);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+}
+
+fn memory_cache() -> &'static parking_lot::Mutex<MemoryCache> {
+    static CACHE: LazyLock<parking_lot::Mutex<MemoryCache>> =
+        LazyLock::new(|| parking_lot::Mutex::new(MemoryCache::new(MEMORY_CACHE_MAX_BYTES)));
+    &CACHE
+}
+
+fn memory_cache_get(key: &str) -> Option<Arc<[u8]>> {
+    memory_cache().lock().get(key)
+}
+
+fn memory_cache_insert(key: &str, bytes: Arc<[u8]>) {
+    memory_cache().lock().insert(key, bytes);
+}
+
+/// Drops all in-memory cover thumbnails (called when clearing the cover cache).
+pub(crate) fn clear_memory_cache() {
+    memory_cache().lock().clear();
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CoverBucket {
@@ -123,7 +269,7 @@ fn ensure_cover_dir(parent: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(parent)?;
-    if parent == data_dir().join("covers") {
+    if parent == production_covers_dir() {
         let _ = PRODUCTION_COVER_DIR.set(parent.to_path_buf());
     }
     Ok(())
@@ -194,22 +340,38 @@ fn source_url(uri: &tauri::http::Uri) -> Result<String, String> {
 }
 
 fn cached_image(path: &Path) -> Option<Vec<u8>> {
-    let mut raw = std::fs::read(path).ok()?;
-    let valid = raw.len() >= COVER_CACHE_HEADER
-        && &raw[..8] == COVER_CACHE_MAGIC
-        && raw[8..COVER_CACHE_HEADER]
-            .try_into()
-            .ok()
-            .map(u64::from_le_bytes)
-            == Some((raw.len() - COVER_CACHE_HEADER) as u64)
-        && sniff_content_type(&raw[COVER_CACHE_HEADER..]).is_some();
-    if valid {
-        raw.drain(..COVER_CACHE_HEADER);
-        Some(raw)
+    use std::io::Read as _;
+    let (valid_bytes, file_len) = {
+        let mut file = std::fs::File::open(path).ok()?;
+        let file_len = file.metadata().ok()?.len();
+        let body = (|| -> Option<Vec<u8>> {
+            if file_len < COVER_CACHE_HEADER as u64 {
+                return None;
+            }
+            let mut header = [0u8; COVER_CACHE_HEADER];
+            file.read_exact(&mut header).ok()?;
+            if &header[..8] != COVER_CACHE_MAGIC {
+                return None;
+            }
+            let expected_len =
+                u64::from_le_bytes(header[8..COVER_CACHE_HEADER].try_into().ok()?);
+            if expected_len > MAX_COVER_BYTES as u64
+                || expected_len.checked_add(COVER_CACHE_HEADER as u64) != Some(file_len)
+            {
+                return None;
+            }
+            let mut body = vec![0u8; expected_len as usize];
+            file.read_exact(&mut body).ok()?;
+            sniff_content_type(&body)?;
+            Some(body)
+        })();
+        (body, file_len)
+    };
+    if let Some(body) = valid_bytes {
+        Some(body)
     } else {
-        let removed_len = raw.len() as u64;
         if std::fs::remove_file(path).is_ok() {
-            record_cache_remove(removed_len);
+            record_cache_remove(file_len);
         }
         None
     }
@@ -380,17 +542,11 @@ fn write_cover_with(
     result.map_err(|error| format!("could not cache cover: {error}"))
 }
 
-async fn image_bytes(directory: &Path, source: &str, key: &str) -> Result<Vec<u8>, String> {
-    let active = ActiveFetch::new(key);
-    let _guard = active.lock.lock().await;
-    let path = directory.join(key);
-    let read_path = path.clone();
-    if let Some(bytes) = tokio::task::spawn_blocking(move || cached_image(&read_path))
+async fn download_cover_bytes(source: &str) -> Result<Vec<u8>, String> {
+    let _permit = http_semaphore()
+        .acquire()
         .await
-        .map_err(|error| error.to_string())?
-    {
-        return Ok(bytes);
-    }
+        .map_err(|_| "cover download semaphore closed".to_owned())?;
     let mut response = http_client()
         .get(source)
         .send()
@@ -412,17 +568,7 @@ async fn image_bytes(directory: &Path, source: &str, key: &str) -> Result<Vec<u8
         }
         bytes.extend_from_slice(&chunk);
     }
-    // Validate magic/header/structure and persist off the async worker without
-    // full RGBA pixel decompression.
-    tokio::task::spawn_blocking(move || {
-        validate_image_structure(&bytes)?;
-        if let Err(error) = write_cover(&path, &bytes) {
-            eprintln!("Spotifine: {error}");
-        }
-        Ok(bytes)
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    Ok(bytes)
 }
 
 fn resize_cover_jpeg(bytes: &[u8], max_dim: u32) -> Result<Option<Vec<u8>>, String> {
@@ -434,6 +580,7 @@ fn resize_cover_jpeg(bytes: &[u8], max_dim: u32) -> Result<Option<Vec<u8>>, Stri
     if width <= max_dim && height <= max_dim {
         return Ok(None);
     }
+    let _permit = resize_semaphore().acquire();
     let decoded = image::load_from_memory(bytes)
         .map_err(|error| format!("could not decode cover image for resize: {error}"))?;
     let resized = decoded.resize(max_dim, max_dim, image::imageops::FilterType::Triangle);
@@ -445,44 +592,165 @@ fn resize_cover_jpeg(bytes: &[u8], max_dim: u32) -> Result<Option<Vec<u8>>, Stri
     Ok(Some(encoded))
 }
 
+fn finalize_bucket_from_full(full: Vec<u8>, thumb_path: &Path, max_dim: u32) -> Vec<u8> {
+    match resize_cover_jpeg(&full, max_dim) {
+        Ok(Some(resized)) => {
+            if let Err(error) = write_cover(thumb_path, &resized) {
+                eprintln!("Spotifine: {error}");
+            }
+            resized
+        }
+        Ok(None) => {
+            // Source is already <= max_dim: persist directly under thumb_path so
+            // subsequent requests hit on the first disk probe without re-reading full
+            // or re-parsing dimensions.
+            if let Err(error) = write_cover(thumb_path, &full) {
+                eprintln!("Spotifine: {error}");
+            }
+            full
+        }
+        Err(error) => {
+            eprintln!("Spotifine: {error}");
+            full
+        }
+    }
+}
+
 async fn image_bytes_for_bucket(
     directory: &Path,
     source: &str,
     base_key: &str,
     bucket: CoverBucket,
-) -> Result<Vec<u8>, String> {
-    let Some(max_dim) = bucket.max_dim() else {
-        return image_bytes(directory, source, base_key).await;
+) -> Result<Arc<[u8]>, String> {
+    let etag_key: Cow<'_, str> = match bucket {
+        CoverBucket::Full => Cow::Borrowed(base_key),
+        _ => Cow::Owned(format!("{base_key}{}", bucket.suffix())),
     };
-    let thumb_key = format!("{base_key}{}", bucket.suffix());
-    let active = ActiveFetch::new(&thumb_key);
-    let _guard = active.lock.lock().await;
-    let thumb_path = directory.join(&thumb_key);
-    let read_path = thumb_path.clone();
-    if let Some(bytes) = tokio::task::spawn_blocking(move || cached_image(&read_path))
-        .await
-        .map_err(|error| error.to_string())?
-    {
+    if let Some(bytes) = memory_cache_get(&etag_key) {
         return Ok(bytes);
     }
-    let full = image_bytes(directory, source, base_key).await?;
-    tokio::task::spawn_blocking(move || {
-        match resize_cover_jpeg(&full, max_dim) {
-            Ok(Some(resized)) => {
-                if let Err(error) = write_cover(&thumb_path, &resized) {
-                    eprintln!("Spotifine: {error}");
-                }
-                Ok(resized)
+
+    let active = ActiveFetch::new(&etag_key);
+    let _guard = active.lock.lock().await;
+    if let Some(bytes) = memory_cache_get(&etag_key) {
+        return Ok(bytes);
+    }
+
+    let max_dim = bucket.max_dim();
+    let full_path = directory.join(base_key);
+    let thumb_path = max_dim.map(|_| directory.join(etag_key.as_ref()));
+
+    // Blocking hop 1: probe target bucket on disk; on a thumb miss, also check
+    // full_path and resize + persist thumb immediately in the same blocking job.
+    let probe_full = full_path.clone();
+    let probe_thumb = thumb_path.clone();
+    if let Some(bytes) = tokio::task::spawn_blocking(move || match (probe_thumb, max_dim) {
+        (Some(thumb_path), Some(max_dim)) => {
+            if let Some(thumb) = cached_image(&thumb_path) {
+                return Some(thumb);
             }
-            Ok(None) => Ok(full),
-            Err(error) => {
-                eprintln!("Spotifine: {error}");
-                Ok(full)
-            }
+            cached_image(&probe_full)
+                .map(|full| finalize_bucket_from_full(full, &thumb_path, max_dim))
         }
+        _ => cached_image(&probe_full),
     })
     .await
     .map_err(|error| error.to_string())?
+    {
+        let arc: Arc<[u8]> = Arc::from(bytes);
+        memory_cache_insert(&etag_key, Arc::clone(&arc));
+        return Ok(arc);
+    }
+
+    // Deduplicate concurrent downloads of the same source across different buckets
+    // (lock ordering is always thumb_key -> base_key, never reversed).
+    let base_active = (bucket != CoverBucket::Full).then(|| ActiveFetch::new(base_key));
+    let mut base_contended = false;
+    let _base_guard = match &base_active {
+        Some(active) => match active.lock.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                base_contended = true;
+                Some(active.lock.lock().await)
+            }
+        },
+        None => None,
+    };
+
+    if base_contended {
+        if let (Some(thumb_path_clone), Some(max_dim)) = (thumb_path.clone(), max_dim) {
+            if let Some(full) = memory_cache_get(base_key) {
+                let resized = tokio::task::spawn_blocking(move || {
+                    finalize_bucket_from_full(full.to_vec(), &thumb_path_clone, max_dim)
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+                let arc: Arc<[u8]> = Arc::from(resized);
+                memory_cache_insert(&etag_key, Arc::clone(&arc));
+                return Ok(arc);
+            }
+            let retry_full = full_path.clone();
+            if let Some(resized) = tokio::task::spawn_blocking(move || {
+                cached_image(&retry_full)
+                    .map(|full| finalize_bucket_from_full(full, &thumb_path_clone, max_dim))
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            {
+                let arc: Arc<[u8]> = Arc::from(resized);
+                memory_cache_insert(&etag_key, Arc::clone(&arc));
+                return Ok(arc);
+            }
+        }
+    }
+
+    let downloaded = download_cover_bytes(source).await?;
+
+    // Blocking hop 2: validate, persist full, and (when resizing) produce + persist thumb.
+    let served = tokio::task::spawn_blocking(move || {
+        validate_image_structure(&downloaded)?;
+        if let Err(error) = write_cover(&full_path, &downloaded) {
+            eprintln!("Spotifine: {error}");
+        }
+        let served = match (thumb_path, max_dim) {
+            (Some(thumb_path), Some(max_dim)) => {
+                finalize_bucket_from_full(downloaded, &thumb_path, max_dim)
+            }
+            _ => downloaded,
+        };
+        Ok::<_, String>(served)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+
+    let arc: Arc<[u8]> = Arc::from(served);
+    memory_cache_insert(&etag_key, Arc::clone(&arc));
+    Ok(arc)
+}
+
+#[cfg(test)]
+async fn image_bytes(directory: &Path, source: &str, key: &str) -> Result<Vec<u8>, String> {
+    image_bytes_for_bucket(directory, source, key, CoverBucket::Full)
+        .await
+        .map(|bytes| bytes.to_vec())
+}
+
+/// Fast synchronous check for a `w=320` cover already resident in the in-memory LRU.
+#[cfg(windows)]
+pub(crate) fn cached_w320_in_memory(url: &str) -> Option<Arc<[u8]>> {
+    let parsed = url::Url::parse(url).ok()?;
+    validate_cover_url(&parsed).ok()?;
+    let key = format!("{}{}", cache_key(url), CoverBucket::W320.suffix());
+    memory_cache_get(&key)
+}
+
+/// Returns `w=320` cover bytes from the local cover cache (fetching and caching on miss).
+#[cfg(windows)]
+pub(crate) async fn cached_or_fetch_w320(url: &str) -> Result<Arc<[u8]>, String> {
+    let parsed = url::Url::parse(url).map_err(|error| error.to_string())?;
+    validate_cover_url(&parsed)?;
+    let base_key = cache_key(url);
+    image_bytes_for_bucket(production_covers_dir(), url, &base_key, CoverBucket::W320).await
 }
 
 fn etag_matches(key: &str, if_none_match: Option<&str>) -> bool {
@@ -544,8 +812,8 @@ pub async fn serve_cover(request: Request<Vec<u8>>) -> Response<Cow<'static, [u8
     if etag_matches(&etag_key, if_none_match) {
         return not_modified_response(&etag_key);
     }
-    match image_bytes_for_bucket(&data_dir().join("covers"), &source, &base_key, bucket).await {
-        Ok(bytes) => image_response(bytes, &etag_key, None),
+    match image_bytes_for_bucket(production_covers_dir(), &source, &base_key, bucket).await {
+        Ok(bytes) => image_response(bytes.to_vec(), &etag_key, None),
         Err(error) => error_response(502, error),
     }
 }
@@ -763,14 +1031,21 @@ mod tests {
             .unwrap();
         server.await.unwrap();
         assert_eq!(sniff_content_type(&thumb), Some("image/jpeg"));
-        let dims = image::ImageReader::new(std::io::Cursor::new(&thumb))
+        let dims = image::ImageReader::new(std::io::Cursor::new(thumb.as_ref()))
             .with_guessed_format()
             .unwrap()
             .into_dimensions()
             .unwrap();
         assert_eq!(dims, (96, 96));
         assert!(directory.join(format!("{key}_w96")).exists());
-        // Offline hit serves exact cached thumbnail bytes.
+        // Memory LRU hit and post-clear disk hit both serve exact cached thumbnail bytes.
+        assert_eq!(
+            image_bytes_for_bucket(&directory, &source, &key, CoverBucket::W96)
+                .await
+                .unwrap(),
+            thumb
+        );
+        clear_memory_cache();
         assert_eq!(
             image_bytes_for_bucket(&directory, &source, &key, CoverBucket::W96)
                 .await
@@ -780,15 +1055,16 @@ mod tests {
         // ETag includes bucket suffix so 304 matches accurately.
         let etag_key = format!("{key}{}", CoverBucket::W96.suffix());
         assert_eq!(
-            image_response(thumb.clone(), &etag_key, Some(&format!("\"{key}_w96\""))).status(),
+            image_response(thumb.to_vec(), &etag_key, Some(&format!("\"{key}_w96\""))).status(),
             304
         );
         assert_eq!(
-            image_response(thumb, &etag_key, Some(&format!("\"{key}\""))).status(),
+            image_response(thumb.to_vec(), &etag_key, Some(&format!("\"{key}\""))).status(),
             200
         );
 
-        // Source already <= target width serves original bytes without re-encoding.
+        // Source already <= target width serves original bytes without re-encoding
+        // and persists them under `<key>_w96` so later probes hit directly.
         let small = test_png_sized(64, 64);
         let (small_source, small_server) = one_image_server(small.clone()).await;
         let small_key = cache_key(&small_source);
@@ -796,8 +1072,27 @@ mod tests {
             .await
             .unwrap();
         small_server.await.unwrap();
-        assert_eq!(served, small);
-        assert!(!directory.join(format!("{small_key}_w96")).exists());
+        assert_eq!(served.as_ref(), small.as_slice());
+        let small_thumb_path = directory.join(format!("{small_key}_w96"));
+        assert!(small_thumb_path.exists());
+        assert_eq!(cached_image(&small_thumb_path).unwrap(), small);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn memory_lru_evicts_least_recently_used_and_clears() {
+        let mut cache = MemoryCache::new(10);
+        cache.insert("a", Arc::from([1u8; 4]));
+        cache.insert("b", Arc::from([2u8; 4]));
+        // Touch "a" so "b" becomes least recently used.
+        assert_eq!(cache.get("a").as_deref(), Some(&[1u8; 4][..]));
+        cache.insert("c", Arc::from([3u8; 4]));
+        assert!(cache.get("b").is_none(), "LRU entry must be evicted");
+        assert_eq!(cache.get("a").as_deref(), Some(&[1u8; 4][..]));
+        assert_eq!(cache.get("c").as_deref(), Some(&[3u8; 4][..]));
+        assert_eq!(cache.total_bytes, 8);
+        cache.clear();
+        assert_eq!(cache.total_bytes, 0);
+        assert!(cache.get("a").is_none());
     }
 }

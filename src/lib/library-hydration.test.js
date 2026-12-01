@@ -2,9 +2,9 @@ import { beforeAll, expect, test } from "bun:test";
 import { installStateStub, installTauriMock } from "./test-tauri-mock.js";
 
 installStateStub();
-let applyPlayback, library, setLibrary, hydrateLibraryCovers;
+let applyPlayback, library, libraryState, setLibrary, hydrateLibraryCovers;
 beforeAll(async () => {
-  ({ applyPlayback, library, setLibrary, hydrateLibraryCovers } = await import("./state.svelte.js"));
+  ({ applyPlayback, library, libraryState, setLibrary, hydrateLibraryCovers } = await import("./state.svelte.js"));
 });
 
 const bridge = () => installTauriMock();
@@ -70,4 +70,35 @@ test("a refused header can be retried and a newer cover wins over an in-flight h
     await retry;
     expect(library[0].cover_url).toBe("newer-custom-cover");
   } finally { restore(); }
+});
+
+test("setLibrary reconciles unchanged rows, cover_urls, and tree in place when fresh rootlist arrives", () => {
+  const tree = [{ kind: "folder", id: "f1", name: "Favs", children: [{ kind: "playlist", id: "p1" }] }];
+  const coverUrls = ["https://img/1", "https://img/2"];
+  setLibrary(
+    [
+      row("p1", { name: "First", cover_urls: coverUrls, last_activity: 200 }),
+      row("p2", { name: "Second", cover_url: "https://img/p2", last_activity: 100 }),
+    ],
+    { fresh: false, tree },
+  );
+  const firstRef = library[0];
+  const secondRef = library[1];
+  const treeRef = libraryState.tree;
+  const urlsRef = firstRef.cover_urls;
+
+  // Fresh network snapshot with identical rows/tree preserves exact references and updates only changed fields.
+  setLibrary(
+    [
+      row("p1", { name: "First", cover_urls: ["https://img/1", "https://img/2"], last_activity: 200 }),
+      row("p2", { name: "Second Renamed", cover_url: "", last_activity: 100 }),
+    ],
+    { fresh: true, tree: [{ kind: "folder", id: "f1", name: "Favs", children: [{ kind: "playlist", id: "p1" }] }] },
+  );
+  expect(library[0]).toBe(firstRef);
+  expect(library[1]).toBe(secondRef);
+  expect(library[0].cover_urls).toBe(urlsRef);
+  expect(libraryState.tree).toBe(treeRef);
+  expect(library[1].name).toBe("Second Renamed");
+  expect(library[1].cover_url).toBe("https://img/p2");
 });

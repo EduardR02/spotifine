@@ -226,3 +226,26 @@ test("lookups are deduplicated, bounded, and cleared on forget", async () => {
   lookups.forget();
   expect(lookups.peek("a")).toBeUndefined();
 });
+
+test("cold-start preview holds Canvas until auth is ready and ignores equal cover object churn", async () => {
+  const p = panel();
+  const coverA = { src: "cover://a", id: "alb-a", name: "Album A" };
+  p.owner.update({ key: "a", cover: coverA, enabled: true, visible: true, ahead: "b", ready: false });
+  expect(p.requests).toHaveLength(0);
+  expect(p.picture.haze).toBe("hold");
+  expect(p.picture.shown).toEqual({ loop: "", cover: null, swap: false });
+
+  p.clock.advance(250);
+  p.owner.update({ key: "a", cover: { ...coverA }, enabled: true, visible: true, ahead: "b", ready: true });
+  expect(p.requests.map((r) => r.id)).toEqual(["a", "b"]);
+  p.requests[0].resolve({ url: "loop-a" });
+  await settle();
+  p.owner.arrive("loop-a");
+  const settledShown = p.picture.shown;
+  expect(settledShown).toMatchObject({ loop: "loop-a", swap: true });
+  expect(p.picture.haze).toBe("video");
+
+  // Replacing queue with an equal cover object does not churn `shown`.
+  p.owner.update({ key: "a", cover: { ...coverA }, enabled: true, visible: true, ahead: "b", ready: true });
+  expect(p.picture.shown).toBe(settledShown);
+});
