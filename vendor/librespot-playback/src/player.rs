@@ -1611,6 +1611,8 @@ impl Future for PlayerInternal {
 
             if self.state.is_playing() {
                 self.ensure_sink_running();
+            }
+            if self.state.is_playing() && self.decoder_current() {
                 let buffer = self.sink.take_buffer();
 
                 if let PlayerState::Playing {
@@ -1770,7 +1772,7 @@ impl Future for PlayerInternal {
                 }
             }
 
-            if (!self.state.is_playing()) && all_futures_completed_or_not_ready {
+            if all_futures_completed_or_not_ready && !(self.state.is_playing() && self.decoder_current()) {
                 return Poll::Pending;
             }
         }
@@ -1778,14 +1780,23 @@ impl Future for PlayerInternal {
 }
 
 impl PlayerInternal {
+    fn decoder_current(&self) -> bool {
+        self.decoder_is_current.as_ref().is_none_or(|current| current())
+    }
+
     fn ensure_sink_running(&mut self) {
-        if self.sink_status != SinkStatus::Running {
+        if self.sink_status != SinkStatus::Running && self.decoder_current() {
             trace!("== Starting sink ==");
             if let Some(callback) = &mut self.sink_event_callback {
                 callback(SinkStatus::Running);
             }
             match self.sink.start() {
-                Ok(()) => self.sink_status = SinkStatus::Running,
+                Ok(()) => {
+                    self.sink_status = SinkStatus::Running;
+                    if !self.decoder_current() {
+                        self.ensure_sink_stopped(false);
+                    }
+                }
                 Err(e) => {
                     error!("{e}");
                     self.handle_pause();
@@ -2186,10 +2197,9 @@ impl PlayerInternal {
                     }
                 };
 
-                if position_ms != loaded_track.stream_position_ms {
-                    // This may be blocking.
-                    loaded_track.stream_position_ms = loaded_track.decoder.seek(position_ms)?;
-                }
+                // This decoder reached EOF; its last reported packet start
+                // isn't where a new playback of the same track starts.
+                loaded_track.stream_position_ms = loaded_track.decoder.seek(position_ms)?;
                 self.preload = PlayerPreload::None;
                 self.start_playback(track_id, play_request_id, loaded_track, play);
                 if let PlayerState::Invalid = self.state {
@@ -2217,11 +2227,9 @@ impl PlayerInternal {
         } = self.state
         {
             if *current_track_id == track_id {
-                // we can use the current decoder. Ensure it's at the correct position.
-                if position_ms != *stream_position_ms {
-                    // This may be blocking.
-                    *stream_position_ms = decoder.seek(position_ms)?;
-                }
+                // The reported position is the start of the last decoded
+                // packet, not necessarily the next unread frame.
+                *stream_position_ms = decoder.seek(position_ms)?;
 
                 // Move the info from the current state into a PlayerLoadedTrackData so we can use
                 // the usual code path to start playback.
@@ -2649,7 +2657,7 @@ impl PlayerInternal {
             || matches!(&event, PlayerEvent::PlayRequestIdChanged { .. }
                 | PlayerEvent::PositionChanged { .. } | PlayerEvent::TrackChanged { .. }
                 | PlayerEvent::Preloading { .. });
-        if decoder_event && self.decoder_is_current.as_ref().is_some_and(|current| !current()) {
+        if decoder_event && !self.decoder_current() {
             return;
         }
         self.event_senders
@@ -2939,6 +2947,7 @@ mod tests {
     use crate::audio_backend::SinkResult;
     use crate::decoder::{DecoderError, DecoderResult};
     use crate::mixer::NoOpVolume;
+    use crate::SAMPLE_RATE;
 
     struct ControlledDecoder {
         reads: Arc<AtomicUsize>,
@@ -3161,7 +3170,7 @@ mod tests {
         SeekDuringLoad { player, loaded, events: heard, _commands: commands }
     }
 
-    fn loaded_track(decoder: SeekProbe) -> LoadResult {
+    fn loaded_track(decoder: impl AudioDecoder + Send + 'static) -> LoadResult {
         Ok(PlayerLoadedTrackData {
             decoder: Box::new(decoder),
             normalisation_data: NormalisationData::default(),
@@ -3173,6 +3182,46 @@ mod tests {
             is_explicit: false,
             selected_audio: None,
         })
+    }
+
+    #[test]
+    fn reloading_the_same_track_does_not_skip_the_first_packet() {
+        struct AdvancedDecoder(u64, mpsc::UnboundedSender<PlayerCommand>);
+        impl AudioDecoder for AdvancedDecoder {
+            fn seek(&mut self, position_ms: u32) -> Result<u32, DecoderError> {
+                self.0 = u64::from(position_ms) * u64::from(SAMPLE_RATE) / 1_000;
+                Ok(position_ms)
+            }
+
+            fn next_packet(&mut self) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>> {
+                self.1.send(PlayerCommand::Pause).unwrap();
+                Ok(Some((AudioPacketPosition {
+                    position_ms: (self.0 * 1_000 / u64::from(SAMPLE_RATE)) as u32,
+                    source_frame: self.0, revision: 0, skipped: false,
+                }, AudioPacket::Samples(vec![0.25; 882]))))
+            }
+        }
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        for ended in [false, true] {
+            let (commands, receiver) = mpsc::unbounded_channel();
+            let output = Arc::new(Mutex::new(OutputProbe::default()));
+            let mut player = test_player(PlayerState::Stopped, receiver, &output);
+            // Packet zero has already been decoded, but its start is still the reported position.
+            let loaded_track = loaded_track(AdvancedDecoder(441, commands)).unwrap();
+            if ended {
+                player.state = PlayerState::EndOfTrack {
+                    track_id: test_track(), play_request_id: 1, loaded_track,
+                };
+            } else {
+                player.start_playback(test_track(), 1, loaded_track, false);
+            }
+            player.handle_command_load(test_track(), 2, true, 0).unwrap();
+            let mut context = Context::from_waker(futures_util::task::noop_waker_ref());
+            assert!(Pin::new(&mut player).poll(&mut context).is_pending());
+            assert_eq!(output.lock().unwrap().frames, [0]);
+        }
     }
 
     /// A seek that lands while the track is still loading must not start the

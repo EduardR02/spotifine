@@ -174,11 +174,10 @@ layout on every tick. Long lists are virtualized. The glass doesn't re-blur the
 window as things move: the haze is rendered once per song on the GPU, and the
 panes show a pre-frosted copy of it.
 
-Two processes. `engine/` wraps [librespot](https://github.com/librespot-org/librespot)
-and handles everything to do with sound. The Tauri shell in `src-tauri/`
-supervises it, holds the caches, and serves a Svelte 5 frontend from `src/`.
-Audio being in its own process means the interface can't interrupt playback, and
-if the engine dies the shell restarts it and puts the queue back.
+The Tauri app runs the playback engine in-process, without serializing state
+between a shell and a separate engine process. `engine/` wraps
+[librespot](https://github.com/librespot-org/librespot) and handles playback,
+while `src-tauri/` serves the Svelte frontend and integrates with the OS.
 
 The audio path has its own resampler. Spotify decodes at 44.1 kHz and most
 Windows devices run at 48 kHz, and librespot's stock conversion comes out about
@@ -193,8 +192,7 @@ now, but it's already light enough that I'd rather keep it easy to change.
 | Path         | What's in it                                                |
 | ------------ | ----------------------------------------------------------- |
 | `engine/`    | Playback engine: librespot, audio pipeline, browse, history  |
-| `common/`    | Shell/engine wire types and atomic file replacement          |
-| `src-tauri/` | Tauri shell: engine supervision, caches, commands            |
+| `src-tauri/` | Tauri app: engine host, caches, commands, OS integration     |
 | `src/`       | Svelte 5 frontend                                            |
 | `dev/`       | Development harnesses and build helpers                      |
 

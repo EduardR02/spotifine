@@ -190,6 +190,16 @@ fn set_customization(
     revision
 }
 
+/// Fences the incumbent decoder and mutes its output before a paced load waits.
+pub(super) fn retire_decoder() -> u64 {
+    let revision = {
+        let _customization = CUSTOMIZATION.lock().expect("audio customization should not be poisoned");
+        CUSTOMIZATION_REVISION.fetch_add(1, Ordering::Release).wrapping_add(1)
+    };
+    pause_output();
+    revision
+}
+
 /// Binds the staged revision to a command handled on the decoder thread.
 pub fn decoder_transition(revision: u64) -> DecoderTransition {
     DecoderTransition {
@@ -1333,11 +1343,20 @@ impl Drop for OutputSink {
 
 impl Sink for OutputSink {
     fn start(&mut self) -> SinkResult<()> {
-        let revision = COMMITTED_REVISION.load(Ordering::Acquire);
-        self.live.output.status.revision.store(revision, Ordering::Release);
-        self.live.output.status.running.store(true, Ordering::Release);
-        self.live.output.status.ready.store(false, Ordering::Release);
-        claim_live(&self.live);
+        let revision = {
+            // Either retirement sees this claimed sink and can pause it, or
+            // retirement wins and this decoder must never open the device.
+            let _customization = CUSTOMIZATION.lock().expect("audio customization should not be poisoned");
+            let revision = COMMITTED_REVISION.load(Ordering::Acquire);
+            if !current_decoder_revision(revision) {
+                return Ok(());
+            }
+            self.live.output.status.revision.store(revision, Ordering::Release);
+            self.live.output.status.running.store(true, Ordering::Release);
+            self.live.output.status.ready.store(false, Ordering::Release);
+            claim_live(&self.live);
+            revision
+        };
         let needs_open = self.live.output.stream.lock().unwrap_or_else(PoisonError::into_inner).is_none();
         if needs_open {
             let attempt = self.live.output.status.begin_attempt();
@@ -1385,11 +1404,11 @@ impl Sink for OutputSink {
                 }
             }
         }
+        let stream = self.live.output.stream.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.live.output.status.running.load(Ordering::Acquire) {
             return Ok(());
         }
         self.live.ring.resume_at(Instant::now());
-        let stream = self.live.output.stream.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(stream) = stream.as_ref() {
             if let Err(error) = stream.0.play() {
                 self.live.output.fail(format_args!("output device playback failed: {error}"));
@@ -1778,6 +1797,21 @@ mod tests {
         assert!(!(latest_transition.is_current)());
         assert!((decoder_transition(replacement).commit)());
         assert!(!customization_pending(replacement));
+    }
+
+    #[test]
+    fn retired_decoder_cannot_open_an_unclaimed_device_or_leave_pcm_for_resume() {
+        let _guard = customization_guard();
+        let old = configured(None, 1.0, 0, 1);
+        let mut sink = open(cpal::default_host(), AudioFormat::F32);
+        let position = packet_position(0);
+
+        assert_ne!(retire_decoder(), old);
+        sink.start().unwrap(); // The incumbent load completes before the player sees Pause.
+        sink.write(position, AudioPacket::Samples(vec![0.25; 882]), &mut Converter::new(None)).unwrap();
+
+        assert!(live().is_none(), "a retired decoder must not claim or open the device");
+        assert!(sink.deferred.is_empty(), "retired PCM must not survive until a future resume");
     }
 
     #[test]

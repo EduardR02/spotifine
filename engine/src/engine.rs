@@ -3219,13 +3219,13 @@ impl Engine {
         playable_track_uri(self.current_track()?)?;
         let player = self.player()?;
         if self.pending_load_at.is_none() {
+            let retired = audio::retire_decoder();
             if self.play_request_id.is_some() || self.drain_stop_at.is_some() {
                 // Pause rather than stop so the next load can still reuse the decoder or preload.
-                audio::pause_output();
                 player.pause();
             }
             self.spotify_listening.prepare_load();
-            self.invalidate_audio_signals();
+            self.audio_revision = retired;
             self.audible_speed = None;
         }
         self.reset_load_state(true);
@@ -5157,10 +5157,13 @@ mod tests {
         assert_eq!(engine.process_command(Command::PlayQueueIndex { index: 0 }, &auth).await, Ok(true));
         let old_request = engine.play_request_id.unwrap();
         let old_revision = engine.audio_revision;
+        let old_transition = audio::decoder_transition(old_revision);
+        assert!((old_transition.commit)());
         let old_rows = engine.rows_revision();
 
         assert_eq!(engine.process_command(Command::Next, &auth).await, Ok(true));
         assert_eq!(engine.state.current_index, Some(1));
+        assert!(!(old_transition.is_current)(), "selection fences incumbent PCM before admission");
         assert_eq!(engine.process_command(Command::Next, &auth).await, Ok(true));
         assert_eq!(engine.state.current_index, Some(2));
         assert!(!engine.on_player_event(PlayerEvent::EndOfTrack {
