@@ -125,7 +125,12 @@
   function releaseEdges(entry) {
     entry.twin = null;
     entry.drawn = null;
-    entry.el.children[2].hidden = true;
+    const holder = entry.el.children[2];
+    holder.hidden = true;
+    for (const c of holder.children) {
+      c.width = 0;
+      c.height = 0;
+    }
   }
 
   let frostTokenCache = null;
@@ -199,6 +204,7 @@
     el.style.visibility = "visible";
     const { ms, easing } = FADES[fade];
     const duration = frame.reducedMotion ? 0 : ms;
+    if (duration > 0) el.style.willChange = "opacity";
     const anim = el.animate([{ opacity: 0 }, { opacity: 1 }], { duration, easing, fill: "forwards" });
     entry.anim = anim;
     slide(entry, dragEdge);
@@ -217,6 +223,7 @@
       () => {
         if (entry.anim !== anim) return;
         el.style.opacity = "1";
+        el.style.willChange = "";
         entry.anim.cancel();
         entry.anim = null;
         for (const below of stack.splice(0, stack.indexOf(entry))) retire(below);
@@ -233,6 +240,7 @@
   function retire(entry) {
     entry.anim?.cancel();
     entry.anim = null;
+    entry.el.style.willChange = "";
     entry.el.style.visibility = "hidden";
     entry.el.style.opacity = "0";
     slide(entry, null);
@@ -700,7 +708,6 @@
     inset: 0;
     opacity: 0;
     visibility: hidden;
-    will-change: opacity;
   }
   canvas,
   .frost {

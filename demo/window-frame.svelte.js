@@ -9,7 +9,25 @@
 export const os = "other";
 export const drawsWindowControls = false;
 
-export const frame = $state({ maximized: false, minimized: false });
+export const frame = $state({
+  maximized: false,
+  minimized: false,
+  documentVisible: typeof document === "undefined" ? true : !document.hidden,
+  reducedMotion: false,
+  dpr: typeof window === "undefined" ? 1 : window.devicePixelRatio || 1,
+  get visible() {
+    return this.documentVisible && !this.minimized;
+  },
+});
+
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+  if (motion) {
+    frame.reducedMotion = motion.matches;
+    motion.addEventListener?.("change", () => (frame.reducedMotion = motion.matches));
+  }
+  document.addEventListener("visibilitychange", () => (frame.documentVisible = !document.hidden));
+}
 
 let watching = false;
 

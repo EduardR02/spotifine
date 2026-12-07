@@ -120,6 +120,7 @@ const CLAY_LIFT = 0.04;
 const WARM_PALE = 0.05;
 const WARM_RICH = 0.13;
 const WARM_BREATH = 0.018;
+const WARM_KEEP = 0.68;
 const WARM_FROM = 22;
 const WARM_IN = 14;
 const WARM_TO = 64;
@@ -131,12 +132,12 @@ const G_SHADOW = 0.13;
 const G_MID = 0.3;
 const G_LIGHT = 0.58;
 const G_HI_GAMMA = 1.3;
-const G_CHROMA = 1.5;
+const G_CHROMA = 1.56;
 const G_CMAX = 0.2;
 const L_FLOOR = 0.05;
-const G_VIBRANCE = 0.7;
+const G_VIBRANCE = 0.76;
 const VIB_KNEE = 0.12;
-const C_MEAN = 0.07;
+const C_MEAN = 0.076;
 const C_BUDGET_EXP = 0.9;
 const P_PEAK = 0.62;
 const P_MEAN = 0.33;
@@ -146,7 +147,7 @@ const GAMUT_STEP = 0.88;
 const Y_MARGIN = 0.995;
 const CAP_ITER = 16;
 const LOCAL_SIGMA = 0.05;
-const LOCAL_GAIN = 0.8;
+const LOCAL_GAIN = 0.82;
 const DETAIL_FLOOR = 0.03;
 const DETAIL_KMIN = 0.6;
 const DETAIL_KMAX = 1.4;
@@ -158,6 +159,8 @@ const HK_A = Math.cos(HK_HUE), HK_B = Math.sin(HK_HUE);
 
 const LENS = 6;
 const UNDER_COVER = 3;
+const BLOOM_MIX = 0.09;
+const BLOOM_RADIUS = 22;
 const CORNER = 18;
 const ZOOM = 2.4;
 const ZOOM_REACH = 0.55;
@@ -207,11 +210,12 @@ export const TUNING = {
     EPS3, EPS4, EPS5, EPS6,
     ARC_LO, ARC_HI, WARM_TIP, GREEN_TOE, HAZE_FOLD,
     C_GREY, GREY_L, GREY_FLOOR, TINT_CMAX, CLAY_SOFTEN, CLAY_LIFT,
-    WARM_PALE, WARM_RICH, WARM_BREATH, WARM_FROM, WARM_IN, WARM_TO, WARM_OUT,
+    WARM_PALE, WARM_RICH, WARM_BREATH, WARM_KEEP, WARM_FROM, WARM_IN, WARM_TO, WARM_OUT,
     G_SHADOW, G_LIGHT, G_HI_GAMMA, G_CHROMA, G_CMAX, L_FLOOR, G_VIBRANCE, VIB_KNEE,
     C_MEAN, C_BUDGET_EXP, P_PEAK, P_MEAN, CAP_KEEP, GAMUT_TOL, GAMUT_STEP, Y_MARGIN,
     LOCAL_GAIN, DETAIL_FLOOR, DETAIL_KMIN, DETAIL_KMAX,
     HK_C, HK_BLUE, HK_A, HK_B,
+    BLOOM_MIX,
     FALL_CHROMA, POOL, POOL_EXP, POOL_REACH, GIVE_BACK, GIVE_MAX, BAR_KNEE, BAR_TAIL,
     SEAM, SEAM_IN, SEAM_HOLD, SEAM_DIM, GAP, SPILL,
     MEAN: CEILING.mean,
@@ -489,6 +493,7 @@ export function prepare(src, geo, tint, scale = 1) {
     local: LOCAL_SIGMA * Math.max(rw, rh),
     lens,
     softer: lens * UNDER_COVER,
+    bloomRadius: BLOOM_RADIUS / px,
     softX0: cover ? Math.max(0, Math.floor(frame.x - 3 * lens * UNDER_COVER)) : 0,
     corner: CORNER / px,
     measureTo: frame && immersive ? Math.max(1, Math.floor(frame.x)) : w,
