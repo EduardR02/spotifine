@@ -102,6 +102,7 @@ pub(super) struct PlaylistRun {
     pub history: VecDeque<usize>,
 }
 
+
 #[derive(Serialize)]
 struct PlaylistStateRef<'a> {
     origins: &'a PlaylistOrigins,
@@ -151,6 +152,7 @@ impl PlaylistRun {
         preview_restore: bool,
         resolve_edits: impl FnOnce(&mut [Track]),
         eligible: impl Fn(&Track) -> bool,
+        random_state: &mut u64,
     ) -> Option<ResolvedRun> {
         let (mut rows, ranks, remap) = if let Some(members) = members {
             let mut counts = HashMap::new();
@@ -177,7 +179,7 @@ impl PlaylistRun {
         let map = |index: usize| remap.as_ref().map_or(Some(index), |remap| remap[index]);
         resolve_edits(&mut rows);
         let mut pool: Vec<_> = self.shuffle_pool.iter().copied().filter_map(map)
-            .filter(|&index| preview_restore || eligible(&rows[index])).collect();
+            .filter(|&index| !rows[index].unavailable).collect();
         let old_loop = self.rows[self.current].effective_edit.as_ref().and_then(|edit| edit.loop_range);
         let retained_current = map(self.current).filter(|&index| preview_restore || eligible(&rows[index]));
         let continuation = retained_current.and_then(|index| {
@@ -204,7 +206,17 @@ impl PlaylistRun {
         let (current, position) = if let Some(continuation) = continuation {
             continuation
         } else if self.shuffle {
-            (pool.pop()?, None)
+            let offset = pool.iter().rposition(|&index| eligible(&rows[index])).or_else(|| {
+                if self.repeat != RepeatMode::Context { return None; }
+                // There is nothing left to hear this lap. Start a new one
+                // from the retained rows, including those that may be unskipped later.
+                pool = (0..rows.len()).filter(|&index| !rows[index].unavailable).collect();
+                for index in (1..pool.len()).rev() {
+                    pool.swap(index, next_random(random_state) as usize % (index + 1));
+                }
+                pool.iter().rposition(|&index| eligible(&rows[index]))
+            })?;
+            (pool.remove(offset), None)
         } else {
             let next = (self.current + 1..self.rows.len())
                 .chain((0..self.current).take(if self.repeat == RepeatMode::Context { self.current } else { 0 }))
@@ -230,6 +242,15 @@ impl PlaylistRun {
             history,
         })
     }
+}
+
+pub(super) fn next_random(state: &mut u64) -> u64 {
+    let mut value = *state;
+    value ^= value << 13;
+    value ^= value >> 7;
+    value ^= value << 17;
+    *state = value;
+    value
 }
 
 /// The actor owns the current account's index. A watch channel coalesces rapid
