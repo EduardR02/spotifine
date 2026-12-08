@@ -11,7 +11,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -895,6 +895,28 @@ fn configure_hidden_std(cmd: &mut std::process::Command) {
     }
 }
 
+fn terminate_pid_sync(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_hidden_std(&mut cmd);
+        let _ = cmd.status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 /// Probes `soloist --version` synchronously on startup/install.
 pub fn probe_version_sync(binary: &Path) -> Option<String> {
     if !binary.is_file() {
@@ -1003,24 +1025,17 @@ pub struct SoloistManager {
     op_lock: AsyncMutex<()>,
     cache_limit_mb: AtomicU64,
     initial_volume: AtomicU8,
+    child_pid: AtomicU32,
 }
 
 impl SoloistManager {
     /// Creates a manager backed by `root_dir` (normally `data_dir().join("soloist")`).
+    /// Never runs synchronous subprocesses or OS keyring prompts on the main thread.
     pub fn new(root_dir: PathBuf, cache_limit_mb: u64) -> Arc<Self> {
         let paths = SoloistPaths::new(root_dir);
         let supported = platform_build().is_some();
         let installed = paths.binary.is_file();
-        let version = if installed {
-            probe_version_sync(&paths.binary).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let has_api_key = if presentation::active() {
-            false
-        } else {
-            load_api_key_sync().ok().flatten().is_some() || paths.key_marker_path().is_file()
-        };
+        let has_api_key = !presentation::active() && paths.key_marker_path().is_file();
         let (status_tx, _) = broadcast::channel(32);
         let (events_tx, _) = broadcast::channel(128);
         let http = reqwest::Client::builder()
@@ -1035,7 +1050,7 @@ impl SoloistManager {
             status: Mutex::new(SoloistStatus::initial(
                 supported,
                 installed,
-                version,
+                String::new(),
                 has_api_key,
             )),
             status_tx,
@@ -1044,6 +1059,7 @@ impl SoloistManager {
             op_lock: AsyncMutex::new(()),
             cache_limit_mb: AtomicU64::new(cache_limit_mb),
             initial_volume: AtomicU8::new(100),
+            child_pid: AtomicU32::new(0),
         })
     }
 
@@ -1073,12 +1089,16 @@ impl SoloistManager {
     }
 
     fn update_status(&self, mutate: impl FnOnce(&mut SoloistStatus)) -> SoloistStatus {
-        let next = {
+        let (changed, next) = {
             let mut guard = self.status.lock();
+            let before = guard.clone();
             mutate(&mut guard);
-            guard.clone()
+            let changed = *guard != before;
+            (changed, guard.clone())
         };
-        let _ = self.status_tx.send(next.clone());
+        if changed {
+            let _ = self.status_tx.send(next.clone());
+        }
         next
     }
 
@@ -1172,15 +1192,24 @@ impl SoloistManager {
         })
         .await?;
         let _ = tokio::fs::remove_file(self.paths.key_marker_path()).await;
+        let installed = self.paths.binary.is_file();
+        let enabled = self.status.lock().enabled;
         self.update_status(|s| {
             s.has_api_key = true;
+            s.installed = installed;
             s.error.clear();
+            if enabled {
+                s.state = if installed {
+                    "starting".to_owned()
+                } else {
+                    "downloading".to_owned()
+                };
+            }
         });
-        let enabled = self.status.lock().enabled;
         if enabled {
             self.stop_locked().await;
             self.start_supervisor_locked().await;
-        } else if self.paths.binary.is_file() {
+        } else if installed {
             apply_api_key_to_data_dir(
                 &self.paths.binary,
                 &self.paths.data_dir,
@@ -1222,23 +1251,25 @@ impl SoloistManager {
             .ok_or_else(|| "Spotify Soloist has no official build for this platform.".to_owned())?;
         let already_installed = self.paths.binary.is_file();
 
-        if already_installed {
-            let cached_tag = tokio::fs::read_to_string(self.paths.release_tag_path())
+        let cached_tag = if already_installed {
+            tokio::fs::read_to_string(self.paths.release_tag_path())
                 .await
                 .ok()
                 .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
-            if let Some(cached) = cached_tag.as_deref() {
-                if let Ok(resp) = self.http.head(build.url).send().await {
-                    if resp.status().is_success() {
-                        if let Some(remote_tag) = response_release_tag(&resp) {
-                            if remote_tag == cached {
-                                return Ok(SoloistUpdateOutcome {
-                                    status: self.status(),
-                                    updated: false,
-                                    message: "Already on the latest version.".to_owned(),
-                                });
-                            }
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        if let Some(cached) = cached_tag.as_deref() {
+            if let Ok(resp) = self.http.head(build.url).send().await {
+                if resp.status().is_success() {
+                    if let Some(remote_tag) = response_release_tag(&resp) {
+                        if remote_tag == cached {
+                            return Ok(SoloistUpdateOutcome {
+                                status: self.status(),
+                                updated: false,
+                                message: "Already on the latest version.".to_owned(),
+                            });
                         }
                     }
                 }
@@ -1290,7 +1321,7 @@ impl SoloistManager {
                 return Err(error);
             }
         };
-        if let Some(tag) = release_tag {
+        if let Some(tag) = release_tag.as_deref() {
             let _ = tokio::fs::write(self.paths.release_tag_path(), tag).await;
         }
         self.update_status(|s| {
@@ -1309,7 +1340,9 @@ impl SoloistManager {
                 };
             });
         }
-        let updated = !already_installed || version != previous_version;
+        let updated = !already_installed
+            || version != previous_version
+            || (release_tag.is_some() && release_tag != cached_tag);
         let message = if !already_installed {
             "Downloaded Spotify Soloist.".to_owned()
         } else if updated {
@@ -1355,23 +1388,32 @@ impl SoloistManager {
         if let Some(tx) = stop_tx {
             let _ = tx.send(true);
         }
+        let mut killed = false;
         if let Some(child_lock) = child {
             if let Ok(mut guard) = child_lock.try_lock() {
                 if let Some(proc) = guard.as_mut() {
                     let _ = proc.start_kill();
+                    killed = true;
                 }
             }
+        }
+        let pid = self.child_pid.swap(0, Ordering::AcqRel);
+        if !killed && pid != 0 {
+            terminate_pid_sync(pid);
         }
         let _ = std::fs::remove_file(self.paths.ws_addr_path());
         let _ = std::fs::remove_file(self.paths.ws_port_path());
     }
 
     async fn refresh_has_api_key(&self) -> bool {
-        let key = vault_blocking("Soloist credential read failed", load_api_key_sync)
+        if self.paths.key_marker_path().is_file() {
+            return true;
+        }
+        vault_blocking("Soloist credential read failed", load_api_key_sync)
             .await
             .ok()
-            .flatten();
-        key.is_some() || self.paths.key_marker_path().is_file()
+            .flatten()
+            .is_some()
     }
 
     async fn stop_locked(&self) {
@@ -1495,6 +1537,14 @@ impl SoloistManager {
                 });
                 return;
             }
+        } else if self.status.lock().version.is_empty() {
+            let bin = self.paths.binary.clone();
+            if let Ok(Some(version)) = tokio::task::spawn_blocking(move || probe_version_sync(&bin)).await {
+                self.update_status(|s| {
+                    s.installed = true;
+                    s.version = version;
+                });
+            }
         }
         if *stop_rx.borrow() {
             return;
@@ -1561,6 +1611,8 @@ impl SoloistManager {
                     return;
                 }
             };
+            self.child_pid
+                .store(child.id().unwrap_or(0), Ordering::Release);
 
             let last_stderr = Arc::new(Mutex::new(String::new()));
             if let Some(stderr) = child.stderr.take() {
@@ -1673,6 +1725,7 @@ impl SoloistManager {
                     };
 
                     if let Some(code) = exit_code {
+                        self.child_pid.store(0, Ordering::Release);
                         self.control.lock().child = None;
                         if code == Some(EXPIRED_EXIT_CODE) && !updated_for_expiry {
                             log::info("Spotify Soloist build expired; updating automatically");
@@ -1728,6 +1781,7 @@ impl SoloistManager {
             let _ = proc.kill().await;
             let _ = proc.wait().await;
         }
+        self.child_pid.store(0, Ordering::Release);
         self.control.lock().child = None;
         let _ = tokio::fs::remove_file(self.paths.ws_addr_path()).await;
         let _ = tokio::fs::remove_file(self.paths.ws_port_path()).await;
@@ -1780,15 +1834,30 @@ impl SoloistManager {
     }
 
     async fn run_ws_session(&self, ws_url: &str, stop_rx: &mut watch::Receiver<bool>) -> WsEnd {
-        let stream = match tokio::select! {
-            res = tokio_tungstenite::connect_async(ws_url) => res,
-            _ = stop_rx.changed() => return WsEnd::Stopped,
-        } {
-            Ok((ws, _)) => ws,
-            Err(error) => {
-                log::warn(&format!("could not connect to Soloist WebSocket {ws_url}: {error}"));
-                return WsEnd::Dropped;
+        let mut stream = None;
+        for attempt in 0..5u8 {
+            match tokio::select! {
+                res = tokio_tungstenite::connect_async(ws_url) => res,
+                _ = stop_rx.changed() => return WsEnd::Stopped,
+            } {
+                Ok((ws, _)) => {
+                    stream = Some(ws);
+                    break;
+                }
+                Err(error) => {
+                    if attempt == 4 {
+                        log::warn(&format!("could not connect to Soloist WebSocket {ws_url}: {error}"));
+                        return WsEnd::Dropped;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+                        _ = stop_rx.changed() => return WsEnd::Stopped,
+                    }
+                }
             }
+        }
+        let Some(stream) = stream else {
+            return WsEnd::Dropped;
         };
 
         let (mut write, mut read) = stream.split();

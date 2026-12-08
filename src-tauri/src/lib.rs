@@ -133,6 +133,20 @@ fn report_window_state(window: tauri::WebviewWindow) {
 }
 
 pub(crate) fn shutdown_for_exit(app: &tauri::AppHandle) {
+    if let (Some(router), Some(host)) = (
+        app.try_state::<Arc<playback_router::PlaybackRouter>>(),
+        app.try_state::<Arc<EngineHost>>(),
+    ) {
+        if let Some((index, position_ms)) = router.soloist_exit_cursor() {
+            let _ = tauri::async_runtime::block_on(async {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(300),
+                    host.set_queue_cursor(index, position_ms, true),
+                )
+                .await;
+            });
+        }
+    }
     if let Some(soloist) = app.try_state::<Arc<soloist::SoloistManager>>() {
         soloist.shutdown_sync();
     }
@@ -387,10 +401,19 @@ pub fn run() {
             app.manage(soloist.clone());
             let mut soloist_status_rx = soloist.subscribe_status();
             let soloist_status_app = app.handle().clone();
+            let soloist_status_mgr = soloist.clone();
             tauri::async_runtime::spawn(async move {
                 use tauri::Emitter;
-                while let Ok(status) = soloist_status_rx.recv().await {
-                    let _ = soloist_status_app.emit("soloist-status", status);
+                loop {
+                    match soloist_status_rx.recv().await {
+                        Ok(status) => {
+                            let _ = soloist_status_app.emit("soloist-status", status);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = soloist_status_app.emit("soloist-status", soloist_status_mgr.status());
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             });
 

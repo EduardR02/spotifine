@@ -52,6 +52,23 @@ pub async fn check_for_update(webview: tauri::Webview) -> Result<Option<Value>, 
     let updater = {
         let app = webview.app_handle().clone();
         updater.on_before_exit(move || {
+            if let (Some(router), Some(client)) = (
+                app.try_state::<Arc<PlaybackRouter>>(),
+                app.try_state::<Arc<EngineHost>>(),
+            ) {
+                if let Some((index, position_ms)) = router.soloist_exit_cursor() {
+                    let _ = tauri::async_runtime::block_on(async {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(300),
+                            client.set_queue_cursor(index, position_ms, true),
+                        )
+                        .await;
+                    });
+                }
+            }
+            if let Some(soloist) = app.try_state::<Arc<SoloistManager>>() {
+                soloist.shutdown_sync();
+            }
             if let Some(client) = app.try_state::<Arc<EngineHost>>() {
                 client.checkpoint_for_update();
             }
@@ -1730,7 +1747,8 @@ pub async fn clear_cache(
                         .await
                         .map_err(|error| format!("could not clear Soloist cache: {error}"))?;
                         if let Some(s) = soloist.as_ref() {
-                            if was_enabled {
+                            let still_soloist = crate::app::load_app_settings().playback_backend == "soloist";
+                            if was_enabled && still_soloist {
                                 let _ = s.set_enabled(true).await;
                             }
                         }
@@ -1848,7 +1866,7 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
                             .await;
                     }
                     LifecycleHook::PauseLocalWhileRemote => {
-                        if app.state::<Arc<PlaybackRouter>>().is_remote() {
+                        if app.state::<Arc<PlaybackRouter>>().owns_playback() {
                             if let Err(error) = client.pause().await {
                                 app.state::<Arc<PlaybackRouter>>().report_error(&app, &error);
                             }
@@ -1937,7 +1955,7 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
         }
         if let Some(ids) = &state.cached_ids {
             apply_active_track_cache_marks(&mut app.state::<Mutex<AppState>>().lock(), ids, true);
-            if client.restore_is_pending() || app.state::<Arc<PlaybackRouter>>().is_remote() {
+            if client.restore_is_pending() || app.state::<Arc<PlaybackRouter>>().owns_playback() {
                 let _ = app.emit("state", json!({"cached_ids": ids}));
             }
         }

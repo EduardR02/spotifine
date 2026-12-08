@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -613,6 +613,9 @@ impl SampleRing {
             let previous = state.audible;
             let at = Instant::now();
             state.audible = Some(AudibleClock { timing, at });
+            if state.paused_elapsed_ms.is_some() {
+                state.paused_elapsed_ms = Some(0.0);
+            }
             if previous.is_none_or(|previous| previous.timing.revision != timing.revision
                 || previous.timing.speed != timing.speed)
             {
@@ -797,9 +800,20 @@ const ANTI_POP_MS: u32 = 4;
 const SILENT_FLUSH_MS: u32 = 35;
 const PAUSE_FLUSH_LIMIT: Duration = Duration::from_millis(85);
 
-const PLAY_STATE_STOPPED: u8 = 0;
-const PLAY_STATE_PLAYING: u8 = 1;
-const PLAY_STATE_FADING_OUT: u8 = 2;
+const PLAY_STATE_STOPPED: u64 = 0;
+const PLAY_STATE_PLAYING: u64 = 1;
+const PLAY_STATE_FADING_OUT: u64 = 2;
+const PLAY_STATE_MASK: u64 = 0b11;
+
+#[inline]
+fn pack_play_state(epoch: u64, state: u64) -> u64 {
+    (epoch << 2) | (state & PLAY_STATE_MASK)
+}
+
+#[inline]
+fn unpack_play_state(word: u64) -> (u64, u64) {
+    (word >> 2, word & PLAY_STATE_MASK)
+}
 
 fn anti_pop_frames(sample_rate: u32) -> usize {
     ((sample_rate as usize).saturating_mul(ANTI_POP_MS as usize) / 1000).clamp(128, 512)
@@ -1032,8 +1046,8 @@ impl LiveSource {
 
 #[derive(Default)]
 struct OutputStatus {
-    play_state: AtomicU8,
-    pause_epoch: AtomicU64,
+    /// Packs `(epoch << 2) | state` so pause-flush CAS transitions are ABA-free.
+    play_state: AtomicU64,
     fade_done: AtomicBool,
     reset_fade: AtomicBool,
     failed: AtomicBool,
@@ -1048,8 +1062,26 @@ struct OutputStatus {
 
 impl OutputStatus {
     #[inline]
+    fn state(&self) -> u64 {
+        self.play_state.load(Ordering::Acquire) & PLAY_STATE_MASK
+    }
+
+    #[inline]
     fn is_running(&self) -> bool {
-        self.play_state.load(Ordering::Acquire) == PLAY_STATE_PLAYING
+        self.state() == PLAY_STATE_PLAYING
+    }
+
+    /// Atomically transitions to `next_state` with a fresh epoch and returns the previous state.
+    fn transition(&self, next_state: u64) -> u64 {
+        let mut cur = self.play_state.load(Ordering::Acquire);
+        loop {
+            let (epoch, prev_state) = unpack_play_state(cur);
+            let next = pack_play_state(epoch.wrapping_add(1), next_state);
+            match self.play_state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return prev_state,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     fn fail(&self, blocked: bool) {
@@ -1061,7 +1093,7 @@ impl OutputStatus {
         if self.attempt.load(Ordering::Acquire) != attempt {
             return;
         }
-        self.play_state.store(PLAY_STATE_STOPPED, Ordering::Release);
+        self.transition(PLAY_STATE_STOPPED);
         if !self.failed.swap(true, Ordering::AcqRel) {
             signal(AudioSignal::OutputFailed {
                 revision: self.revision.load(Ordering::Acquire),
@@ -1110,43 +1142,66 @@ impl OutputControl {
         if let Some(pending) = self.pending.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = pending.send(Err(OutputError::Other("audio opening cancelled".to_owned())));
         }
-        match self.status.play_state.compare_exchange(
-            PLAY_STATE_PLAYING,
-            PLAY_STATE_FADING_OUT,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                let has_stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner).is_some();
-                if has_stream {
-                    let epoch = self.status.pause_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let mut cur = self.status.play_state.load(Ordering::Acquire);
+        loop {
+            let (epoch, state) = unpack_play_state(cur);
+            if state == PLAY_STATE_FADING_OUT {
+                return;
+            }
+            if state != PLAY_STATE_PLAYING {
+                let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(output) = stream.as_ref() {
+                    if let Err(error) = output.0.pause() {
+                        self.fail(error);
+                        stream.take();
+                    }
+                }
+                return;
+            }
+            let fading_word = pack_play_state(epoch.wrapping_add(1), PLAY_STATE_FADING_OUT);
+            match self.status.play_state.compare_exchange_weak(
+                cur,
+                fading_word,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let has_stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+                    if !has_stream {
+                        let stopped_word = pack_play_state(epoch.wrapping_add(2), PLAY_STATE_STOPPED);
+                        let _ = self.status.play_state.compare_exchange(
+                            fading_word,
+                            stopped_word,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        return;
+                    }
                     self.status.fade_done.store(false, Ordering::Release);
                     let stream_weak = Arc::downgrade(&self.stream);
                     let error_weak = Arc::downgrade(&self.error);
                     let status = Arc::clone(&self.status);
-                    let _ = std::thread::Builder::new()
+                    let spawned = std::thread::Builder::new()
                         .name("audio-pause-flush".to_owned())
                         .spawn(move || {
                             let deadline = Instant::now() + PAUSE_FLUSH_LIMIT;
-                            while status.pause_epoch.load(Ordering::Acquire) == epoch
+                            while status.play_state.load(Ordering::Acquire) == fading_word
                                 && !status.fade_done.load(Ordering::Acquire)
                                 && Instant::now() < deadline
                             {
                                 std::thread::sleep(Duration::from_millis(4));
                             }
-                            if status.pause_epoch.load(Ordering::Acquire) != epoch {
+                            if status.play_state.load(Ordering::Acquire) != fading_word {
                                 return;
                             }
                             let Some(stream_arc) = stream_weak.upgrade() else { return; };
                             let mut stream = stream_arc.lock().unwrap_or_else(PoisonError::into_inner);
-                            if status.pause_epoch.load(Ordering::Acquire) != epoch {
-                                return;
-                            }
+                            let stopped_word = pack_play_state(epoch.wrapping_add(2), PLAY_STATE_STOPPED);
                             if status
                                 .play_state
                                 .compare_exchange(
-                                    PLAY_STATE_FADING_OUT,
-                                    PLAY_STATE_STOPPED,
+                                    fading_word,
+                                    stopped_word,
                                     Ordering::AcqRel,
                                     Ordering::Acquire,
                                 )
@@ -1165,37 +1220,43 @@ impl OutputControl {
                                 }
                             }
                         });
-                } else {
-                    let _ = self.status.play_state.compare_exchange(
-                        PLAY_STATE_FADING_OUT,
-                        PLAY_STATE_STOPPED,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                }
-            }
-            Err(PLAY_STATE_FADING_OUT) => {
-                // Already fading out and flushing — let the active deferred pause finish.
-            }
-            Err(_) => {
-                let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(output) = stream.as_ref() {
-                    if let Err(error) = output.0.pause() {
-                        self.fail(error);
-                        stream.take();
+                    if spawned.is_err() {
+                        let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
+                        let stopped_word = pack_play_state(epoch.wrapping_add(2), PLAY_STATE_STOPPED);
+                        if self
+                            .status
+                            .play_state
+                            .compare_exchange(
+                                fading_word,
+                                stopped_word,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            self.status.reset_fade.store(true, Ordering::Release);
+                            if let Some(output) = stream.as_ref() {
+                                if let Err(error) = output.0.pause() {
+                                    self.fail(error);
+                                    stream.take();
+                                }
+                            }
+                        }
                     }
+                    return;
                 }
+                Err(actual) => cur = actual,
             }
         }
     }
 
-    /// Immediate synchronous stop for sink teardown (`Drop`).
+    /// Immediate synchronous stop for non-retaining stops and sink teardown (`Drop`).
     fn pause_immediate(&self) {
         if let Some(pending) = self.pending.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = pending.send(Err(OutputError::Other("audio opening cancelled".to_owned())));
         }
-        self.status.pause_epoch.fetch_add(1, Ordering::AcqRel);
-        self.status.play_state.store(PLAY_STATE_STOPPED, Ordering::Release);
+        self.status.transition(PLAY_STATE_STOPPED);
+        self.status.reset_fade.store(true, Ordering::Release);
         let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(output) = stream.as_ref() {
             if let Err(error) = output.0.pause() {
@@ -1210,8 +1271,7 @@ impl OutputControl {
     fn discard_if_paused(&self, user_paused: bool) {
         let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
         if user_paused && !self.status.is_running() {
-            self.status.pause_epoch.fetch_add(1, Ordering::AcqRel);
-            self.status.play_state.store(PLAY_STATE_STOPPED, Ordering::Release);
+            self.status.transition(PLAY_STATE_STOPPED);
             stream.take();
         }
     }
@@ -1420,7 +1480,7 @@ where
                 status.callbacks.fetch_add(1, Ordering::Relaxed);
                 let same_attempt = status.attempt.load(Ordering::Acquire) == attempt;
                 let state = if same_attempt {
-                    status.play_state.load(Ordering::Acquire)
+                    status.state()
                 } else {
                     PLAY_STATE_STOPPED
                 };
@@ -1591,14 +1651,8 @@ impl Sink for OutputSink {
                 return Ok(());
             }
             self.live.output.status.revision.store(revision, Ordering::Release);
-            self.live.output.status.pause_epoch.fetch_add(1, Ordering::AcqRel);
             self.live.output.status.fade_done.store(false, Ordering::Release);
-            let prev = self
-                .live
-                .output
-                .status
-                .play_state
-                .swap(PLAY_STATE_PLAYING, Ordering::AcqRel);
+            let prev = self.live.output.status.transition(PLAY_STATE_PLAYING);
             if prev == PLAY_STATE_STOPPED {
                 self.live.output.status.reset_fade.store(true, Ordering::Release);
             }
@@ -1674,8 +1728,12 @@ impl Sink for OutputSink {
     }
 
     fn stop(&mut self) -> SinkResult<()> {
-        self.live.output.pause();
         let retaining = self.live.ring.retaining_pause.load(Ordering::Acquire);
+        if retaining {
+            self.live.output.pause();
+        } else {
+            self.live.output.pause_immediate();
+        }
         self.live.ring.stop_processing(&self.live.processing);
         if !retaining {
             self.deferred.clear();

@@ -34,7 +34,7 @@ tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 parking_lot = "0.12"
-tokio = { version = "1", features = ["sync", "time", "macros", "rt", "rt-multi-thread", "net", "io-util", "process"] }
+tokio = { version = "1", features = ["fs", "sync", "time", "macros", "rt", "rt-multi-thread", "net", "io-util", "process"] }
 tokio-tungstenite = "0.28"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "native-tls-alpn", "http2", "system-proxy", "json"] }

@@ -474,6 +474,18 @@ impl PlaybackRouter {
         self.core.set_soloist_backend(&self.app_host(app), enabled).await
     }
 
+    /// Returns Soloist's active `(current_index, projected_position_ms)` for
+    /// persisting on app exit or auto-update without blocking on async locks.
+    pub fn soloist_exit_cursor(&self) -> Option<(usize, u32)> {
+        if !self.is_soloist_backend() || self.is_remote() {
+            return None;
+        }
+        let guard = self.core.soloist.lock();
+        let soloist = guard.as_ref()?;
+        let index = soloist.state.current_index?;
+        Some((index, soloist.position()))
+    }
+
     /// Mirrors engine auth / restored-queue updates into Soloist local state
     /// while the engine stays paused as canonical queue & metadata owner.
     pub fn on_engine_state(&self, app: &AppHandle, state: &PlaybackState) {
@@ -532,6 +544,9 @@ impl PlaybackRouter {
     }
 }
 
+const MAX_SOLOIST_HISTORY: usize = 1_000;
+const SOLOIST_TICK_BACKOFF: Duration = Duration::from_secs(3);
+
 /// Local playback state when the user selects Spotify Soloist as their local
 /// playback backend. The paused Rust engine remains the canonical queue,
 /// shuffle, exclusion, and checkpoint owner.
@@ -540,6 +555,8 @@ struct SoloistLocal {
     anchored: Instant,
     /// Engine row currently loaded on Soloist (enables instant Pause/Play).
     loaded_row: Option<usize>,
+    /// URI most recently loaded/confirmed on Soloist (survives `soloist_install_view`).
+    last_loaded_uri: Option<String>,
     /// Next row already queued on Soloist via `add_to_queue` for gapless handoff.
     prequeued: Option<(usize, String)>,
     /// Played row history in this session so Previous works under shuffle.
@@ -548,6 +565,11 @@ struct SoloistLocal {
     pending_uri: Option<(String, Instant)>,
     /// Initial seek to apply once `play(uri)` starts playing mid-track.
     pending_seek_ms: Option<u32>,
+    /// Backoff deadline after a failed prequeue/advance tick to prevent 0 ms spin.
+    tick_backoff_until: Option<Instant>,
+    /// Timestamp when playback was last observed near track end before a
+    /// `PositionSync(0)` arrived ahead of `TrackChanged`.
+    was_near_end_at: Option<Instant>,
     /// Last repeat mode synced to Soloist (`"track"` or `"off"`).
     synced_repeat: Option<&'static str>,
     /// Whether initial shuffle=false and volume have been synced once.
@@ -571,15 +593,40 @@ impl SoloistLocal {
             state,
             anchored: Instant::now(),
             loaded_row: None,
+            last_loaded_uri: None,
             prequeued: None,
             history: Vec::new(),
             pending_uri: None,
             pending_seek_ms: None,
+            tick_backoff_until: None,
+            was_near_end_at: None,
             synced_repeat: None,
             synced_session: false,
             published_queue: None,
             published_order: None,
         }
+    }
+
+    fn push_history(&mut self, row: usize) {
+        if self.history.len() >= MAX_SOLOIST_HISTORY {
+            let overflow = self.history.len() + 1 - MAX_SOLOIST_HISTORY;
+            self.history.drain(..overflow);
+        }
+        self.history.push(row);
+    }
+
+    fn pending_uri_active(&self) -> bool {
+        self.pending_uri
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < SOLOIST_PENDING_GRACE)
+    }
+
+    fn is_near_end(&self) -> bool {
+        self.state.playing
+            && self.loaded_row.is_some()
+            && (self.state.duration_ms == 0
+                || self.position().saturating_add(SOLOIST_END_SLACK_MS) >= self.state.duration_ms
+                || self.was_near_end_at.is_some_and(|at| at.elapsed() < SOLOIST_PENDING_GRACE))
     }
 
     fn position(&self) -> u32 {
@@ -646,20 +693,26 @@ impl SoloistLocal {
         if !self.state.playing || self.state.buffering || self.state.duration_ms == 0 {
             return None;
         }
+        let backoff = self
+            .tick_backoff_until
+            .and_then(|until| until.checked_duration_since(Instant::now()));
         let remaining = self.state.duration_ms.saturating_sub(self.position());
-        if self.state.repeat != "track" && self.prequeued.is_none() {
-            if let Some(&next_row) = self.state.upcoming.first() {
-                if self.state.queue.get(next_row).is_some_and(|t| t.uri.starts_with("spotify:track:") && !t.unavailable) {
-                    if remaining <= SOLOIST_PREQUEUE_LEAD_MS {
-                        return Some(Duration::ZERO);
-                    }
-                    return Some(Duration::from_millis(u64::from(remaining - SOLOIST_PREQUEUE_LEAD_MS)));
-                }
+        let desired = if self.state.repeat != "track" && self.prequeued.is_none()
+            && self.state.upcoming.first().copied().is_some_and(|next_row| {
+                self.state.queue.get(next_row).is_some_and(|t| t.uri.starts_with("spotify:track:") && !t.unavailable)
+            })
+        {
+            if remaining <= SOLOIST_PREQUEUE_LEAD_MS {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(u64::from(remaining - SOLOIST_PREQUEUE_LEAD_MS))
             }
-        }
-        // Fallback wakeup shortly after projected track end in case a non-prequeued
-        // item (e.g. episode) finishes without emitting an idle event.
-        Some(Duration::from_millis(u64::from(remaining).saturating_add(1_500)))
+        } else {
+            // Fallback wakeup shortly after projected track end in case a non-prequeued
+            // item (e.g. episode) finishes without emitting an idle event.
+            Duration::from_millis(u64::from(remaining).saturating_add(1_500))
+        };
+        Some(backoff.map_or(desired, |wait| desired.max(wait)))
     }
 }
 
@@ -2280,6 +2333,10 @@ impl Core {
                     let target = queue.get(index).ok_or("queue index is out of range")?;
                     validate_remote_track(target)?;
                 }
+                let start_playing = !paused && !queue.is_empty();
+                if start_playing {
+                    host.soloist_logged_in()?;
+                }
                 let view = host
                     .engine(Some(EngineOp::Restore {
                         queue: &queue,
@@ -2289,16 +2346,17 @@ impl Core {
                         automatic,
                     }))
                     .await?;
-                self.soloist_install_view(host, view, !paused && !queue.is_empty()).await
+                self.soloist_install_view(host, view, start_playing).await
             }
             Action::Index(index) => {
                 let prev = self.soloist.lock().as_ref().and_then(|s| s.state.current_index);
+                self.soloist_start_row(host, index, 0, true).await?;
                 if let Some(prev) = prev.filter(|&row| row != index) {
                     if let Some(soloist) = self.soloist.lock().as_mut() {
-                        soloist.history.push(prev);
+                        soloist.push_history(prev);
                     }
                 }
-                self.soloist_start_row(host, index, 0, true).await
+                Ok(())
             }
             Action::Add(track, context) => self.soloist_edit(host, EngineOp::Add(&track, &context), Remap::Keep).await,
             Action::AddBatch(tracks, _) if tracks.is_empty() => Ok(()),
@@ -2307,10 +2365,12 @@ impl Core {
             Action::Move(from, to) => self.soloist_edit(host, EngineOp::Move(from, to), Remap::Move(from, to)).await,
             Action::PlayOnlyTrack(track, context) => {
                 validate_remote_track(&track)?;
+                host.soloist_logged_in()?;
                 let view = host.engine(Some(EngineOp::PlayOnlyTrack(&track, &context))).await?;
                 self.soloist_install_view(host, view, true).await
             }
             Action::ResumePlaylistQueue(playlist_id, members) => {
+                host.soloist_logged_in()?;
                 let view = host
                     .engine(Some(EngineOp::ResumePlaylistQueue(&playlist_id, members.as_deref())))
                     .await?;
@@ -2333,10 +2393,8 @@ impl Core {
                 if !start.automatic {
                     validate_remote_track(rows.get(index).ok_or("queue index is out of range")?)?;
                 }
-                if start.force_shuffle {
-                    let _ = host.engine(Some(EngineOp::Shuffle(true))).await?;
-                }
             }
+            host.soloist_logged_in()?;
             let reused = matches!(&selection, PlaylistRows::Reuse(_));
             let Some(played) = host
                 .playlist_row(selection, index, context, "soloist", start)
@@ -2416,14 +2474,16 @@ impl Core {
         position_ms: u32,
         start_playing: bool,
     ) -> Result<(), String> {
-        let (uri, repeat, volume, sync_session, sync_repeat) = {
+        let (uri, prev_loaded_uri, repeat, volume, sync_session, sync_repeat) = {
             let guard = self.soloist.lock();
             let soloist = guard.as_ref().ok_or(RELEASED)?;
             let track = soloist.state.queue.get(row).ok_or("queue index is out of range")?;
             validate_remote_track(track)?;
+            let prev_loaded_uri = soloist.last_loaded_uri.clone();
             let repeat = soloist.soloist_repeat();
             (
                 track.uri.clone(),
+                prev_loaded_uri,
                 repeat,
                 soloist.state.volume,
                 !soloist.synced_session,
@@ -2439,6 +2499,8 @@ impl Core {
             let soloist = guard.as_mut().ok_or(RELEASED)?;
             soloist.loaded_row = None;
             soloist.prequeued = None;
+            soloist.tick_backoff_until = None;
+            soloist.was_near_end_at = None;
             soloist.adopt_view(view, Remap::Keep);
             soloist.show_row(Some(row));
             soloist.state.position_ms = position_ms;
@@ -2453,21 +2515,39 @@ impl Core {
             self.publish_soloist(host);
             return Ok(());
         }
-        if sync_session {
-            host.soloist_send(SoloistCommand::SetShuffle(false)).await?;
-            host.soloist_send(SoloistCommand::SetVolume(volume)).await?;
+        let send_res: Result<(), String> = async {
+            if sync_session {
+                host.soloist_send(SoloistCommand::SetShuffle(false)).await?;
+                host.soloist_send(SoloistCommand::SetVolume(volume)).await?;
+            }
+            if sync_session || sync_repeat {
+                host.soloist_send(SoloistCommand::SetRepeat(repeat.to_owned())).await?;
+            }
+            host.soloist_send(SoloistCommand::PlayUri(uri.clone())).await?;
+            Ok(())
         }
-        if sync_session || sync_repeat {
-            host.soloist_send(SoloistCommand::SetRepeat(repeat.to_owned())).await?;
+        .await;
+        if let Err(error) = send_res {
+            if let Some(soloist) = self.soloist.lock().as_mut() {
+                soloist.state.playing = false;
+                soloist.state.buffering = false;
+                soloist.state.error = error.clone();
+            }
+            self.publish_soloist(host);
+            return Err(error);
         }
-        host.soloist_send(SoloistCommand::PlayUri(uri.clone())).await?;
         {
             let mut guard = self.soloist.lock();
             let soloist = guard.as_mut().ok_or(RELEASED)?;
             soloist.synced_session = true;
             soloist.synced_repeat = Some(repeat);
             soloist.loaded_row = Some(row);
-            soloist.pending_uri = Some((uri, Instant::now()));
+            soloist.pending_uri = if prev_loaded_uri.as_deref() == Some(uri.as_str()) {
+                None
+            } else {
+                Some((uri.clone(), Instant::now()))
+            };
+            soloist.last_loaded_uri = Some(uri);
             soloist.pending_seek_ms = (position_ms > 0).then_some(position_ms);
             soloist.state.playing = true;
             soloist.state.buffering = true;
@@ -2583,21 +2663,22 @@ impl Core {
         let Some(next_row) = next_row else {
             return self.soloist_finish(host).await;
         };
+        self.soloist_start_row(host, next_row, 0, true).await?;
         if let Some(prev) = current {
             if let Some(soloist) = self.soloist.lock().as_mut() {
-                soloist.history.push(prev);
+                soloist.push_history(prev);
             }
         }
-        self.soloist_start_row(host, next_row, 0, true).await
+        Ok(())
     }
 
     async fn soloist_previous<H: Host>(&self, host: &H) -> Result<(), String> {
-        let (position_ms, target) = {
+        let (position_ms, target, popped_from_history) = {
             let mut guard = self.soloist.lock();
             let soloist = guard.as_mut().ok_or(RELEASED)?;
             let pos = soloist.position();
-            let target = if pos >= 3000 {
-                None
+            if pos >= 3000 {
+                (pos, None, None)
             } else {
                 let mut prev = None;
                 while let Some(row) = soloist.history.pop() {
@@ -2606,18 +2687,26 @@ impl Core {
                         break;
                     }
                 }
-                prev.or_else(|| {
+                let fallback = prev.or_else(|| {
                     soloist
                         .state
                         .current_index
                         .and_then(|row| row.checked_sub(1))
                         .filter(|&row| soloist.state.queue.get(row).is_some_and(remote_playable))
-                })
-            };
-            (pos, target)
+                });
+                (pos, fallback, prev)
+            }
         };
         if let Some(prev_row) = target {
-            self.soloist_start_row(host, prev_row, 0, true).await
+            let res = self.soloist_start_row(host, prev_row, 0, true).await;
+            if res.is_err() {
+                if let Some(restored) = popped_from_history {
+                    if let Some(soloist) = self.soloist.lock().as_mut() {
+                        soloist.push_history(restored);
+                    }
+                }
+            }
+            res
         } else if position_ms > 0 {
             self.soloist_seek(host, 0).await
         } else {
@@ -2747,7 +2836,10 @@ impl Core {
                 if host.soloist_send(SoloistCommand::AddToQueue(uri.clone())).await.is_ok() {
                     if let Some(soloist) = self.soloist.lock().as_mut() {
                         soloist.prequeued = Some((row, uri));
+                        soloist.tick_backoff_until = None;
                     }
+                } else if let Some(soloist) = self.soloist.lock().as_mut() {
+                    soloist.tick_backoff_until = Some(Instant::now() + SOLOIST_TICK_BACKOFF);
                 }
             }
             Due::Advance => {
@@ -2756,13 +2848,24 @@ impl Core {
                     .lock()
                     .as_ref()
                     .is_some_and(|s| s.state.repeat == "track");
-                if repeat_one {
+                let advance_res = if repeat_one {
                     let row = self.soloist.lock().as_ref().and_then(|s| s.state.current_index);
                     if let Some(row) = row {
-                        let _ = self.soloist_start_row(host, row, 0, true).await;
+                        self.soloist_start_row(host, row, 0, true).await
+                    } else {
+                        Ok(())
                     }
                 } else {
-                    let _ = self.soloist_next(host).await;
+                    self.soloist_next(host).await
+                };
+                if let Err(error) = advance_res {
+                    if let Some(soloist) = self.soloist.lock().as_mut() {
+                        soloist.rebase();
+                        soloist.state.playing = false;
+                        soloist.state.buffering = false;
+                        soloist.tick_backoff_until = Some(Instant::now() + SOLOIST_TICK_BACKOFF);
+                    }
+                    self.report_error(host, &error);
                 }
             }
             Due::None => {}
@@ -2787,13 +2890,24 @@ impl Core {
                             soloist.state.buffering = false;
                             soloist.anchored = Instant::now();
                             soloist.state.error.clear();
-                            (soloist.pending_seek_ms.take(), false, true)
+                            // Wait for TrackChanged/PlaybackState to confirm a newly requested URI
+                            // before consuming pending_seek_ms (avoids seeking the outgoing track).
+                            let seek = if soloist.pending_uri_active() {
+                                None
+                            } else {
+                                soloist.pending_seek_ms.take()
+                            };
+                            (seek, false, true)
                         }
                         "paused" => {
-                            soloist.rebase();
-                            soloist.state.playing = false;
-                            soloist.state.buffering = false;
-                            (None, false, true)
+                            if soloist.pending_uri_active() {
+                                (None, false, false)
+                            } else {
+                                soloist.rebase();
+                                soloist.state.playing = false;
+                                soloist.state.buffering = false;
+                                (None, false, true)
+                            }
                         }
                         "buffering" => {
                             soloist.rebase();
@@ -2801,10 +2915,7 @@ impl Core {
                             (None, false, true)
                         }
                         "idle" => {
-                            let near_end = soloist.state.playing
-                                && (soloist.state.duration_ms == 0
-                                    || soloist.position().saturating_add(SOLOIST_END_SLACK_MS)
-                                        >= soloist.state.duration_ms);
+                            let near_end = soloist.is_near_end();
                             let fresh_start = soloist
                                 .pending_uri
                                 .as_ref()
@@ -2847,15 +2958,23 @@ impl Core {
                 let pos = {
                     let mut guard = self.soloist.lock();
                     let Some(soloist) = guard.as_mut() else { return; };
-                    if soloist.loaded_row.is_none() {
+                    if soloist.loaded_row.is_none()
+                        || (soloist.pending_seek_ms.is_some() && soloist.pending_uri_active())
+                    {
                         return;
                     }
+                    let was_near_end = soloist.is_near_end();
                     let projected = position.projected_now(soloist.state.playing);
                     let clamped = if soloist.state.duration_ms > 0 {
                         projected.min(soloist.state.duration_ms)
                     } else {
                         projected
                     };
+                    if was_near_end && clamped < 5_000 {
+                        soloist.was_near_end_at = Some(Instant::now());
+                    } else if clamped >= 5_000 {
+                        soloist.was_near_end_at = None;
+                    }
                     soloist.state.position_ms = clamped;
                     soloist.anchored = Instant::now();
                     clamped
@@ -2899,34 +3018,46 @@ impl Core {
                 if !snap.item.uri.is_empty() {
                     self.reconcile_soloist_item(host, &snap.item.uri, snap.item.duration_ms).await;
                 }
-                let seek_to = {
+                let (seek_to, vol_changed, should_publish) = {
                     let mut guard = self.soloist.lock();
                     let Some(soloist) = guard.as_mut() else { return; };
                     if soloist.loaded_row.is_some() {
-                        soloist.state.playing = snap.status == "playing";
+                        soloist.state.playing = snap.status == "playing" || snap.status == "buffering";
                         soloist.state.buffering = snap.status == "buffering";
-                        let pos = snap.position.projected_now(soloist.state.playing);
+                        let pos = snap.position.projected_now(snap.status == "playing");
                         soloist.state.position_ms = if soloist.state.duration_ms > 0 {
                             pos.min(soloist.state.duration_ms)
                         } else {
                             pos
                         };
                         soloist.anchored = Instant::now();
-                        soloist.state.volume = snap.volume;
-                        if soloist.state.playing {
+                        let vol_changed = if soloist.state.volume != snap.volume {
+                            soloist.state.volume = snap.volume;
+                            Some(snap.volume)
+                        } else {
+                            None
+                        };
+                        let seek = if snap.status == "playing" {
                             soloist.pending_seek_ms.take()
                         } else {
                             None
-                        }
+                        };
+                        (seek, vol_changed, true)
                     } else {
-                        None
+                        (None, None, false)
                     }
                 };
+                if let Some(vol) = vol_changed {
+                    host.soloist_set_initial_volume(vol);
+                    let _ = host.set_engine_volume(vol).await;
+                }
                 if let Some(ms) = seek_to {
                     let _ = host.soloist_send(SoloistCommand::Seek(ms)).await;
                 }
-                self.publish_soloist_transport(host);
-                self.changed.notify_one();
+                if should_publish {
+                    self.publish_soloist_transport(host);
+                    self.changed.notify_one();
+                }
             }
             SoloistEvent::Error { message } => {
                 if let Some(soloist) = self.soloist.lock().as_mut() {
@@ -2945,6 +3076,7 @@ impl Core {
                     soloist.state.playing = false;
                     soloist.state.buffering = false;
                     soloist.loaded_row = None;
+                    soloist.last_loaded_uri = None;
                     soloist.prequeued = None;
                     soloist.pending_uri = None;
                     soloist.pending_seek_ms = None;
@@ -2971,11 +3103,7 @@ impl Core {
         let outcome = {
             let mut guard = self.soloist.lock();
             let Some(soloist) = guard.as_mut() else { return; };
-            let near_end = soloist.state.playing
-                && soloist.loaded_row.is_some()
-                && (soloist.state.duration_ms == 0
-                    || soloist.position().saturating_add(SOLOIST_END_SLACK_MS)
-                        >= soloist.state.duration_ms);
+            let near_end = soloist.is_near_end();
             let prequeued_match = soloist
                 .prequeued
                 .as_ref()
@@ -2986,11 +3114,14 @@ impl Core {
             {
                 let (next_row, _) = soloist.prequeued.take().unwrap();
                 if let Some(prev) = soloist.state.current_index {
-                    soloist.history.push(prev);
+                    soloist.push_history(prev);
                 }
                 soloist.loaded_row = Some(next_row);
+                soloist.last_loaded_uri = Some(uri.to_owned());
                 soloist.pending_uri = None;
                 soloist.pending_seek_ms = None;
+                soloist.tick_backoff_until = None;
+                soloist.was_near_end_at = None;
                 soloist.show_row(Some(next_row));
                 if duration_ms > 0 {
                     soloist.state.duration_ms = duration_ms;
@@ -3001,6 +3132,7 @@ impl Core {
                 soloist.anchored = Instant::now();
                 Outcome::GaplessAdvance(next_row)
             } else if soloist.state.current_uri == uri {
+                soloist.last_loaded_uri = Some(uri.to_owned());
                 soloist.pending_uri = None;
                 if duration_ms > 0 {
                     soloist.state.duration_ms = duration_ms;
@@ -3076,9 +3208,13 @@ impl Core {
                     tokio::select! {
                         _ = self.changed.notified() => continue,
                         event = soloist_events.recv() => {
-                            if let Ok(event) = event {
-                                let _operation = self.operation.lock().await;
-                                self.handle_soloist_event(host, event).await;
+                            match event {
+                                Ok(event) => {
+                                    let _operation = self.operation.lock().await;
+                                    self.handle_soloist_event(host, event).await;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                             }
                             continue;
                         }
@@ -3089,9 +3225,13 @@ impl Core {
                     tokio::select! {
                         _ = self.changed.notified() => continue,
                         event = soloist_events.recv() => {
-                            if let Ok(event) = event {
-                                let _operation = self.operation.lock().await;
-                                self.handle_soloist_event(host, event).await;
+                            match event {
+                                Ok(event) => {
+                                    let _operation = self.operation.lock().await;
+                                    self.handle_soloist_event(host, event).await;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                             }
                             continue;
                         }

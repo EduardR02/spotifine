@@ -393,6 +393,13 @@ enum QueueStart {
     Preview(u64),
 }
 
+#[derive(Clone, Copy)]
+enum QueueStartAudio {
+    Play,
+    LoadPaused,
+    StageOnly,
+}
+
 struct PlaybackState {
     ready: bool,
     auth_state: AuthState,
@@ -1937,7 +1944,9 @@ impl Engine {
                         QueueKind::Playlist(_) if !automatic_start => self.play_queue_index_mode(index, start_playing),
                         QueueKind::Playlist(_) | QueueKind::ExhaustedPlaylist => Ok(false),
                         _ => self.play_resolved_queue(
-                            None, index, 0, automatic_start, start_playing, QueueStart::Generic,
+                            None, index, 0, automatic_start,
+                            if start_playing { QueueStartAudio::Play } else { QueueStartAudio::StageOnly },
+                            QueueStart::Generic,
                         ),
                     }
                 }
@@ -2703,7 +2712,7 @@ impl Engine {
             index,
             position_ms,
             automatic_start,
-            start_playing,
+            if start_playing { QueueStartAudio::Play } else { QueueStartAudio::LoadPaused },
             QueueStart::Generic,
         )
     }
@@ -2727,7 +2736,8 @@ impl Engine {
         self.resolve_queue_edits(&mut queue);
         let origins = PlaylistOrigins::new(id.to_owned(), context, &queue, occurrences.as_deref())?;
         self.play_resolved_queue(
-            Some(queue), index, 0, automatic_start || force_shuffle, start_playing,
+            Some(queue), index, 0, automatic_start || force_shuffle,
+            if start_playing { QueueStartAudio::Play } else { QueueStartAudio::StageOnly },
             QueueStart::Playlist { origins, force_shuffle },
         )
     }
@@ -2762,7 +2772,9 @@ impl Engine {
         let mut rows = vec![track];
         self.resolve_queue_edits(&mut rows);
         self.play_resolved_queue(
-            Some(rows), 0, 0, false, start_playing, QueueStart::OnlyTrack,
+            Some(rows), 0, 0, false,
+            if start_playing { QueueStartAudio::Play } else { QueueStartAudio::StageOnly },
+            QueueStart::OnlyTrack,
         )
     }
 
@@ -2857,7 +2869,7 @@ impl Engine {
             0,
             position_ms,
             false,
-            true,
+            QueueStartAudio::Play,
             QueueStart::Preview(preview_lease_id),
         )
     }
@@ -2893,7 +2905,7 @@ impl Engine {
         index: usize,
         position_ms: u32,
         automatic_start: bool,
-        start_playing: bool,
+        audio: QueueStartAudio,
         start: QueueStart,
     ) -> Result<bool, String> {
         let lease = match &start {
@@ -2945,7 +2957,19 @@ impl Engine {
         }
         self.clear_error();
         self.history.clear();
-        self.request_current_load(start_playing)?;
+        match audio {
+            QueueStartAudio::Play => self.request_current_load(true)?,
+            QueueStartAudio::LoadPaused => self.request_current_load(false)?,
+            QueueStartAudio::StageOnly => {
+                self.finalize_listening(false);
+                if let Some(player) = &self.player {
+                    player.stop();
+                }
+                self.invalidate_audio_signals();
+                self.reset_load_state(true);
+                self.state.playing = false;
+            }
+        }
         if let QueueKind::Playlist(origins) = &self.queue_kind {
             self.playlist_checkpoints.remove(&origins.id);
         }
@@ -3161,11 +3185,18 @@ impl Engine {
                 self.state.current_index = Some(index);
                 self.repair_shuffle_pool(Some);
             }
-            if self.state.shuffle && self.shuffle_pool.is_empty()
+            if self.state.shuffle
+                && !self.shuffle_pool.iter().any(|&i| self.automatic_track_eligible(i))
                 && self.state.repeat == RepeatMode::Context
             {
                 self.rebuild_shuffle_pool();
             }
+            self.order_changed();
+        } else if self.state.shuffle
+            && !self.shuffle_pool.iter().any(|&i| self.automatic_track_eligible(i))
+            && self.state.repeat == RepeatMode::Context
+        {
+            self.rebuild_shuffle_pool();
             self.order_changed();
         }
         self.finalize_listening(false);
