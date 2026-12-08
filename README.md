@@ -59,8 +59,8 @@ Spotifine can play music through two different engines, switchable anytime in
   you don't care about playback speed or song cuts/loops, Soloist is a good
   choice just for lossless audio.
 
-Spotifine keeps control of your queue, shuffle, skipped playlist tracks,
-**Resume queue**, and **Play only this song** on both engines. Because Soloist
+Spotifine keeps control of your queue, shuffle, skipped playlist tracks, and
+**Resume queue** on both engines. Because Soloist
 handles decoding and output itself, playback speed and song cuts/loops only work
 on the built-in engine, and Soloist's audio quality (320 kbps vs Lossless) and
 volume normalization follow your official Spotify app's Spotify Connect
@@ -115,8 +115,7 @@ Spotify's playlist recommendations underneath.
 
 On **This computer**, **Resume queue** in a playlist picks up the suspended run
 at the same song and position, with the same remaining shuffle order. The last
-10 playlist runs are kept per account, including across restarts. Use **Play only
-this song** in a row's menu for a detour without changing the saved run. When
+10 playlist runs are kept per account, including across restarts. When
 playlist changes can be verified, removed songs drop out of the saved run;
 added songs wait for a fresh run.
 

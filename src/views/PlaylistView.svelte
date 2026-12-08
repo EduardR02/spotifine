@@ -576,16 +576,6 @@
     }
   }
 
-  function playOnly(track) {
-    if (!localPlaylist) return;
-    const target = queueStatusTarget;
-    api.playOnlyTrack(track, rowQueue.context).catch((error) => {
-      if (localPlaylist && target.id === playlistId && target.epoch === sessionEpoch()) {
-        ui.error = String(error?.message ?? error);
-      }
-    });
-  }
-
   // Live skip overlay preserving optimistic order against authoritative snapshots.
   const excludedSnapshot = $derived(pl?.excluded_track_ids ?? null);
   const pendingSkips = new SvelteMap();
@@ -804,7 +794,6 @@
         trackKeys={shownTrackKeys}
         projectedCurrent={playingRow}
         {playFrom}
-        onPlayOnly={localPlaylist ? playOnly : null}
         playlistId={editable ? pl.id : null}
         queueContext={`playlist:${pl?.id ?? ""}`}
         showAdded

@@ -241,7 +241,7 @@
       key: "launchAtLogin",
       field: "launch_at_login",
       title: "Launch at login",
-      description: "Start Spotifine when you sign in.",
+      description: "",
       fallback: "Could not update launch at login.",
       apply: (v) => api.setLaunchAtLogin(v),
     },
@@ -249,7 +249,7 @@
       key: "startMinimized",
       field: "start_minimized",
       title: "Start minimized",
-      description: "Open minimized. Closing the window still quits.",
+      description: "",
       fallback: "Could not update start minimized.",
       apply: (v) => api.setStartMinimized(v),
     },
@@ -258,7 +258,7 @@
       field: "minimize_to_tray",
       title: "Minimize to tray",
       descId: "tray-description",
-      description: "Minimize to the system tray instead of the taskbar. Closing still quits.",
+      description: "",
       fallback: "Could not update minimize to tray.",
       apply: (v) => api.setMinimizeToTray(v),
     }] : []),
@@ -284,7 +284,7 @@
   <div class="set-row">
     <div>
       <div class="k">{title}</div>
-      <div class="d" id={descId}>{description}</div>
+      {#if description}<div class="d" id={descId}>{description}</div>{/if}
       {#if settingErrors[key]}<div class="inline-error" role="alert">{settingErrors[key]}</div>{/if}
     </div>
     <div class="set-ctl">
@@ -292,7 +292,7 @@
         class="set-check"
         type="checkbox"
         aria-label={title}
-        aria-describedby={descId}
+        aria-describedby={description ? descId : undefined}
         {checked}
         disabled={!settingsState.loaded || !!settingBusy}
         onchange={(event) => updateSetting(key, event.currentTarget.checked, apply, fallback)}
@@ -305,7 +305,7 @@
   <div class="set-row" data-cache-stat={kind}>
     <div>
       <div class="k">{title}</div>
-      <div class="d">{description}</div>
+      {#if description}<div class="d">{description}</div>{/if}
     </div>
     <div class="set-ctl">
       <span class="v" aria-live="polite">
@@ -627,11 +627,11 @@
           </div>
         {/if}
       {/snippet}
-      {@render cacheRow("audio", "Audio cache", "Downloaded audio kept for offline replay.", cacheStats.audio, audioMeter)}
+      {@render cacheRow("audio", "Audio cache", "", cacheStats.audio, audioMeter)}
       <div class="set-row" data-cache-limit>
         <div>
           <div class="k">Audio cache limit</div>
-          <div class="d">Max downloaded audio on disk. Applies after restart.</div>
+          <div class="d">Applies after restart.</div>
           {#if settingErrors.audioCacheLimit}<div class="inline-error" role="alert">{settingErrors.audioCacheLimit}</div>{/if}
         </div>
         <div class="set-ctl">
@@ -644,7 +644,7 @@
           />
         </div>
       </div>
-      {@render cacheRow("covers", "Cover cache", "Cached artwork on disk.", cacheStats.covers)}
+      {@render cacheRow("covers", "Cover cache", "", cacheStats.covers)}
       <div class="set-row">
         <div>
           <div class="k">Cache activity</div>

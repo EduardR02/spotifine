@@ -38,7 +38,6 @@
     trackKeys = null,
     projectedCurrent = null,
     playFrom,
-    onPlayOnly = null,
     showAlbum = true,
     showArt = true,
     showHead = true,
@@ -401,14 +400,6 @@
     if (track) fn(track);
   }
 
-  function playOnlyRow() {
-    const track = menuRow;
-    if (!onPlayOnly || !menuIsTrack || track.unavailable
-      || !menuTargetCurrent(menu.generation, playlistId, track, menu.index)) return;
-    closeMenus(true);
-    onPlayOnly(track);
-  }
-
   // Windowed rendering via shared createRowWindow.
   const ROW_H = 48; // must track --row-h
   let bodyEl = $state(null);
@@ -676,11 +667,6 @@
 {#if menu.open}
   <Menu class="track-menu" placement={menu} anchor={menu.anchor} group bind:element={menuEl} label="Track actions" onclose={closeMenus}>
     <div class="menu-scroll" use:scrollbar style:max-height="{menu.maxH}px">
-      {#if onPlayOnly && menuIsTrack && !menu.track.unavailable}
-        <button class="menu-item" onclick={playOnlyRow}>
-          <Icon name="play" size={16} /><span class="menu-label">Play only this song</span>
-        </button>
-      {/if}
       <button class="menu-item" onclick={() => runMenuAction((t) => api.addQueue(t, queueSource).catch(() => {}))}>
         <Icon name="queue-add" size={16} /><span class="menu-label">Add to queue</span>
       </button>
