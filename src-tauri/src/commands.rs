@@ -27,7 +27,7 @@ use crate::personal_api::{
 };
 use crate::playback_router::{Action as PlaybackAction, DeviceDiscovery, PlaybackRouter};
 use crate::presentation;
-use crate::soloist::{SoloistManager, SoloistStatus};
+use crate::soloist::{SoloistManager, SoloistStatus, SoloistUpdateOutcome};
 use crate::types::{
     default_history_page_size, AlbumDetail, AppState as AppStateSnapshot, Artist,
     ArtistCataloguePage, ArtistDetail, CacheStats, Canvas, EpisodeDetail, HistoryPage,
@@ -1545,8 +1545,8 @@ pub async fn set_playback_backend(
         return Err("Spotify Soloist has no official build for this platform.".to_owned());
     }
     let backend_owned = normalized.to_owned();
-    let settings = update_app_settings_async(move |s| s.playback_backend = backend_owned).await?;
     router.set_soloist_backend(&app, use_soloist).await?;
+    let settings = update_app_settings_async(move |s| s.playback_backend = backend_owned).await?;
     let status = soloist.inner().set_enabled(use_soloist).await?;
     Ok(BackendUpdate { settings, soloist: status })
 }
@@ -1569,7 +1569,7 @@ pub async fn soloist_clear_api_key(
 #[tauri::command]
 pub async fn soloist_install_or_update(
     soloist: State<'_, Arc<SoloistManager>>,
-) -> Result<SoloistStatus, String> {
+) -> Result<SoloistUpdateOutcome, String> {
     soloist.inner().install_or_update().await
 }
 

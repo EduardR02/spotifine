@@ -158,7 +158,7 @@ const KEY_RETRY_LIMIT: usize = 10;
 /// Maximum Previous-navigation entries retained per queue.
 const MAX_NAV_HISTORY: usize = 1_000;
 /// Account-level message when Spotify refuses legacy audio keys before the session ever decodes audio.
-const LEGACY_AUDIO_KEY_REFUSED_MESSAGE: &str = "Spotify isn't issuing legacy playback keys to this account. Spotify restricts these keys for accounts that haven't played on a legacy Connect/librespot device in the last year.";
+const LEGACY_AUDIO_KEY_REFUSED_MESSAGE: &str = "Spotify isn't issuing legacy playback keys to this account. Spotify restricts these keys for accounts that haven't played on a legacy Connect/librespot device in the last year. Switch Playback engine to Spotify Soloist in Settings to play with Spotify's official engine.";
 
 /// Cached per-queue automatic-playback eligibility for `upcoming_indices()`.
 struct EligibilityCache {

@@ -48,6 +48,10 @@ const MAX_CRASH_RETRIES: u32 = 3;
 /// via `soloist setup-api-key`. Contains no secret material.
 const API_KEY_MARKER: &str = ".spotifine_api_key_ready";
 
+/// Cached HTTP validator (`ETag` / `Last-Modified`) for the installed binary,
+/// allowing update checks to skip re-downloading when already on the latest build.
+const RELEASE_TAG_FILE: &str = ".release_tag";
+
 const VAULT_SERVICE: &str = "spotifine";
 const VAULT_USER: &str = "soloist-api-key";
 
@@ -78,25 +82,9 @@ pub const fn platform_build() -> Option<PlatformBuild> {
             binary_name: "soloist",
         })
     }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        Some(PlatformBuild {
-            url: "https://soloist-builds.spotifycdn.com/soloist_release_linux_x86_64.tar.gz",
-            binary_name: "soloist",
-        })
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        Some(PlatformBuild {
-            url: "https://soloist-builds.spotifycdn.com/soloist_release_linux_arm64.tar.gz",
-            binary_name: "soloist",
-        })
-    }
     #[cfg(not(any(
         all(windows, target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "aarch64"),
     )))]
     {
         None
@@ -157,6 +145,21 @@ impl SoloistPaths {
     fn key_marker_path(&self) -> PathBuf {
         self.data_dir.join(API_KEY_MARKER)
     }
+
+    fn release_tag_path(&self) -> PathBuf {
+        self.binary
+            .parent()
+            .unwrap_or(self.binary.as_path())
+            .join(RELEASE_TAG_FILE)
+    }
+}
+
+/// Result of checking for or applying a Spotify Soloist binary update.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SoloistUpdateOutcome {
+    pub status: SoloistStatus,
+    pub updated: bool,
+    pub message: String,
 }
 
 /// Frontend-facing status snapshot for Spotify Soloist.
@@ -778,11 +781,16 @@ pub fn extract_binary_from_archive(
     let tmp = dest.with_extension("new");
     let mut file = std::fs::File::create(&tmp)
         .map_err(|e| format!("could not write temporary Soloist binary: {e}"))?;
-    let written = std::io::copy(&mut entry, &mut file)
-        .map_err(|e| format!("could not extract Soloist binary: {e}"))?;
-    file.flush()
-        .map_err(|e| format!("could not flush Soloist binary: {e}"))?;
+    let copy_res = std::io::copy(&mut entry, &mut file)
+        .and_then(|n| file.flush().map(|()| n));
     drop(file);
+    let written = match copy_res {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("could not extract Soloist binary: {e}"));
+        }
+    };
     if written == 0 {
         let _ = std::fs::remove_file(&tmp);
         return Err("Extracted Soloist binary was empty".to_owned());
@@ -811,29 +819,37 @@ pub fn extract_binary_from_archive(
     for entry in entries {
         let mut entry =
             entry.map_err(|e| format!("could not read archive entry: {e}"))?;
-        let path = entry
-            .path()
-            .map_err(|e| format!("could not read entry path: {e}"))?;
-        let matches = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n == binary_name);
+        let matches = {
+            let path = entry
+                .path()
+                .map_err(|e| format!("could not read entry path: {e}"))?;
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == binary_name)
+        };
         if !matches || !entry.header().entry_type().is_file() {
             continue;
         }
         let mut file = std::fs::File::create(&tmp)
             .map_err(|e| format!("could not write temporary Soloist binary: {e}"))?;
-        let written = std::io::copy(&mut entry, &mut file)
-            .map_err(|e| format!("could not extract Soloist binary: {e}"))?;
-        file.flush()
-            .map_err(|e| format!("could not flush Soloist binary: {e}"))?;
+        let copy_res = std::io::copy(&mut entry, &mut file)
+            .and_then(|n| file.flush().map(|()| n));
         drop(file);
+        let written = match copy_res {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("could not extract Soloist binary: {e}"));
+            }
+        };
         if written == 0 {
             let _ = std::fs::remove_file(&tmp);
             return Err("Extracted Soloist binary was empty".to_owned());
         }
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("could not mark Soloist executable: {e}"))?;
+        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("could not mark Soloist executable: {e}"));
+        }
         return replace_file(&tmp, dest);
     }
     Err(format!(
@@ -1191,20 +1207,91 @@ impl SoloistManager {
         }))
     }
 
-    /// Downloads (or updates) the official Soloist binary from Spotify's CDN,
-    /// restarting the daemon if enabled.
-    pub async fn install_or_update(self: &Arc<Self>) -> Result<SoloistStatus, String> {
+    /// Checks whether a newer official Soloist build is available on Spotify's
+    /// CDN (via `ETag` / `Last-Modified`), downloading and replacing the binary
+    /// only when missing or actually updated.
+    pub async fn install_or_update(self: &Arc<Self>) -> Result<SoloistUpdateOutcome, String> {
         let _op = self.op_lock.lock().await;
-        let was_enabled = self.status.lock().enabled;
-        self.stop_locked().await;
-        let result = self.download_and_extract("downloading").await;
-        if let Err(error) = result {
-            self.update_status(|s| {
-                s.state = "error".to_owned();
-                s.error = error.clone();
-            });
-            return Err(error);
+        let build = platform_build()
+            .ok_or_else(|| "Spotify Soloist has no official build for this platform.".to_owned())?;
+        let already_installed = self.paths.binary.is_file();
+
+        if already_installed {
+            let cached_tag = tokio::fs::read_to_string(self.paths.release_tag_path())
+                .await
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            if let Some(cached) = cached_tag.as_deref() {
+                if let Ok(resp) = self.http.head(build.url).send().await {
+                    if resp.status().is_success() {
+                        if let Some(remote_tag) = response_release_tag(&resp) {
+                            if remote_tag == cached {
+                                return Ok(SoloistUpdateOutcome {
+                                    status: self.status(),
+                                    updated: false,
+                                    message: "Already on the latest version.".to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
+
+        let (was_enabled, previous_version, previous_state) = {
+            let st = self.status.lock();
+            (st.enabled, st.version.clone(), st.state.clone())
+        };
+        let phase = if already_installed { "updating" } else { "downloading" };
+        let (bytes, release_tag) = match self.fetch_archive(build.url, phase).await {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                // Keep the existing running daemon untouched and restore its previous state.
+                if already_installed {
+                    self.update_status(|s| {
+                        s.state = previous_state;
+                    });
+                } else {
+                    self.update_status(|s| {
+                        s.state = "error".to_owned();
+                        s.error = error.clone();
+                    });
+                }
+                return Err(error);
+            }
+        };
+
+        self.stop_locked().await;
+        let dest = self.paths.binary.clone();
+        let binary_name = build.binary_name;
+        let extracted = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            extract_binary_from_archive(&bytes, binary_name, &dest)?;
+            Ok(probe_version_sync(&dest).unwrap_or_default())
+        })
+        .await
+        .map_err(|e| format!("Soloist extraction task failed: {e}"))?;
+
+        let version = match extracted {
+            Ok(v) => v,
+            Err(error) => {
+                self.update_status(|s| {
+                    s.state = "error".to_owned();
+                    s.logged_in = false;
+                    s.is_active = false;
+                    s.error = error.clone();
+                });
+                return Err(error);
+            }
+        };
+        if let Some(tag) = release_tag {
+            let _ = tokio::fs::write(self.paths.release_tag_path(), tag).await;
+        }
+        self.update_status(|s| {
+            s.installed = true;
+            s.version = version.clone();
+            s.error.clear();
+        });
         if was_enabled && self.status.lock().has_api_key {
             self.start_supervisor_locked().await;
         } else {
@@ -1216,7 +1303,19 @@ impl SoloistManager {
                 };
             });
         }
-        Ok(self.status())
+        let updated = !already_installed || version != previous_version;
+        let message = if !already_installed {
+            "Downloaded Spotify Soloist.".to_owned()
+        } else if updated {
+            "Updated to the latest version.".to_owned()
+        } else {
+            "Already on the latest version.".to_owned()
+        };
+        Ok(SoloistUpdateOutcome {
+            status: self.status(),
+            updated,
+            message,
+        })
     }
 
     /// Clears the paired Spotify Connect session in Soloist's data directory
@@ -1288,24 +1387,27 @@ impl SoloistManager {
                 let _ = proc.kill().await;
             }
         }
-        if let Some(handle) = task {
-            let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+        if let Some(mut handle) = task {
+            if tokio::time::timeout(Duration::from_secs(3), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+            }
         }
         let _ = tokio::fs::remove_file(self.paths.ws_addr_path()).await;
         let _ = tokio::fs::remove_file(self.paths.ws_port_path()).await;
     }
 
-    async fn download_and_extract(&self, phase: &str) -> Result<String, String> {
-        let build = platform_build()
-            .ok_or_else(|| "Spotify Soloist has no official build for this platform.".to_owned())?;
+    async fn fetch_archive(&self, url: &str, phase: &str) -> Result<(Vec<u8>, Option<String>), String> {
         self.update_status(|s| {
             s.state = phase.to_owned();
             s.error.clear();
         });
-        log::info(&format!("downloading Spotify Soloist from {}", build.url));
+        log::info(&format!("downloading Spotify Soloist from {url}"));
         let response = self
             .http
-            .get(build.url)
+            .get(url)
             .send()
             .await
             .map_err(|e| format!("Could not download Spotify Soloist: {e}"))?;
@@ -1315,10 +1417,18 @@ impl SoloistManager {
                 response.status().as_u16()
             ));
         }
+        let release_tag = response_release_tag(&response);
         let bytes = response
             .bytes()
             .await
             .map_err(|e| format!("Could not read Spotify Soloist download: {e}"))?;
+        Ok((bytes.to_vec(), release_tag))
+    }
+
+    async fn download_and_extract(&self, phase: &str) -> Result<String, String> {
+        let build = platform_build()
+            .ok_or_else(|| "Spotify Soloist has no official build for this platform.".to_owned())?;
+        let (bytes, release_tag) = self.fetch_archive(build.url, phase).await?;
         let dest = self.paths.binary.clone();
         let binary_name = build.binary_name;
         let version = tokio::task::spawn_blocking(move || -> Result<String, String> {
@@ -1327,6 +1437,9 @@ impl SoloistManager {
         })
         .await
         .map_err(|e| format!("Soloist extraction task failed: {e}"))??;
+        if let Some(tag) = release_tag {
+            let _ = tokio::fs::write(self.paths.release_tag_path(), tag).await;
+        }
         log::info(&format!("installed Spotify Soloist: {version}"));
         self.update_status(|s| {
             s.installed = true;
@@ -1524,25 +1637,32 @@ impl SoloistManager {
                 }
                 WsDiscovery::Ready(ws_url) => {
                     log::info(&format!("connecting to Spotify Soloist at {ws_url}"));
-                    crash_count = 0;
+                    let session_started = Instant::now();
                     let session_end = self.run_ws_session(&ws_url, &mut stop_rx).await;
-                    self.control.lock().ws_tx = None;
-                    let _ = self.events_tx.send(SoloistEvent::Disconnected);
-
                     if session_end == WsEnd::Stopped || *stop_rx.borrow() {
                         self.kill_child(&child_slot).await;
                         return;
                     }
+                    self.control.lock().ws_tx = None;
+                    let _ = self.events_tx.send(SoloistEvent::Disconnected);
+                    if session_started.elapsed() >= Duration::from_secs(5) {
+                        crash_count = 0;
+                    }
 
-                    // Check whether the child exited (e.g. expired build).
+                    // Give an exiting daemon (e.g., 90-day expiry exit code 10) a brief
+                    // window to finish exiting before forcefully killing it.
                     let exit_code = {
                         let mut guard = child_slot.lock().await;
-                        match guard.as_mut().and_then(|p| p.try_wait().ok().flatten()) {
-                            Some(status) => {
-                                *guard = None;
-                                Some(status.code())
+                        if let Some(proc) = guard.as_mut() {
+                            match tokio::time::timeout(Duration::from_millis(300), proc.wait()).await {
+                                Ok(Ok(status)) => {
+                                    *guard = None;
+                                    Some(status.code())
+                                }
+                                _ => None,
                             }
-                            None => None,
+                        } else {
+                            None
                         }
                     };
 
@@ -1779,6 +1899,25 @@ impl SoloistManager {
         }
         stop_tx
     }
+}
+
+fn response_release_tag(response: &reqwest::Response) -> Option<String> {
+    if let Some(etag) = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("etag:{etag}"));
+    }
+    response
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|lm| format!("lm:{lm}"))
 }
 
 enum WsDiscovery {

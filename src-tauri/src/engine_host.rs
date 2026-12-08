@@ -552,6 +552,15 @@ impl EngineHost {
         self.last_state.lock().clone()
     }
 
+    /// Waits until every engine event already queued before this call has been
+    /// applied to `last_state` and broadcast to subscribers.
+    pub(crate) async fn drain_events(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.event_drain_tx.send(tx).is_ok() {
+            let _ = rx.await;
+        }
+    }
+
     pub(crate) fn is_playing(&self) -> bool {
         self.observed_state
             .lock()
