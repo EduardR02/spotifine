@@ -34,7 +34,9 @@ tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 parking_lot = "0.12"
-tokio = { version = "1", features = ["sync", "time", "macros", "rt", "rt-multi-thread", "net", "io-util"] }
+tokio = { version = "1", features = ["sync", "time", "macros", "rt", "rt-multi-thread", "net", "io-util", "process"] }
+tokio-tungstenite = "0.28"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "native-tls-alpn", "http2", "system-proxy", "json"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 sha1 = "0.10"
@@ -53,6 +55,9 @@ renderer-engine = { path = "../engine" }
 tauri = { version = "2", features = ["tray-icon"] }
 windows = { version = "0.44", features = ["Foundation", "Media", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT"] }
 auto-launch = "=0.5.0"
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(not(windows))'.dependencies]
 tauri-plugin-autostart = "2"
+flate2 = "1"
+tar = "0.4"

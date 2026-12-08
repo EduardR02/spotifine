@@ -8,6 +8,7 @@ mod media_keys;
 mod personal_api;
 mod playback_router;
 mod presentation;
+mod soloist;
 #[cfg(windows)]
 mod tray;
 mod types;
