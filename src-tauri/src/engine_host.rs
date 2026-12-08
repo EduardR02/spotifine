@@ -957,7 +957,13 @@ impl EngineHost {
     pub(crate) async fn resume_playlist_queue(
         &self, playlist_id: String, members: Option<Vec<(String, Option<i64>)>>,
     ) -> Result<(), String> {
-        if !self.send_command(EngineCommand::ResumePlaylistQueue { playlist_id, members }).await?.changed {
+        self.resume_playlist_queue_mode(playlist_id, members, true).await
+    }
+
+    pub(crate) async fn resume_playlist_queue_mode(
+        &self, playlist_id: String, members: Option<Vec<(String, Option<i64>)>>, start_playing: bool,
+    ) -> Result<(), String> {
+        if !self.send_command(EngineCommand::ResumePlaylistQueue { playlist_id, members, start_playing }).await?.changed {
             return Err("No playable songs remain in the saved queue".into());
         }
         *self.playlist_install.lock() = None;
@@ -966,7 +972,11 @@ impl EngineHost {
     }
 
     pub(crate) async fn play_only_track(&self, track: Track, context: String) -> Result<(), String> {
-        self.send_command(EngineCommand::PlayOnlyTrack { track, context }).await?;
+        self.play_only_track_mode(track, context, true).await
+    }
+
+    pub(crate) async fn play_only_track_mode(&self, track: Track, context: String, start_playing: bool) -> Result<(), String> {
+        self.send_command(EngineCommand::PlayOnlyTrack { track, context, start_playing }).await?;
         *self.playlist_install.lock() = None;
         self.clear_preview_restore_pending();
         Ok(())

@@ -70,9 +70,9 @@ pub enum EngineCommand {
     },
     /// `occurrence` is the zero-based rank of this (URI, added-at) pair.
     JumpPlaylistRow { context: String, track: TrackRef, occurrence: usize },
-    PlayOnlyTrack { track: TrackRef, context: String },
+    PlayOnlyTrack { track: TrackRef, context: String, start_playing: bool },
     /// Membership is supplied only when the caller has the complete playlist.
-    ResumePlaylistQueue { playlist_id: String, members: Option<Vec<(String, Option<i64>)>> },
+    ResumePlaylistQueue { playlist_id: String, members: Option<Vec<(String, Option<i64>)>>, start_playing: bool },
     PlayExistingQueueRow {
         expected_revision: u64,
         index: usize,
@@ -1960,9 +1960,10 @@ impl Engine {
             } => self.play_playlist_queue(queue, index, context, automatic_start, force_shuffle, occurrences),
             EngineCommand::JumpPlaylistRow { context, track, occurrence } =>
                 self.jump_playlist_row(&context, track, occurrence),
-            EngineCommand::PlayOnlyTrack { track, context } => self.play_only_track(track, &context),
-            EngineCommand::ResumePlaylistQueue { playlist_id, members } =>
-                self.resume_playlist_queue(&playlist_id, members.as_deref()).await,
+            EngineCommand::PlayOnlyTrack { track, context, start_playing } =>
+                self.play_only_track_mode(track, &context, start_playing),
+            EngineCommand::ResumePlaylistQueue { playlist_id, members, start_playing } =>
+                self.resume_playlist_queue_mode(&playlist_id, members.as_deref(), start_playing).await,
             EngineCommand::RestoreQueue {
                 queue,
                 index,
@@ -2729,7 +2730,11 @@ impl Engine {
         }
     }
 
-    fn play_only_track(&mut self, mut track: TrackRef, context: &str) -> Result<bool, String> {
+    fn play_only_track(&mut self, track: TrackRef, context: &str) -> Result<bool, String> {
+        self.play_only_track_mode(track, context, true)
+    }
+
+    fn play_only_track_mode(&mut self, mut track: TrackRef, context: &str, start_playing: bool) -> Result<bool, String> {
         playable_track_uri(&track)?;
         if !context.trim().is_empty() {
             track.context = context.trim().to_owned();
@@ -2737,14 +2742,24 @@ impl Engine {
         let mut rows = vec![track];
         self.resolve_queue_edits(&mut rows);
         self.play_resolved_queue(
-            Some(rows), 0, 0, false, true, QueueStart::OnlyTrack,
+            Some(rows), 0, 0, false, start_playing, QueueStart::OnlyTrack,
         )
     }
 
+    #[cfg(test)]
     async fn resume_playlist_queue(
         &mut self,
         playlist_id: &str,
         members: Option<&[(String, Option<i64>)]>,
+    ) -> Result<bool, String> {
+        self.resume_playlist_queue_mode(playlist_id, members, true).await
+    }
+
+    async fn resume_playlist_queue_mode(
+        &mut self,
+        playlist_id: &str,
+        members: Option<&[(String, Option<i64>)]>,
+        start_playing: bool,
     ) -> Result<bool, String> {
         if self.is_active_playlist(playlist_id) {
             return Ok(false);
@@ -2771,7 +2786,7 @@ impl Engine {
             return Ok(false);
         };
         playable_track_uri(&run.rows[run.current])?;
-        self.install_playlist_continuation(run, true)
+        self.install_playlist_continuation(run, start_playing)
     }
 
     fn install_playlist_continuation(&mut self, run: ResolvedRun, start_playing: bool) -> Result<bool, String> {
@@ -4975,7 +4990,7 @@ mod tests {
         engine.save_track_edit(song, 240_000, vec![range(1_000, 11_000)],
             Some(loop_range(20_000, 50_000, 3))).unwrap();
         assert_eq!(engine.process_command(Command::ResumePlaylistQueue {
-            playlist_id: "mix".to_owned(), members: None,
+            playlist_id: "mix".to_owned(), members: None, start_playing: true,
         }, &auth).await, Ok(true));
         assert_eq!(engine.current_track().unwrap().name, "second occurrence");
         assert_eq!(engine.upcoming_indices(), plan);

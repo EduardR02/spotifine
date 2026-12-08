@@ -55,6 +55,11 @@ const REFUSED: &[&str] = &[
     "set_minimize_to_tray",
     "set_spotify_listening_enabled",
     "set_devices_enabled",
+    "set_playback_backend",
+    "soloist_set_api_key",
+    "soloist_clear_api_key",
+    "soloist_install_or_update",
+    "soloist_reset_session",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -328,7 +333,7 @@ pub(crate) mod tests {
         "browse_followed_artists", "browse_saved_shows", "login", "set_normalisation",
         "personal_api_status", "personal_api_contains", "select_output", "get_state",
         "get_presentation", "get_cache_stats", "set_start_minimized", "set_animated_canvas",
-        "get_track_playlists",
+        "get_track_playlists", "soloist_status",
     ];
 
     #[test]

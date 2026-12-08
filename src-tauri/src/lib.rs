@@ -133,6 +133,9 @@ fn report_window_state(window: tauri::WebviewWindow) {
 }
 
 pub(crate) fn shutdown_for_exit(app: &tauri::AppHandle) {
+    if let Some(soloist) = app.try_state::<Arc<soloist::SoloistManager>>() {
+        soloist.shutdown_sync();
+    }
     if let Some(host) = app.try_state::<Arc<EngineHost>>() {
         host.shutdown_engine();
     }
@@ -252,6 +255,12 @@ pub fn run() {
         commands::set_minimize_to_tray,
         commands::set_animated_canvas,
         commands::set_devices_enabled,
+        commands::soloist_status,
+        commands::set_playback_backend,
+        commands::soloist_set_api_key,
+        commands::soloist_clear_api_key,
+        commands::soloist_install_or_update,
+        commands::soloist_reset_session,
         commands::enable_account_canvas,
         commands::touch_playlist,
         commands::touch_playlist_activity,
@@ -371,7 +380,39 @@ pub fn run() {
             let personal = personal_api::PersonalApi::new().map_err(std::io::Error::other)?;
             app.manage(personal.clone());
 
-            let router = playback_router::PlaybackRouter::new(host.clone(), personal, startup_settings.devices_enabled);
+            let soloist = soloist::SoloistManager::new(
+                app::soloist_dir(),
+                startup_settings.audio_cache_limit_mb,
+            );
+            app.manage(soloist.clone());
+            let mut soloist_status_rx = soloist.subscribe_status();
+            let soloist_status_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                use tauri::Emitter;
+                while let Ok(status) = soloist_status_rx.recv().await {
+                    let _ = soloist_status_app.emit("soloist-status", status);
+                }
+            });
+
+            let soloist_backend = !presentation::active()
+                && startup_settings.playback_backend == "soloist"
+                && soloist::platform_build().is_some();
+            if soloist_backend {
+                let start_soloist = soloist.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = start_soloist.set_enabled(true).await {
+                        log::warn(&format!("could not start Spotify Soloist on launch: {error}"));
+                    }
+                });
+            }
+
+            let router = playback_router::PlaybackRouter::new(
+                host.clone(),
+                personal,
+                soloist,
+                startup_settings.devices_enabled,
+                soloist_backend,
+            );
             app.manage(router.clone());
             let output_app = app.handle().clone();
             tauri::async_runtime::spawn(async move { router.watch(output_app).await });

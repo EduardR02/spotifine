@@ -49,6 +49,9 @@ pub struct AppSettings {
     /// grant is kept, so on again needs no new authorisation; while off no
     /// device work runs at all.
     pub devices_enabled: bool,
+    /// Local playback backend: `"builtin"` (in-process librespot) or `"soloist"`
+    /// (official Spotify Soloist daemon with lossless playback).
+    pub playback_backend: String,
 }
 
 impl Default for AppSettings {
@@ -63,6 +66,7 @@ impl Default for AppSettings {
             spotify_listening_enabled: true,
             personal_client_id: String::new(),
             devices_enabled: true,
+            playback_backend: "builtin".to_owned(),
         }
     }
 }
@@ -1471,11 +1475,21 @@ pub fn directory_usage(root: &Path) -> CacheUsage {
     usage
 }
 
+/// App-owned directory holding the managed Spotify Soloist binary, session data, and cache.
+pub fn soloist_dir() -> PathBuf {
+    data_dir().join("soloist")
+}
+
 /// Sizes of both on-disk caches. Blocking filesystem work: call it from a
 /// blocking task, never on the UI thread (see `commands::get_cache_stats`).
 pub fn compute_cache_stats() -> CacheStats {
+    let builtin_audio = directory_usage(&engine_state_dir().join("audio"));
+    let soloist_audio = directory_usage(&soloist_dir().join("cache"));
     CacheStats {
-        audio: directory_usage(&engine_state_dir().join("audio")),
+        audio: CacheUsage {
+            files: builtin_audio.files.saturating_add(soloist_audio.files),
+            bytes: builtin_audio.bytes.saturating_add(soloist_audio.bytes),
+        },
         covers: directory_usage(&data_dir().join("covers")),
     }
 }

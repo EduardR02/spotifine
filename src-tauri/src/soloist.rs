@@ -25,6 +25,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::log;
 use crate::presentation;
+#[cfg(test)]
 use crate::types::Track;
 
 /// Spotify Connect device name advertised by the managed Soloist daemon.
@@ -130,8 +131,6 @@ pub fn validate_api_key(raw: &str) -> Result<String, String> {
 /// App-owned directories for the managed Soloist binary and runtime state.
 #[derive(Clone, Debug)]
 pub struct SoloistPaths {
-    pub root: PathBuf,
-    pub bin_dir: PathBuf,
     pub binary: PathBuf,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
@@ -140,13 +139,10 @@ pub struct SoloistPaths {
 impl SoloistPaths {
     pub fn new(root: PathBuf) -> Self {
         let bin_name = platform_build().map_or("soloist", |b| b.binary_name);
-        let bin_dir = root.join("bin");
         Self {
-            binary: bin_dir.join(bin_name),
-            bin_dir,
+            binary: root.join("bin").join(bin_name),
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
-            root,
         }
     }
 
@@ -207,19 +203,13 @@ pub enum SoloistCommand {
     Play,
     PlayUri(String),
     Pause,
-    SkipNext,
-    SkipPrev,
     Seek(u32),
     SetVolume(u8),
     SetShuffle(bool),
     /// `"off" | "context" | "track"` — expands to two wire commands.
     SetRepeat(String),
     AddToQueue(String),
-    Activate,
-    Deactivate,
-    GetState,
     GetAuthState,
-    GetQueue(Option<u32>),
 }
 
 /// Encodes one high-level command into the exact JSON text frame(s) expected by
@@ -231,12 +221,6 @@ pub fn encode_commands(command: &SoloistCommand) -> Vec<String> {
             vec![json!({"type": "command", "command": "play", "uri": uri}).to_string()]
         }
         SoloistCommand::Pause => vec![json!({"type": "command", "command": "pause"}).to_string()],
-        SoloistCommand::SkipNext => {
-            vec![json!({"type": "command", "command": "skip_next"}).to_string()]
-        }
-        SoloistCommand::SkipPrev => {
-            vec![json!({"type": "command", "command": "skip_prev"}).to_string()]
-        }
         SoloistCommand::Seek(position_ms) => vec![json!({
             "type": "command",
             "command": "seek",
@@ -281,26 +265,8 @@ pub fn encode_commands(command: &SoloistCommand) -> Vec<String> {
             "uri": uri,
         })
         .to_string()],
-        SoloistCommand::Activate => {
-            vec![json!({"type": "command", "command": "activate"}).to_string()]
-        }
-        SoloistCommand::Deactivate => {
-            vec![json!({"type": "command", "command": "deactivate"}).to_string()]
-        }
-        SoloistCommand::GetState => {
-            vec![json!({"type": "command", "command": "get_state"}).to_string()]
-        }
         SoloistCommand::GetAuthState => {
             vec![json!({"type": "command", "command": "get_auth_state"}).to_string()]
-        }
-        SoloistCommand::GetQueue(Some(limit)) => vec![json!({
-            "type": "command",
-            "command": "get_queue",
-            "limit": limit,
-        })
-        .to_string()],
-        SoloistCommand::GetQueue(None) => {
-            vec![json!({"type": "command", "command": "get_queue"}).to_string()]
         }
     }
 }
@@ -362,7 +328,7 @@ impl SoloistEntity {
         self.uri.is_empty()
     }
 
-    /// Converts a Soloist track/episode entity into Spotifine's `Track` DTO.
+    #[cfg(test)]
     pub fn to_track(&self) -> Option<Track> {
         if self.uri.is_empty() {
             return None;
@@ -1063,10 +1029,6 @@ impl SoloistManager {
             cache_limit_mb: AtomicU64::new(cache_limit_mb),
             initial_volume: AtomicU8::new(100),
         })
-    }
-
-    pub fn paths(&self) -> &SoloistPaths {
-        &self.paths
     }
 
     pub fn status(&self) -> SoloistStatus {
@@ -1850,14 +1812,6 @@ mod tests {
         assert_eq!(
             encode_commands(&SoloistCommand::Pause),
             vec![r#"{"command":"pause","type":"command"}"#]
-        );
-        assert_eq!(
-            encode_commands(&SoloistCommand::SkipNext),
-            vec![r#"{"command":"skip_next","type":"command"}"#]
-        );
-        assert_eq!(
-            encode_commands(&SoloistCommand::SkipPrev),
-            vec![r#"{"command":"skip_prev","type":"command"}"#]
         );
         assert_eq!(
             encode_commands(&SoloistCommand::Seek(42_500)),

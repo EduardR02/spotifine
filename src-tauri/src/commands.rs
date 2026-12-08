@@ -27,6 +27,7 @@ use crate::personal_api::{
 };
 use crate::playback_router::{Action as PlaybackAction, DeviceDiscovery, PlaybackRouter};
 use crate::presentation;
+use crate::soloist::{SoloistManager, SoloistStatus};
 use crate::types::{
     default_history_page_size, AlbumDetail, AppState as AppStateSnapshot, Artist,
     ArtistCataloguePage, ArtistDetail, CacheStats, Canvas, EpisodeDetail, HistoryPage,
@@ -1498,11 +1499,85 @@ fn restore_autostart_registration(app: &AppHandle, enabled: bool) -> Result<(), 
 }
 
 #[tauri::command]
-pub async fn set_audio_cache_limit(mb: u64) -> Result<AppSettings, String> {
+pub async fn set_audio_cache_limit(
+    soloist: State<'_, Arc<SoloistManager>>,
+    mb: u64,
+) -> Result<AppSettings, String> {
     if !matches!(mb, 0 | 1024 | 2048 | 4096 | 8192) {
         return Err("audio cache limit must be 1, 2, 4, or 8 GiB, or unlimited".to_owned());
     }
-    update_app_settings_async(move |settings| settings.audio_cache_limit_mb = mb).await
+    let settings = update_app_settings_async(move |settings| settings.audio_cache_limit_mb = mb).await?;
+    soloist.set_cache_limit_mb(mb);
+    Ok(settings)
+}
+
+// ---------------------------------------------------------------------------
+// Spotify Soloist backend commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn soloist_status(
+    soloist: State<'_, Arc<SoloistManager>>,
+) -> Result<SoloistStatus, String> {
+    Ok(soloist.status())
+}
+
+#[derive(serde::Serialize)]
+pub struct BackendUpdate {
+    settings: AppSettings,
+    soloist: SoloistStatus,
+}
+
+#[tauri::command]
+pub async fn set_playback_backend(
+    app: AppHandle,
+    router: State<'_, Arc<PlaybackRouter>>,
+    soloist: State<'_, Arc<SoloistManager>>,
+    backend: String,
+) -> Result<BackendUpdate, String> {
+    let normalized = match backend.trim() {
+        "builtin" => "builtin",
+        "soloist" => "soloist",
+        _ => return Err("Playback engine must be 'builtin' or 'soloist'.".to_owned()),
+    };
+    let use_soloist = normalized == "soloist";
+    if use_soloist && crate::soloist::platform_build().is_none() {
+        return Err("Spotify Soloist has no official build for this platform.".to_owned());
+    }
+    let backend_owned = normalized.to_owned();
+    let settings = update_app_settings_async(move |s| s.playback_backend = backend_owned).await?;
+    router.set_soloist_backend(&app, use_soloist).await?;
+    let status = soloist.inner().set_enabled(use_soloist).await?;
+    Ok(BackendUpdate { settings, soloist: status })
+}
+
+#[tauri::command]
+pub async fn soloist_set_api_key(
+    soloist: State<'_, Arc<SoloistManager>>,
+    key: String,
+) -> Result<SoloistStatus, String> {
+    soloist.inner().set_api_key(key).await
+}
+
+#[tauri::command]
+pub async fn soloist_clear_api_key(
+    soloist: State<'_, Arc<SoloistManager>>,
+) -> Result<SoloistStatus, String> {
+    soloist.inner().clear_api_key().await
+}
+
+#[tauri::command]
+pub async fn soloist_install_or_update(
+    soloist: State<'_, Arc<SoloistManager>>,
+) -> Result<SoloistStatus, String> {
+    soloist.inner().install_or_update().await
+}
+
+#[tauri::command]
+pub async fn soloist_reset_session(
+    soloist: State<'_, Arc<SoloistManager>>,
+) -> Result<SoloistStatus, String> {
+    soloist.inner().reset_session().await
 }
 
 /// Updates the OS registration before persisting the preference. If writing
@@ -1627,11 +1702,36 @@ pub async fn clear_cache(
     // Owned task survives IPC waiter cancellation so the cache mutex is held until deletion finishes.
     tauri::async_runtime::spawn(async move {
         let state = app.state::<Mutex<AppState>>();
+        let soloist = app.try_state::<Arc<SoloistManager>>().map(|s| s.inner().clone());
         clear_and_measure_caches(
             &state,
             async move {
                 match kind.as_str() {
-                    "audio" => client.clear_audio_cache().await,
+                    "audio" => {
+                        client.clear_audio_cache().await?;
+                        let was_enabled = soloist.as_ref().is_some_and(|s| s.status().enabled);
+                        if let Some(s) = soloist.as_ref() {
+                            if was_enabled {
+                                let _ = s.set_enabled(false).await;
+                            }
+                        }
+                        let soloist_cache = crate::app::soloist_dir().join("cache");
+                        let clear_res = if soloist_cache.exists() {
+                            tauri::async_runtime::spawn_blocking(move || {
+                                clear_cache_directory(&soloist_cache, &[])
+                            })
+                            .await
+                            .map_err(|error| format!("could not clear Soloist cache: {error}"))?
+                        } else {
+                            Ok(())
+                        };
+                        if let Some(s) = soloist.as_ref() {
+                            if was_enabled {
+                                let _ = s.set_enabled(true).await;
+                            }
+                        }
+                        clear_res
+                    }
                     _ => {
                         let root = data_dir().join("covers");
                         let result = tauri::async_runtime::spawn_blocking(move || {
@@ -1791,7 +1891,7 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
                 if client.restore_is_pending() {
                     continue;
                 }
-                if !app.state::<Arc<PlaybackRouter>>().is_remote() {
+                if !app.state::<Arc<PlaybackRouter>>().owns_playback() {
                     let managed = app.state::<Mutex<AppState>>();
                     if forward_position_heartbeat(&mut managed.lock(), heartbeat, std::time::Instant::now()) {
                         let _ = app.emit("position", heartbeat.position_ms);
@@ -1807,7 +1907,7 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
                     continue;
                 }
                 apply_volume_line(&mut app.state::<Mutex<AppState>>().lock(), volume);
-                if !app.state::<Arc<PlaybackRouter>>().is_remote() {
+                if !app.state::<Arc<PlaybackRouter>>().owns_playback() {
                     let _ = app.emit("state", volume_state_payload(volume));
                 }
                 continue;
@@ -1936,7 +2036,7 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
             published_queue = None;
             published_order = None;
         }
-        if !router.is_remote() {
+        if !router.owns_playback() {
             let include_queue = state.queue_revision == 0 || published_queue != Some(state.queue_revision);
             let include_order = state.order_revision == 0 || published_order != Some(state.order_revision);
             let _ = app.emit("state", PlaybackEvent::new(&state, include_queue, include_order));
@@ -1946,6 +2046,9 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
         } else {
             published_queue = None;
             published_order = None;
+            if router.is_soloist_backend() && !router.is_remote() {
+                router.on_engine_state(&app, &state);
+            }
             if state.playing {
                 let _ = lifecycle_tx.send(LifecycleHook::PauseLocalWhileRemote);
             }
@@ -2082,8 +2185,8 @@ pub(crate) fn window_minimized_changed(app: &AppHandle, minimized: bool) {
     let Some(state) = app.try_state::<Mutex<AppState>>() else { return };
     let Some(position_ms) = record_window_minimized(&mut state.lock(), minimized, std::time::Instant::now())
     else { return };
-    // A Spotify device owns the window's playhead; the engine's is not news.
-    if app.try_state::<Arc<PlaybackRouter>>().is_some_and(|router| router.is_remote()) { return; }
+    // A remote device or Soloist owns the window's playhead; the engine's is not news.
+    if app.try_state::<Arc<PlaybackRouter>>().is_some_and(|router| router.owns_playback()) { return; }
     let _ = app.emit("position", position_ms);
 }
 
