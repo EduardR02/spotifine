@@ -131,6 +131,7 @@ export const appSettings = $state({
   animated_canvas: true,
   devices_enabled: true,
   spotify_listening_enabled: true,
+  playback_backend: "builtin",
 });
 export const settingsState = $state({ loaded: false });
 
@@ -1979,6 +1980,12 @@ export const api = {
   setMinimizeToTray: (enabled) => mutateAppSettings("set_minimize_to_tray", { enabled: !!enabled }),
   setAnimatedCanvas: (enabled) => mutateAppSettings("set_animated_canvas", { enabled: !!enabled }),
   setDevicesEnabled: (enabled) => mutateAppSettings("set_devices_enabled", { enabled: !!enabled }),
+  setPlaybackBackend: async (backend) => {
+    const revision = ++appSettingsRevision;
+    const result = await invoke("set_playback_backend", { backend });
+    if (revision === appSettingsRevision && result?.settings) applyAppSettings(result.settings);
+    return result;
+  },
   enableAccountCanvas: () => invoke("enable_account_canvas").then((wrote) => {
     if (wrote) canvasLookups.forget();
     return wrote;

@@ -132,21 +132,37 @@ other device, and that device's own controls work with it. Other devices play
 Spotify's original audio, so playback speed and song edits only apply on this
 computer.
 
+### Spotify Soloist (optional lossless playback)
+
+If you want official lossless playback (up to 24-bit/44.1 kHz FLAC) — or if
+Spotify refuses legacy audio keys on your account — switch **Playback engine**
+in Settings from **Built-in** to **Spotify Soloist**:
+
+1. Create a personal Soloist API key in the
+   [Spotify developer dashboard](https://developer.spotify.com/dashboard)
+   and paste it into Spotifine's Settings. The key is stored in your OS
+   credential store.
+2. Spotifine downloads Spotify's official Soloist binary directly from
+   Spotify's CDN, manages it in the background, and updates it automatically
+   when builds expire.
+3. Open the official Spotify app once and pick **Spotifine** in the device
+   picker to pair your account.
+
+Spotifine's queue, shuffle, Resume queue, and Play only this song all keep
+working with Soloist. Because Spotify's engine handles audio decoding directly,
+playback speed, song cuts/loops, and volume normalization require the Built-in
+engine.
+
 ## Limitations
 
-Windows and macOS 14 or later only, and you need Spotify Premium. Note that
-Spotify currently blocks `librespot` audio keys on some accounts (mostly newer
-or recently migrated ones), which prevents playback even with Premium.
+Windows and macOS 14 or later only, and you need Spotify Premium. Spotify
+currently blocks legacy `librespot` audio keys on some accounts (mostly newer
+or recently migrated ones); switching **Playback engine** to **Spotify Soloist**
+in Settings uses Spotify's official playback daemon instead.
 
-No lossless. Spotify has it and the official app plays it, but this client isn't
-offered it: the track metadata we get back lists AAC 24 and Ogg Vorbis
-96/160/320 and no FLAC. It's gated on presenting as a client they serve it to,
-which would take far heavier reverse engineering than anything else here, if
-it's reachable at all.
-
-It doesn't matter much in practice. 320 kbps Vorbis and lossless aren't
-something people reliably pick apart in a blind ABX test. There's a difference
-on paper, but not at a level that affects listening.
+The built-in engine plays 320 kbps Ogg Vorbis (no lossless). If you want
+lossless audio, switch to **Spotify Soloist** in Settings (trading away
+playback speed and song cuts/loops).
 
 ## Building
 

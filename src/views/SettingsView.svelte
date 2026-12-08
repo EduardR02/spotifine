@@ -28,10 +28,48 @@
     personal, personalConnected, personalDevicesAuthorized, configurePersonal,
     authorizePersonal, disconnectPersonal,
   } from "../lib/personal.svelte.js";
+  import {
+    soloist, setPlaybackBackend, saveSoloistApiKey, clearSoloistApiKey,
+    installOrUpdateSoloist, resetSoloistSession,
+  } from "../lib/soloist.svelte.js";
 
   const REDIRECT_URI = "http://127.0.0.1:5589/personal-api/callback";
   const DASHBOARD = "https://developer.spotify.com/dashboard";
+  const SOLOIST_DOCS = "https://developer.spotify.com/documentation/soloist";
   const GUIDE = "https://github.com/EduardR02/spotifine#likes-follows-and-devices";
+
+  const BACKENDS = [
+    { value: "builtin", label: "Built-in" },
+    { value: "soloist", label: "Spotify Soloist (Lossless)" },
+  ];
+
+  let soloistKey = $state("");
+  let soloistKeyVisible = $state(false);
+  let soloistBusy = $state(false);
+  let soloistError = $state("");
+  const currentBackend = $derived(requestedSettings.playbackBackend ?? appSettings?.playback_backend ?? "builtin");
+  const soloistActive = $derived(currentBackend === "soloist");
+  const soloistState = $derived(soloist.status?.state ?? "off");
+  const soloistPending = $derived(["downloading", "starting", "updating", "needs_pairing"].includes(soloistState));
+
+  async function soloistAction(action) {
+    if (soloistBusy) return;
+    soloistBusy = true;
+    soloistError = "";
+    try { await action(); }
+    catch (error) { soloistError = String(error); }
+    finally { soloistBusy = false; }
+  }
+
+  async function submitSoloistKey() {
+    const trimmed = soloistKey.trim();
+    if (!trimmed) return;
+    await soloistAction(async () => {
+      await saveSoloistApiKey(trimmed);
+      soloistKey = "";
+      soloistKeyVisible = false;
+    });
+  }
 
   let clientId = $state("");
   let clientIdVisible = $state(false);
@@ -378,6 +416,126 @@
       {/if}
     </div>
 
+    <div class="set-group personal-app">
+      <h2>Playback engine</h2>
+      <div class="set-row">
+        <div>
+          <div class="k">Audio backend</div>
+          <div class="d">
+            {#if soloistActive}
+              Official Spotify Soloist — plays up to 24-bit/44.1 kHz Lossless audio directly through Spotify's engine. Playback speed, song edits, and normalization require Built-in.
+            {:else}
+              Built-in engine — 320 kbps with playback speed, song cuts &amp; loops, volume normalization, and offline audio cache. Switch to Spotify Soloist for official Lossless playback or if Spotify restricts legacy playback keys on your account.
+            {/if}
+          </div>
+          {#if settingErrors.playbackBackend}<div class="inline-error" role="alert">{settingErrors.playbackBackend}</div>{/if}
+        </div>
+        <div class="set-ctl">
+          <Select
+            label="Playback engine"
+            options={BACKENDS}
+            value={currentBackend}
+            disabled={!settingsState.loaded || !!settingBusy || !!presentation.name || soloist.status?.supported === false}
+            onchange={(backend) => updateSetting("playbackBackend", backend, setPlaybackBackend, "Could not switch playback engine.")}
+          />
+        </div>
+      </div>
+
+      {#if soloistActive}
+        {#if !soloist.status?.logged_in}
+          <ol class="setup">
+            <li>
+              <span class="step">1</span>
+              <span class="step-copy">
+                Create a personal Spotify Soloist API key in the
+                <button class="link-more inline-link" onclick={() => openUrl(DASHBOARD).catch(() => {})}>Spotify developer dashboard</button>
+                (<button class="link-more inline-link" onclick={() => openUrl(SOLOIST_DOCS).catch(() => {})}>Soloist docs</button>)
+                and paste it below. Spotifine downloads and updates Soloist automatically from Spotify.
+              </span>
+            </li>
+            <li>
+              <span class="step">2</span>
+              <span class="step-copy">
+                Once started, open Spotify on your phone or browser once and select
+                <strong>{soloist.status?.device_name || "Spotifine"}</strong> in the device picker to pair.
+              </span>
+            </li>
+          </ol>
+        {/if}
+
+        <form class="set-row client-row" onsubmit={(e) => { e.preventDefault(); submitSoloistKey(); }}>
+          <label class="k" for="soloist-api-key">Soloist API key</label>
+          <div class="set-ctl client-ctl">
+            <span class="field client-field">
+              <input
+                id="soloist-api-key"
+                type={soloistKeyVisible ? "text" : "password"}
+                bind:value={soloistKey}
+                placeholder={soloist.status?.has_api_key ? "Saved in system credential store" : "Paste your Spotify Soloist API key"}
+                autocomplete="off"
+                spellcheck="false"
+                disabled={soloistBusy || !!presentation.name}
+              />
+              <button
+                type="button"
+                class="field-btn"
+                aria-controls="soloist-api-key"
+                aria-pressed={soloistKeyVisible}
+                title={soloistKeyVisible ? "Hide API key" : "Show API key"}
+                aria-label={soloistKeyVisible ? "Hide API key" : "Show API key"}
+                onclick={() => (soloistKeyVisible = !soloistKeyVisible)}
+              >
+                <Icon name={soloistKeyVisible ? "eye-off" : "eye"} size={14} />
+              </button>
+            </span>
+            <button type="submit" class="pill accent" disabled={soloistBusy || !soloistKey.trim() || !!presentation.name}>Save</button>
+            {#if soloist.status?.has_api_key}
+              <button type="button" class="pill" disabled={soloistBusy || !!presentation.name} onclick={() => soloistAction(clearSoloistApiKey)}>Remove</button>
+            {/if}
+          </div>
+        </form>
+
+        <div class="set-row">
+          <div>
+            <div
+              class="v status"
+              class:ok={soloistState === "ready"}
+              class:pending={soloistPending}
+              class:bad={soloistState === "error" || !!soloistError}
+            >
+              <span class="status-dot"></span>
+              <span class="k status-text">
+                {#if soloistState === "ready"}Ready · Lossless active
+                {:else if soloistState === "needs_pairing"}Waiting to pair — select "{soloist.status?.device_name || "Spotifine"}" in Spotify once
+                {:else if soloistState === "downloading"}Downloading official Spotify Soloist…
+                {:else if soloistState === "updating"}Updating Spotify Soloist…
+                {:else if soloistState === "starting"}Starting Spotify Soloist…
+                {:else if soloistState === "setup_required"}API key required
+                {:else if soloistState === "error"}Could not start Spotify Soloist
+                {:else}Standby{/if}
+              </span>
+            </div>
+            {#if soloist.status?.version}
+              <div class="d soloist-version">{soloist.status.version}</div>
+            {/if}
+            {#if soloistError || soloist.error}
+              <div class="inline-error" role="alert">{soloistError || soloist.error}</div>
+            {/if}
+          </div>
+          <div class="set-ctl">
+            {#if soloist.status?.logged_in}
+              <button class="pill" disabled={soloistBusy || soloistPending || !!presentation.name} onclick={() => soloistAction(resetSoloistSession)}>Re-pair</button>
+            {/if}
+            {#if soloist.status?.has_api_key}
+              <button class="pill" disabled={soloistBusy || soloistState === "downloading" || soloistState === "updating" || !!presentation.name} onclick={() => soloistAction(installOrUpdateSoloist)}>
+                {soloist.status?.installed ? "Update binary" : "Download now"}
+              </button>
+            {/if}
+          </div>
+        </div>
+      {/if}
+    </div>
+
     <div class="set-group">
       <h2>Playback &amp; startup</h2>
       {#each PLAYBACK_TOGGLES as spec (spec.key)}
@@ -486,6 +644,12 @@
   .client-field { flex: 0 1 320px; min-width: 0; height: 34px; }
   .client-field input { font-family: var(--font-mono); font-size: var(--t-12); }
   .status-text { color: inherit; }
+  .v.status.pending { color: var(--fg-1); }
+  .v.status.pending .status-dot {
+    background: var(--gold, #e6b450);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--gold, #e6b450) 18%, transparent);
+  }
+  .soloist-version { margin-top: 2px; font-family: var(--font-mono); font-size: var(--t-11); opacity: 0.72; }
   .engine-error-row { grid-template-columns: minmax(0, 1fr); }
   .compact .personal-app .set-row { grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
   .compact .personal-app .set-ctl { justify-content: flex-start; flex-wrap: wrap; }

@@ -15,6 +15,7 @@
     isLoggedOut,
     goBack,
     goForward,
+    navigate,
     ui,
     api,
     maybeBackfillLazyQueue,
@@ -38,6 +39,7 @@
   import { startPanelDrag } from "./lib/panel-drag.js";
   import { spaceControlsPlayback } from "./lib/playback-shortcuts.js";
   import { devicesEnabled, watchPersonal } from "./lib/personal.svelte.js";
+  import { watchSoloist } from "./lib/soloist.svelte.js";
   import { setMeterActivity } from "./lib/vu-meter.js";
   import { os, frame, watchFrame } from "./lib/window-frame.svelte.js";
   import { startUpdateChecks } from "./lib/updates.svelte.js";
@@ -74,6 +76,7 @@
   $effect(() => watchFrame());
   $effect(() => watchPool());
   $effect(() => watchPersonal());
+  $effect(() => watchSoloist());
 
   let trackEditor = null;
   const loadTrackEditor = () => (trackEditor ??= import("./views/TrackEditorView.svelte"));
@@ -336,6 +339,9 @@
   });
 
   const bannerError = $derived(ui.error ?? playback.error);
+  const legacyKeyRefused = $derived(
+    typeof bannerError === "string" && bannerError.includes("legacy playback keys"),
+  );
   function dismissBanner() {
     ui.error = null;
     playback.error = null;
@@ -404,6 +410,11 @@
       {#if bannerError}
         <div class="error-banner glass-card" role="alert">
           <span class="error-text">{bannerError}</span>
+          {#if legacyKeyRefused}
+            <button class="pill accent" onclick={() => { dismissBanner(); navigate("settings"); }}>
+              Switch to Spotify Soloist
+            </button>
+          {/if}
           <button class="btn-round" title="Dismiss" onclick={dismissBanner}>
             <Icon name="x" size={14} />
           </button>

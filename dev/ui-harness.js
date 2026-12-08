@@ -557,7 +557,12 @@ function trackCreditsPayload(id) {
   };
 }
 
-const settings = { animated_canvas: true, devices_enabled: true, spotify_listening_enabled: true };
+const settings = { animated_canvas: true, devices_enabled: true, spotify_listening_enabled: true, playback_backend: "builtin" };
+const soloistStatus = {
+  supported: true, enabled: false, installed: false, version: "",
+  has_api_key: false, state: "off", logged_in: false, is_active: false,
+  device_name: "Spotifine", error: "",
+};
 const personalStatus = {
   client_id: "00000000000000000000000000000000", connected: true, account_id: "eduard",
   devices_authorized: true, authorization_pending: false, error: null,
@@ -613,6 +618,29 @@ const mock = {
       case "browse_episode": return clone(fixtures.show.episodes.find((e) => e.track.id === args.id) ?? fixtures.episode);
       case "browse_profile": return clone(args.username === "eduard" ? fixtures.profile : { username: args.username, name: "Another Listener", image_url: "", playlists: [fixtures.playlists[1]] });
       case "personal_api_status": return clone(personalStatus);
+      case "soloist_status": return clone(soloistStatus);
+      case "set_playback_backend": {
+        settings.playback_backend = args.backend === "soloist" ? "soloist" : "builtin";
+        soloistStatus.enabled = settings.playback_backend === "soloist";
+        soloistStatus.state = soloistStatus.enabled ? (soloistStatus.has_api_key ? "ready" : "setup_required") : "off";
+        emit("soloist-status", clone(soloistStatus));
+        return { settings: clone(settings), soloist: clone(soloistStatus) };
+      }
+      case "soloist_set_api_key":
+        soloistStatus.has_api_key = true;
+        if (soloistStatus.enabled) { soloistStatus.installed = true; soloistStatus.state = "needs_pairing"; }
+        emit("soloist-status", clone(soloistStatus));
+        return clone(soloistStatus);
+      case "soloist_clear_api_key":
+        Object.assign(soloistStatus, { has_api_key: false, logged_in: false, is_active: false, state: soloistStatus.enabled ? "setup_required" : "off" });
+        emit("soloist-status", clone(soloistStatus));
+        return clone(soloistStatus);
+      case "soloist_install_or_update":
+      case "soloist_reset_session":
+        soloistStatus.installed = true;
+        if (soloistStatus.enabled && soloistStatus.has_api_key) soloistStatus.state = "needs_pairing";
+        emit("soloist-status", clone(soloistStatus));
+        return clone(soloistStatus);
       case "personal_api_configure":
         personalStatus.client_id = args.clientId; personalStatus.connected = false;
         emit("personal-api-changed", clone(personalStatus)); return clone(personalStatus);
@@ -920,6 +948,7 @@ function presentationAnswer(cmd) {
     case "browse_followed_artists": return [{ id: "ar1", uri: "spotify:artist:ar1", name: "Artist 1", cover_url: "" }];
     case "browse_saved_shows": return [];
     case "personal_api_status": return { client_id: "", connected: false, account_id: null, devices_authorized: false, authorization_pending: false, error: null };
+    case "soloist_status": return { supported: true, enabled: false, installed: false, version: "", has_api_key: false, state: "off", logged_in: false, is_active: false, device_name: "Spotifine", error: "" };
     default: return undefined;
   }
 }

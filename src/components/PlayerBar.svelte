@@ -2,6 +2,7 @@
   import { tick, untrack } from "svelte";
   import {
     playback,
+    appSettings,
     api,
     togglePlay,
     navigate,
@@ -173,7 +174,9 @@
   });
 
   const localOutput = $derived(!playback.output_device_id);
-  const effectiveEdit = $derived(localOutput ? (current?.effective_edit ?? null) : null);
+  const soloistActive = $derived(localOutput && appSettings.playback_backend === "soloist");
+  const dspOutput = $derived(localOutput && !soloistActive);
+  const effectiveEdit = $derived(dspOutput ? (current?.effective_edit ?? null) : null);
   const editTimeline = $derived.by(() => makeEditTimeline(effectiveEdit, current?.duration_ms, playback.duration_ms));
   const editIndicator = $derived(effectiveEdit ? { label: "Edited", title: editTimeline.markerTitle } : null);
 
@@ -278,7 +281,7 @@
 
   const speedQueue = createThrottledSender({
     intervalMs: 80,
-    allowed: () => localOutput,
+    allowed: () => dspOutput,
     send: (target) => api.setPlaybackSpeed(target / 100),
     formatError: (err) => `Could not change speed: ${String(err)}`,
     onSettled: () => { speedDraft = null; },
@@ -289,11 +292,11 @@
     { length: (SPEED_MAX - SPEED_MIN) / SPEED_STEP + 1 },
     (_, i) => formatSpeed(SPEED_MIN + i * SPEED_STEP),
   ).reduce((a, b) => (b.length > a.length ? b : a));
-  const speedPercent = $derived(localOutput ? (speedDraft ?? Math.round((playback.playback_speed || 1) * 100)) : 100);
+  const speedPercent = $derived(dspOutput ? (speedDraft ?? Math.round((playback.playback_speed || 1) * 100)) : 100);
   const speedLabel = $derived(formatSpeed(speedPercent));
 
   function commitSpeed(percent, final = false) {
-    if (!localOutput || !Number.isFinite(percent)) return;
+    if (!dspOutput || !Number.isFinite(percent)) return;
     const next = Math.min(SPEED_MAX, Math.max(SPEED_MIN, Math.round(percent / SPEED_STEP) * SPEED_STEP));
     speedDraft = next;
     speedQueue.submit(next, Math.round(playback.playback_speed * 100), final);
@@ -301,14 +304,14 @@
 
   $effect(() => speedQueue.mount());
   $effect(() => {
-    if (localOutput) return;
+    if (dspOutput) return;
     speedOpen = false;
     speedDraft = null;
     speedQueue.clear();
   });
 
   function toggleSpeedMenu() {
-    if (!localOutput) return;
+    if (!dspOutput) return;
     if (speedOpen) { speedOpen = false; return; }
     const rect = speedButton?.getBoundingClientRect();
     if (!rect) return;
@@ -319,7 +322,7 @@
 
   function speedWheel(node) {
     const onWheel = (event) => {
-      if (!localOutput || event.ctrlKey || event.metaKey || !Number.isFinite(event.deltaY)
+      if (!dspOutput || event.ctrlKey || event.metaKey || !Number.isFinite(event.deltaY)
         || !event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
       event.preventDefault();
       untrack(() => commitSpeed(speedPercent + (event.deltaY < 0 ? SPEED_STEP : -SPEED_STEP)));
@@ -479,8 +482,12 @@
           class:on={speedPercent !== 100}
           bind:this={speedButton}
           use:speedWheel
-          disabled={!localOutput}
-          title={localOutput ? "Playback speed — scroll to adjust, double-click to reset" : "Spotify devices play original audio at normal speed"}
+          disabled={!dspOutput}
+          title={dspOutput
+            ? "Playback speed — scroll to adjust, double-click to reset"
+            : soloistActive
+              ? "Spotify Soloist plays lossless audio at normal speed — switch to Built-in in Settings for speed control"
+              : "Spotify devices play original audio at normal speed"}
           aria-label="Playback speed"
           aria-expanded={speedOpen}
           onclick={toggleSpeedMenu}
