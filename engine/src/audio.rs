@@ -766,8 +766,9 @@ pub fn audible_speed(revision: u64) -> Option<f32> {
 /// Pauses output while retaining the audible packet, queued audio, and processing lookahead.
 pub fn pause_output() {
     if let Some(live) = live() {
-        live.output.pause();
-        live.ring.pause_at(Instant::now());
+        if live.output.pause() {
+            live.ring.pause_at(Instant::now());
+        }
     }
 }
 
@@ -788,22 +789,47 @@ pub fn live_output_stream_open() -> Option<bool> {
     Some(open)
 }
 
+/// Anti-pop micro-fade duration on play/resume and pause (~12 ms eliminates
+/// DC-step clicks without any perceptible lag).
+const ANTI_POP_MS: u32 = 12;
+const PAUSE_FADE_WAIT_LIMIT: Duration = Duration::from_millis(50);
+
+fn anti_pop_frames(sample_rate: u32) -> usize {
+    ((sample_rate as usize).saturating_mul(ANTI_POP_MS as usize) / 1000).clamp(256, 2048)
+}
+
 /// Packet cursor owned by the native callback; survives stream pause.
 struct LiveSource {
     ring: Arc<SampleRing>,
     generation: u64,
     packet: RingPacket,
     pos: usize,
+    fade_frames: usize,
+    envelope: f32,
 }
 
 impl LiveSource {
+    #[cfg(test)]
     fn new(ring: Arc<SampleRing>) -> Self {
+        Self::with_fade(ring, 0)
+    }
+
+    fn with_fade(ring: Arc<SampleRing>, fade_frames: usize) -> Self {
         let generation = ring.generation.load(Ordering::Acquire);
         LiveSource {
             ring,
             generation,
             packet: RingPacket::default(),
             pos: 0,
+            fade_frames,
+            envelope: if fade_frames > 0 { 0.0 } else { 1.0 },
+        }
+    }
+
+    #[inline]
+    fn reset_envelope(&mut self) {
+        if self.fade_frames > 0 {
+            self.envelope = 0.0;
         }
     }
 
@@ -817,6 +843,7 @@ impl LiveSource {
         self.pos = self.packet.samples.len();
     }
 
+    #[cfg(test)]
     fn render<T: cpal::Sample + cpal::FromSample<f32>>(
         &mut self,
         data: &mut [T],
@@ -824,12 +851,31 @@ impl LiveSource {
         running: bool,
         gain: f32,
     ) {
-        if !running {
+        self.render_with_fade(data, channels, running, false, gain);
+    }
+
+    fn render_with_fade<T: cpal::Sample + cpal::FromSample<f32>>(
+        &mut self,
+        data: &mut [T],
+        channels: usize,
+        running: bool,
+        fading_out: bool,
+        gain: f32,
+    ) -> bool {
+        if !running && !fading_out {
+            if self.fade_frames > 0 {
+                self.envelope = 0.0;
+            }
             data.fill(T::EQUILIBRIUM);
-            return;
+            return false;
+        }
+        if fading_out && (self.fade_frames == 0 || self.envelope <= 0.0) {
+            self.envelope = 0.0;
+            data.fill(T::EQUILIBRIUM);
+            return true;
         }
         if channels == 0 || data.is_empty() {
-            return;
+            return fading_out && self.envelope <= 0.0;
         }
         let usable = (data.len() / channels) * channels;
         let mut out = &mut data[..usable];
@@ -838,6 +884,13 @@ impl LiveSource {
         if generation != self.generation {
             self.discard_current_packet(generation);
         }
+
+        let fade_step = if self.fade_frames > 0 {
+            1.0 / (self.fade_frames as f32)
+        } else {
+            0.0
+        };
+        let mut faded_out = false;
 
         while !out.is_empty() {
             while self.pos == self.packet.samples.len() {
@@ -856,8 +909,12 @@ impl LiveSource {
                     }
                     None => {
                         self.pos = 0;
+                        if fading_out {
+                            self.envelope = 0.0;
+                            faded_out = true;
+                        }
                         out.fill(T::EQUILIBRIUM);
-                        return;
+                        return faded_out;
                     }
                 }
             }
@@ -872,28 +929,68 @@ impl LiveSource {
             let src = &self.packet.samples[self.pos..self.pos + frames * NUM_CHANNELS as usize];
             let (dst, rest) = out.split_at_mut(frames * channels);
 
-            if channels == NUM_CHANNELS as usize {
-                for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                    *d = T::from_sample(s * gain);
-                }
-            } else if channels == 1 {
-                for (d, pair) in dst.iter_mut().zip(src.chunks_exact(NUM_CHANNELS as usize)) {
-                    *d = T::from_sample((pair[0] * gain + pair[1] * gain) * 0.5);
+            let steady = self.fade_frames == 0 || (!fading_out && self.envelope >= 1.0);
+            let mut consumed_frames = frames;
+            if steady {
+                if channels == NUM_CHANNELS as usize {
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d = T::from_sample(s * gain);
+                    }
+                } else if channels == 1 {
+                    for (d, pair) in dst.iter_mut().zip(src.chunks_exact(NUM_CHANNELS as usize)) {
+                        *d = T::from_sample((pair[0] * gain + pair[1] * gain) * 0.5);
+                    }
+                } else {
+                    for (frame, pair) in dst
+                        .chunks_exact_mut(channels)
+                        .zip(src.chunks_exact(NUM_CHANNELS as usize))
+                    {
+                        frame[0] = T::from_sample(pair[0] * gain);
+                        frame[1] = T::from_sample(pair[1] * gain);
+                        frame[2..].fill(T::EQUILIBRIUM);
+                    }
                 }
             } else {
-                for (frame, pair) in dst
+                for (frame_idx, (frame, pair)) in dst
                     .chunks_exact_mut(channels)
                     .zip(src.chunks_exact(NUM_CHANNELS as usize))
+                    .enumerate()
                 {
-                    frame[0] = T::from_sample(pair[0] * gain);
-                    frame[1] = T::from_sample(pair[1] * gain);
-                    frame[2..].fill(T::EQUILIBRIUM);
+                    self.envelope = if fading_out {
+                        (self.envelope - fade_step).max(0.0)
+                    } else {
+                        (self.envelope + fade_step).min(1.0)
+                    };
+                    let g = gain * self.envelope;
+                    if channels == NUM_CHANNELS as usize {
+                        frame[0] = T::from_sample(pair[0] * g);
+                        frame[1] = T::from_sample(pair[1] * g);
+                    } else if channels == 1 {
+                        frame[0] = T::from_sample((pair[0] * g + pair[1] * g) * 0.5);
+                    } else {
+                        frame[0] = T::from_sample(pair[0] * g);
+                        frame[1] = T::from_sample(pair[1] * g);
+                        frame[2..].fill(T::EQUILIBRIUM);
+                    }
+                    if fading_out && self.envelope <= 0.0 {
+                        consumed_frames = frame_idx + 1;
+                        let tail_start = consumed_frames * channels;
+                        if tail_start < dst.len() {
+                            dst[tail_start..].fill(T::EQUILIBRIUM);
+                        }
+                        rest.fill(T::EQUILIBRIUM);
+                        faded_out = true;
+                        break;
+                    }
                 }
             }
 
-            self.pos += frames * NUM_CHANNELS as usize;
+            self.pos += consumed_frames * NUM_CHANNELS as usize;
             if let Some(listening) = self.packet.listening.as_mut() {
-                listening.frames += frames;
+                listening.frames += consumed_frames;
+            }
+            if faded_out {
+                break;
             }
             out = rest;
         }
@@ -904,12 +1001,16 @@ impl LiveSource {
         if self.pos == self.packet.samples.len() {
             self.packet.listening = None;
         }
+        faded_out
     }
 }
 
 #[derive(Default)]
 struct OutputStatus {
     running: AtomicBool,
+    fading_out: AtomicBool,
+    fade_done: AtomicBool,
+    reset_fade: AtomicBool,
     failed: AtomicBool,
     revision: AtomicU64,
     attempt: AtomicU64,
@@ -972,18 +1073,45 @@ impl OutputControl {
         self.status.fail(false);
     }
 
-    fn pause(&self) {
-        self.status.running.store(false, Ordering::Release);
+    /// Returns `true` if output is now paused, or `false` if a concurrent
+    /// `start()` resumed playback before the fade-out completed.
+    fn pause(&self) -> bool {
         if let Some(pending) = self.pending.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = pending.send(Err(OutputError::Other("audio opening cancelled".to_owned())));
         }
-        let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(output) = stream.as_ref() {
-            if let Err(error) = output.0.pause() {
-                self.fail(error);
-                stream.take();
+        let has_stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+        if has_stream {
+            // Publish `fading_out` BEFORE clearing `running` so the RT callback
+            // never observes `!running && !fading_out` and snaps to silence.
+            self.status.fade_done.store(false, Ordering::Release);
+            self.status.fading_out.store(true, Ordering::Release);
+            let was_running = self.status.running.swap(false, Ordering::AcqRel);
+            if was_running {
+                let deadline = Instant::now() + PAUSE_FADE_WAIT_LIMIT;
+                while !self.status.fade_done.load(Ordering::Acquire)
+                    && !self.status.running.load(Ordering::Acquire)
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
             }
+            let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
+            self.status.fading_out.store(false, Ordering::Release);
+            if self.status.running.load(Ordering::Acquire) {
+                return false;
+            }
+            self.status.reset_fade.store(true, Ordering::Release);
+            if let Some(output) = stream.as_ref() {
+                if let Err(error) = output.0.pause() {
+                    self.fail(error);
+                    stream.take();
+                }
+            }
+            return true;
         }
+        self.status.running.store(false, Ordering::Release);
+        self.status.fading_out.store(false, Ordering::Release);
+        true
     }
 
     /// Reopening the device during playback costs an audible gap, so only
@@ -1188,7 +1316,7 @@ where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let channels = config.channels() as usize;
-    let mut source = LiveSource::new(ring);
+    let mut source = LiveSource::with_fade(ring, anti_pop_frames(config.sample_rate().0));
     let errors = Arc::clone(&status);
     device
         .build_output_stream(
@@ -1196,13 +1324,26 @@ where
             move |data: &mut [T], _| {
                 #[cfg(test)]
                 status.callbacks.fetch_add(1, Ordering::Relaxed);
-                let running = status.running.load(Ordering::Acquire)
-                    && status.attempt.load(Ordering::Acquire) == attempt;
+                let same_attempt = status.attempt.load(Ordering::Acquire) == attempt;
+                let running = same_attempt && status.running.load(Ordering::Acquire);
+                let fading_out =
+                    same_attempt && !running && status.fading_out.load(Ordering::Acquire);
+                if running && status.reset_fade.swap(false, Ordering::AcqRel) {
+                    source.reset_envelope();
+                }
                 if running && !status.ready.load(Ordering::Relaxed) {
                     status.ready.store(true, Ordering::Release);
                 }
-                source.render(data, channels, running,
-                    f32::from_bits(SINK_GAIN.load(Ordering::Acquire)));
+                let finished_fade = source.render_with_fade(
+                    data,
+                    channels,
+                    running,
+                    fading_out,
+                    f32::from_bits(SINK_GAIN.load(Ordering::Acquire)),
+                );
+                if fading_out && finished_fade {
+                    status.fade_done.store(true, Ordering::Release);
+                }
             },
             move |error| {
                 eprintln!("audio output failed: {error}");
@@ -1352,6 +1493,8 @@ impl Sink for OutputSink {
                 return Ok(());
             }
             self.live.output.status.revision.store(revision, Ordering::Release);
+            self.live.output.status.fading_out.store(false, Ordering::Release);
+            self.live.output.status.fade_done.store(false, Ordering::Release);
             self.live.output.status.running.store(true, Ordering::Release);
             self.live.output.status.ready.store(false, Ordering::Release);
             claim_live(&self.live);
@@ -2564,5 +2707,37 @@ mod tests {
         let ptrs = [recycled_a.as_ptr(), recycled_b.as_ptr()];
         assert!(ptrs.contains(&first_ptr), "first packet buffer must be recycled");
         assert!(ptrs.contains(&second_ptr), "second packet buffer must be recycled");
+    }
+
+    #[test]
+    fn anti_pop_fade_ramps_smoothly_on_start_pause_and_mid_fade_reversal() {
+        let ring = test_ring();
+        push(&ring, vec![1.0_f32; 256], Duration::from_millis(50)).unwrap();
+        let mut source = LiveSource::with_fade(Arc::clone(&ring), 4);
+
+        // Fade-in over 4 frames (8 stereo samples): 0.25, 0.5, 0.75, 1.0, then steady 1.0.
+        let mut out = [0.0_f32; 12];
+        assert!(!source.render_with_fade(&mut out, 2, true, false, 1.0));
+        assert!((out[0] - 0.25).abs() < 1e-6);
+        assert!((out[2] - 0.50).abs() < 1e-6);
+        assert!((out[4] - 0.75).abs() < 1e-6);
+        assert!((out[6] - 1.00).abs() < 1e-6);
+        assert!((out[8] - 1.00).abs() < 1e-6);
+
+        // Fade-out over 4 frames: 0.75, 0.5, 0.25, 0.0, then pure silence tail.
+        let mut fade_out = [9.0_f32; 12];
+        assert!(source.render_with_fade(&mut fade_out, 2, false, true, 1.0));
+        assert!((fade_out[0] - 0.75).abs() < 1e-6);
+        assert!((fade_out[2] - 0.50).abs() < 1e-6);
+        assert!((fade_out[4] - 0.25).abs() < 1e-6);
+        assert_eq!(fade_out[6], 0.0);
+        assert_eq!(fade_out[8], 0.0);
+        assert_eq!(fade_out[10], 0.0);
+
+        // Resume after completed fade-out ramps cleanly from 0 again.
+        let mut resume = [0.0_f32; 4];
+        assert!(!source.render_with_fade(&mut resume, 2, true, false, 1.0));
+        assert!((resume[0] - 0.25).abs() < 1e-6);
+        assert!((resume[2] - 0.50).abs() < 1e-6);
     }
 }
