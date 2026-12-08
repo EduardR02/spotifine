@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -766,9 +766,8 @@ pub fn audible_speed(revision: u64) -> Option<f32> {
 /// Pauses output while retaining the audible packet, queued audio, and processing lookahead.
 pub fn pause_output() {
     if let Some(live) = live() {
-        if live.output.pause() {
-            live.ring.pause_at(Instant::now());
-        }
+        live.output.pause();
+        live.ring.pause_at(Instant::now());
     }
 }
 
@@ -789,13 +788,25 @@ pub fn live_output_stream_open() -> Option<bool> {
     Some(open)
 }
 
-/// Anti-pop micro-fade duration on play/resume and pause (~12 ms eliminates
-/// DC-step clicks without any perceptible lag).
-const ANTI_POP_MS: u32 = 12;
-const PAUSE_FADE_WAIT_LIMIT: Duration = Duration::from_millis(50);
+/// Anti-pop micro-fade duration on play/resume and pause (~4 ms removes DC-step
+/// clicks while feeling instantaneous).
+const ANTI_POP_MS: u32 = 4;
+/// Silence emitted after fade-out reaches zero so the OS ring buffer (e.g.
+/// Windows WASAPI shared mode, ~20–30 ms) drains to pure zeros before
+/// `stream.pause()` freezes it — preventing a stale-buffer ripple/pop on resume.
+const SILENT_FLUSH_MS: u32 = 35;
+const PAUSE_FLUSH_LIMIT: Duration = Duration::from_millis(85);
+
+const PLAY_STATE_STOPPED: u8 = 0;
+const PLAY_STATE_PLAYING: u8 = 1;
+const PLAY_STATE_FADING_OUT: u8 = 2;
 
 fn anti_pop_frames(sample_rate: u32) -> usize {
-    ((sample_rate as usize).saturating_mul(ANTI_POP_MS as usize) / 1000).clamp(256, 2048)
+    ((sample_rate as usize).saturating_mul(ANTI_POP_MS as usize) / 1000).clamp(128, 512)
+}
+
+fn silent_flush_frames(sample_rate: u32) -> usize {
+    ((sample_rate as usize).saturating_mul(SILENT_FLUSH_MS as usize) / 1000).clamp(1024, 4096)
 }
 
 /// Packet cursor owned by the native callback; survives stream pause.
@@ -805,16 +816,18 @@ struct LiveSource {
     packet: RingPacket,
     pos: usize,
     fade_frames: usize,
+    flush_frames: usize,
+    silent_frames: usize,
     envelope: f32,
 }
 
 impl LiveSource {
     #[cfg(test)]
     fn new(ring: Arc<SampleRing>) -> Self {
-        Self::with_fade(ring, 0)
+        Self::with_fade(ring, 0, 0)
     }
 
-    fn with_fade(ring: Arc<SampleRing>, fade_frames: usize) -> Self {
+    fn with_fade(ring: Arc<SampleRing>, fade_frames: usize, flush_frames: usize) -> Self {
         let generation = ring.generation.load(Ordering::Acquire);
         LiveSource {
             ring,
@@ -822,6 +835,8 @@ impl LiveSource {
             packet: RingPacket::default(),
             pos: 0,
             fade_frames,
+            flush_frames,
+            silent_frames: 0,
             envelope: if fade_frames > 0 { 0.0 } else { 1.0 },
         }
     }
@@ -831,6 +846,7 @@ impl LiveSource {
         if self.fade_frames > 0 {
             self.envelope = 0.0;
         }
+        self.silent_frames = 0;
     }
 
     #[inline]
@@ -866,18 +882,24 @@ impl LiveSource {
             if self.fade_frames > 0 {
                 self.envelope = 0.0;
             }
+            self.silent_frames = 0;
             data.fill(T::EQUILIBRIUM);
             return false;
         }
+        if running {
+            self.silent_frames = 0;
+        }
+        if channels == 0 || data.is_empty() {
+            return fading_out && self.envelope <= 0.0 && self.silent_frames >= self.flush_frames;
+        }
+        let total_frames = data.len() / channels;
         if fading_out && (self.fade_frames == 0 || self.envelope <= 0.0) {
             self.envelope = 0.0;
             data.fill(T::EQUILIBRIUM);
-            return true;
+            self.silent_frames = self.silent_frames.saturating_add(total_frames);
+            return self.silent_frames >= self.flush_frames;
         }
-        if channels == 0 || data.is_empty() {
-            return fading_out && self.envelope <= 0.0;
-        }
-        let usable = (data.len() / channels) * channels;
+        let usable = total_frames * channels;
         let mut out = &mut data[..usable];
 
         let mut generation = self.ring.generation.load(Ordering::Acquire);
@@ -909,12 +931,13 @@ impl LiveSource {
                     }
                     None => {
                         self.pos = 0;
+                        out.fill(T::EQUILIBRIUM);
                         if fading_out {
                             self.envelope = 0.0;
-                            faded_out = true;
+                            self.silent_frames = self.silent_frames.saturating_add(out.len() / channels);
+                            return self.silent_frames >= self.flush_frames;
                         }
-                        out.fill(T::EQUILIBRIUM);
-                        return faded_out;
+                        return false;
                     }
                 }
             }
@@ -979,6 +1002,8 @@ impl LiveSource {
                             dst[tail_start..].fill(T::EQUILIBRIUM);
                         }
                         rest.fill(T::EQUILIBRIUM);
+                        let silent_tail = (dst.len() - tail_start + rest.len()) / channels;
+                        self.silent_frames = self.silent_frames.saturating_add(silent_tail);
                         faded_out = true;
                         break;
                     }
@@ -1001,14 +1026,14 @@ impl LiveSource {
         if self.pos == self.packet.samples.len() {
             self.packet.listening = None;
         }
-        faded_out
+        faded_out && self.silent_frames >= self.flush_frames
     }
 }
 
 #[derive(Default)]
 struct OutputStatus {
-    running: AtomicBool,
-    fading_out: AtomicBool,
+    play_state: AtomicU8,
+    pause_epoch: AtomicU64,
     fade_done: AtomicBool,
     reset_fade: AtomicBool,
     failed: AtomicBool,
@@ -1022,6 +1047,11 @@ struct OutputStatus {
 }
 
 impl OutputStatus {
+    #[inline]
+    fn is_running(&self) -> bool {
+        self.play_state.load(Ordering::Acquire) == PLAY_STATE_PLAYING
+    }
+
     fn fail(&self, blocked: bool) {
         self.fail_at_attempt(self.attempt.load(Ordering::Acquire), blocked);
     }
@@ -1031,7 +1061,7 @@ impl OutputStatus {
         if self.attempt.load(Ordering::Acquire) != attempt {
             return;
         }
-        self.running.store(false, Ordering::Release);
+        self.play_state.store(PLAY_STATE_STOPPED, Ordering::Release);
         if !self.failed.swap(true, Ordering::AcqRel) {
             signal(AudioSignal::OutputFailed {
                 revision: self.revision.load(Ordering::Acquire),
@@ -1061,9 +1091,9 @@ unsafe impl Send for OutputStream {}
 
 #[derive(Default)]
 struct OutputControl {
-    stream: Mutex<Option<OutputStream>>,
+    stream: Arc<Mutex<Option<OutputStream>>>,
     status: Arc<OutputStatus>,
-    error: Mutex<Option<String>>,
+    error: Arc<Mutex<Option<String>>>,
     pending: Mutex<Option<std::sync::mpsc::Sender<Result<(OutputStream, cpal::SupportedStreamConfig), OutputError>>>>,
 }
 
@@ -1073,52 +1103,115 @@ impl OutputControl {
         self.status.fail(false);
     }
 
-    /// Returns `true` if output is now paused, or `false` if a concurrent
-    /// `start()` resumed playback before the fade-out completed.
-    fn pause(&self) -> bool {
+    /// Non-blocking pause: transitions immediately to `FADING_OUT` so the RT
+    /// callback ramps to zero over ~4 ms and flushes the OS ring buffer with
+    /// silence asynchronously before suspending the native stream.
+    fn pause(&self) {
         if let Some(pending) = self.pending.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = pending.send(Err(OutputError::Other("audio opening cancelled".to_owned())));
         }
-        let has_stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner).is_some();
-        if has_stream {
-            // Publish `fading_out` BEFORE clearing `running` so the RT callback
-            // never observes `!running && !fading_out` and snaps to silence.
-            self.status.fade_done.store(false, Ordering::Release);
-            self.status.fading_out.store(true, Ordering::Release);
-            let was_running = self.status.running.swap(false, Ordering::AcqRel);
-            if was_running {
-                let deadline = Instant::now() + PAUSE_FADE_WAIT_LIMIT;
-                while !self.status.fade_done.load(Ordering::Acquire)
-                    && !self.status.running.load(Ordering::Acquire)
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(2));
+        match self.status.play_state.compare_exchange(
+            PLAY_STATE_PLAYING,
+            PLAY_STATE_FADING_OUT,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                let has_stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+                if has_stream {
+                    let epoch = self.status.pause_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                    self.status.fade_done.store(false, Ordering::Release);
+                    let stream_weak = Arc::downgrade(&self.stream);
+                    let error_weak = Arc::downgrade(&self.error);
+                    let status = Arc::clone(&self.status);
+                    let _ = std::thread::Builder::new()
+                        .name("audio-pause-flush".to_owned())
+                        .spawn(move || {
+                            let deadline = Instant::now() + PAUSE_FLUSH_LIMIT;
+                            while status.pause_epoch.load(Ordering::Acquire) == epoch
+                                && !status.fade_done.load(Ordering::Acquire)
+                                && Instant::now() < deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(4));
+                            }
+                            if status.pause_epoch.load(Ordering::Acquire) != epoch {
+                                return;
+                            }
+                            let Some(stream_arc) = stream_weak.upgrade() else { return; };
+                            let mut stream = stream_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                            if status.pause_epoch.load(Ordering::Acquire) != epoch {
+                                return;
+                            }
+                            if status
+                                .play_state
+                                .compare_exchange(
+                                    PLAY_STATE_FADING_OUT,
+                                    PLAY_STATE_STOPPED,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                            {
+                                status.reset_fade.store(true, Ordering::Release);
+                                if let Some(output) = stream.as_ref() {
+                                    if let Err(error) = output.0.pause() {
+                                        if let Some(err_arc) = error_weak.upgrade() {
+                                            *err_arc.lock().unwrap_or_else(PoisonError::into_inner) =
+                                                Some(error.to_string());
+                                        }
+                                        status.fail(false);
+                                        stream.take();
+                                    }
+                                }
+                            }
+                        });
+                } else {
+                    let _ = self.status.play_state.compare_exchange(
+                        PLAY_STATE_FADING_OUT,
+                        PLAY_STATE_STOPPED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
                 }
             }
-            let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-            self.status.fading_out.store(false, Ordering::Release);
-            if self.status.running.load(Ordering::Acquire) {
-                return false;
+            Err(PLAY_STATE_FADING_OUT) => {
+                // Already fading out and flushing — let the active deferred pause finish.
             }
-            self.status.reset_fade.store(true, Ordering::Release);
-            if let Some(output) = stream.as_ref() {
-                if let Err(error) = output.0.pause() {
-                    self.fail(error);
-                    stream.take();
+            Err(_) => {
+                let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(output) = stream.as_ref() {
+                    if let Err(error) = output.0.pause() {
+                        self.fail(error);
+                        stream.take();
+                    }
                 }
             }
-            return true;
         }
-        self.status.running.store(false, Ordering::Release);
-        self.status.fading_out.store(false, Ordering::Release);
-        true
+    }
+
+    /// Immediate synchronous stop for sink teardown (`Drop`).
+    fn pause_immediate(&self) {
+        if let Some(pending) = self.pending.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = pending.send(Err(OutputError::Other("audio opening cancelled".to_owned())));
+        }
+        self.status.pause_epoch.fetch_add(1, Ordering::AcqRel);
+        self.status.play_state.store(PLAY_STATE_STOPPED, Ordering::Release);
+        let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(output) = stream.as_ref() {
+            if let Err(error) = output.0.pause() {
+                self.fail(error);
+                stream.take();
+            }
+        }
     }
 
     /// Reopening the device during playback costs an audible gap, so only
     /// discontinuities during a user pause drop the stream.
     fn discard_if_paused(&self, user_paused: bool) {
         let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-        if user_paused && !self.status.running.load(Ordering::Acquire) {
+        if user_paused && !self.status.is_running() {
+            self.status.pause_epoch.fetch_add(1, Ordering::AcqRel);
+            self.status.play_state.store(PLAY_STATE_STOPPED, Ordering::Release);
             stream.take();
         }
     }
@@ -1316,7 +1409,8 @@ where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let channels = config.channels() as usize;
-    let mut source = LiveSource::with_fade(ring, anti_pop_frames(config.sample_rate().0));
+    let rate = config.sample_rate().0;
+    let mut source = LiveSource::with_fade(ring, anti_pop_frames(rate), silent_flush_frames(rate));
     let errors = Arc::clone(&status);
     device
         .build_output_stream(
@@ -1325,23 +1419,27 @@ where
                 #[cfg(test)]
                 status.callbacks.fetch_add(1, Ordering::Relaxed);
                 let same_attempt = status.attempt.load(Ordering::Acquire) == attempt;
-                let running = same_attempt && status.running.load(Ordering::Acquire);
-                let fading_out =
-                    same_attempt && !running && status.fading_out.load(Ordering::Acquire);
+                let state = if same_attempt {
+                    status.play_state.load(Ordering::Acquire)
+                } else {
+                    PLAY_STATE_STOPPED
+                };
+                let running = state == PLAY_STATE_PLAYING;
+                let fading_out = state == PLAY_STATE_FADING_OUT;
                 if running && status.reset_fade.swap(false, Ordering::AcqRel) {
                     source.reset_envelope();
                 }
                 if running && !status.ready.load(Ordering::Relaxed) {
                     status.ready.store(true, Ordering::Release);
                 }
-                let finished_fade = source.render_with_fade(
+                let finished_flush = source.render_with_fade(
                     data,
                     channels,
                     running,
                     fading_out,
                     f32::from_bits(SINK_GAIN.load(Ordering::Acquire)),
                 );
-                if fading_out && finished_fade {
+                if fading_out && finished_flush {
                     status.fade_done.store(true, Ordering::Release);
                 }
             },
@@ -1476,7 +1574,7 @@ pub fn open(host: cpal::Host, format: AudioFormat) -> OutputSink {
 
 impl Drop for OutputSink {
     fn drop(&mut self) {
-        self.live.output.pause();
+        self.live.output.pause_immediate();
         self.live.output.stream.lock().unwrap_or_else(PoisonError::into_inner).take();
         release_live(&self.live);
     }
@@ -1493,9 +1591,17 @@ impl Sink for OutputSink {
                 return Ok(());
             }
             self.live.output.status.revision.store(revision, Ordering::Release);
-            self.live.output.status.fading_out.store(false, Ordering::Release);
+            self.live.output.status.pause_epoch.fetch_add(1, Ordering::AcqRel);
             self.live.output.status.fade_done.store(false, Ordering::Release);
-            self.live.output.status.running.store(true, Ordering::Release);
+            let prev = self
+                .live
+                .output
+                .status
+                .play_state
+                .swap(PLAY_STATE_PLAYING, Ordering::AcqRel);
+            if prev == PLAY_STATE_STOPPED {
+                self.live.output.status.reset_fade.store(true, Ordering::Release);
+            }
             self.live.output.status.ready.store(false, Ordering::Release);
             claim_live(&self.live);
             revision
@@ -1513,7 +1619,7 @@ impl Sink for OutputSink {
                 create_stream(&host, format, &ring, &status, attempt)
             }, crate::auth::AUDIO_START_TIMEOUT, |sender| {
                 *self.live.output.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
-                if !self.live.output.status.running.load(Ordering::Acquire) {
+                if !self.live.output.status.is_running() {
                     self.live.output.pause();
                 }
             });
@@ -1521,7 +1627,7 @@ impl Sink for OutputSink {
             match opened {
                 Ok((stream, config)) => {
                     let mut native = self.live.output.stream.lock().unwrap_or_else(PoisonError::into_inner);
-                    if !self.live.output.status.running.load(Ordering::Acquire)
+                    if !self.live.output.status.is_running()
                         || self.live.output.status.attempt.load(Ordering::Acquire) != attempt
                         || !current_decoder_revision(revision)
                     {
@@ -1538,7 +1644,7 @@ impl Sink for OutputSink {
                 }
                 Err((error, blocked)) => {
                     self.live.output.status.abandon_attempt();
-                    if !self.live.output.status.running.load(Ordering::Acquire) {
+                    if !self.live.output.status.is_running() {
                         return Ok(());
                     }
                     *self.live.output.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
@@ -1548,7 +1654,7 @@ impl Sink for OutputSink {
             }
         }
         let stream = self.live.output.stream.lock().unwrap_or_else(PoisonError::into_inner);
-        if !self.live.output.status.running.load(Ordering::Acquire) {
+        if !self.live.output.status.is_running() {
             return Ok(());
         }
         self.live.ring.resume_at(Instant::now());
@@ -1609,7 +1715,7 @@ impl Sink for OutputSink {
                 .clone().unwrap_or_else(|| "audio output device failed".to_owned());
             return Err(SinkError::OnWrite(error));
         }
-        if !self.live.output.status.running.load(Ordering::Acquire)
+        if !self.live.output.status.is_running()
             && self.live.output.stream.lock().unwrap_or_else(PoisonError::into_inner).is_none()
         {
             self.deferred.push_back((ring_generation, position, packet));
@@ -1672,7 +1778,7 @@ impl Sink for OutputSink {
 impl OutputSink {
     fn drain_deferred(&mut self) -> SinkResult<()> {
         for _ in 0..self.deferred.len() {
-            if !self.live.output.status.running.load(Ordering::Acquire) {
+            if !self.live.output.status.is_running() {
                 break;
             }
             let Some((generation, position, packet)) = self.deferred.pop_front() else { break; };
@@ -1899,7 +2005,7 @@ mod tests {
             assert!(sink.live.processing.lock().unwrap_or_else(PoisonError::into_inner).pipeline.is_none());
             let transition = transition_rx.recv().unwrap();
             assert!((transition.commit)());
-            sink.live.output.status.running.store(true, Ordering::Release);
+            sink.live.output.status.play_state.store(PLAY_STATE_PLAYING, Ordering::Release);
             sink.write(AudioPacketPosition {
                 position_ms: 100, source_frame: 4_410, revision: transition.revision, skipped: false,
             }, AudioPacket::Samples(vec![0.75; 2_646]), &mut Converter::new(None)).unwrap();
@@ -2016,7 +2122,7 @@ mod tests {
             processing.output_rate = OUT_RATE;
             processing.resampler = Resampler::new(SAMPLE_RATE, OUT_RATE, NUM_CHANNELS as u16);
         }
-        sink.live.output.status.running.store(true, Ordering::Release);
+        sink.live.output.status.play_state.store(PLAY_STATE_PLAYING, Ordering::Release);
         sink.live.ring.resume_at(Instant::now());
         sink.drain_deferred().unwrap();
         let mut expected = Vec::new();
@@ -2026,11 +2132,11 @@ mod tests {
         let mut rendered = vec![0.0f32; expected.len()];
         source.render(&mut rendered, NUM_CHANNELS as usize, true, 1.0);
         assert_eq!(rendered, expected, "retained packets must use the resumed rate without drops/repeats");
-        sink.live.output.status.running.store(false, Ordering::Release);
+        sink.live.output.status.play_state.store(PLAY_STATE_STOPPED, Ordering::Release);
         sink.live.ring.pause_at(Instant::now());
         sink.write(packet_position(0), AudioPacket::Samples(samples), &mut Converter::new(None)).unwrap();
         sink.live.ring.clear();
-        sink.live.output.status.running.store(true, Ordering::Release);
+        sink.live.output.status.play_state.store(PLAY_STATE_PLAYING, Ordering::Release);
         sink.drain_deferred().unwrap();
         let mut silence = [1.0f32; 8];
         source.render(&mut silence, NUM_CHANNELS as usize, true, 1.0);
@@ -2710,10 +2816,11 @@ mod tests {
     }
 
     #[test]
-    fn anti_pop_fade_ramps_smoothly_on_start_pause_and_mid_fade_reversal() {
+    fn anti_pop_fade_ramps_smoothly_and_flushes_silence_before_pause_completes() {
         let ring = test_ring();
         push(&ring, vec![1.0_f32; 256], Duration::from_millis(50)).unwrap();
-        let mut source = LiveSource::with_fade(Arc::clone(&ring), 4);
+        // 4-frame fade + 6-frame silent flush tail.
+        let mut source = LiveSource::with_fade(Arc::clone(&ring), 4, 6);
 
         // Fade-in over 4 frames (8 stereo samples): 0.25, 0.5, 0.75, 1.0, then steady 1.0.
         let mut out = [0.0_f32; 12];
@@ -2724,9 +2831,9 @@ mod tests {
         assert!((out[6] - 1.00).abs() < 1e-6);
         assert!((out[8] - 1.00).abs() < 1e-6);
 
-        // Fade-out over 4 frames: 0.75, 0.5, 0.25, 0.0, then pure silence tail.
+        // Fade-out over 4 frames + 2 trailing silent frames (2 < 6 flush frames -> not done yet).
         let mut fade_out = [9.0_f32; 12];
-        assert!(source.render_with_fade(&mut fade_out, 2, false, true, 1.0));
+        assert!(!source.render_with_fade(&mut fade_out, 2, false, true, 1.0));
         assert!((fade_out[0] - 0.75).abs() < 1e-6);
         assert!((fade_out[2] - 0.50).abs() < 1e-6);
         assert!((fade_out[4] - 0.25).abs() < 1e-6);
@@ -2734,7 +2841,12 @@ mod tests {
         assert_eq!(fade_out[8], 0.0);
         assert_eq!(fade_out[10], 0.0);
 
-        // Resume after completed fade-out ramps cleanly from 0 again.
+        // Next callback writes 4 more silent frames (2 + 4 >= 6) -> flush done!
+        let mut flush = [9.0_f32; 8];
+        assert!(source.render_with_fade(&mut flush, 2, false, true, 1.0));
+        assert_eq!(flush, [0.0_f32; 8]);
+
+        // Resume after flush resets silent counter and ramps cleanly from 0 again.
         let mut resume = [0.0_f32; 4];
         assert!(!source.render_with_fade(&mut resume, 2, true, false, 1.0));
         assert!((resume[0] - 0.25).abs() < 1e-6);
