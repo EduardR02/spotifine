@@ -67,9 +67,10 @@ pub enum EngineCommand {
         automatic_start: bool,
         force_shuffle: bool,
         occurrences: Option<Vec<usize>>,
+        start_playing: bool,
     },
     /// `occurrence` is the zero-based rank of this (URI, added-at) pair.
-    JumpPlaylistRow { context: String, track: TrackRef, occurrence: usize },
+    JumpPlaylistRow { context: String, track: TrackRef, occurrence: usize, start_playing: bool },
     PlayOnlyTrack { track: TrackRef, context: String, start_playing: bool },
     /// Membership is supplied only when the caller has the complete playlist.
     ResumePlaylistQueue { playlist_id: String, members: Option<Vec<(String, Option<i64>)>>, start_playing: bool },
@@ -77,6 +78,7 @@ pub enum EngineCommand {
         expected_revision: u64,
         index: usize,
         local: bool,
+        start_playing: bool,
         automatic_start: bool,
     },
     RestoreQueue {
@@ -97,7 +99,7 @@ pub enum EngineCommand {
         preview_lease_id: u64,
     },
     PlayQueueIndex { index: usize },
-    SetQueueCursor { index: usize, position_ms: u32 },
+    SetQueueCursor { index: usize, position_ms: u32, preserve_playlist: bool },
     Play,
     Pause,
     Next,
@@ -1356,7 +1358,11 @@ impl Engine {
                 command,
                 EngineCommand::Play
                     | EngineCommand::Pause
-                    | EngineCommand::PlayExistingQueueRow { local: false, .. }
+                    | EngineCommand::PlayExistingQueueRow { start_playing: false, .. }
+                    | EngineCommand::PlayPlaylistQueue { start_playing: false, .. }
+                    | EngineCommand::JumpPlaylistRow { start_playing: false, .. }
+                    | EngineCommand::PlayOnlyTrack { start_playing: false, .. }
+                    | EngineCommand::ResumePlaylistQueue { start_playing: false, .. }
                     | EngineCommand::SetVolume { .. }
                     | EngineCommand::SetShuffle { .. }
                     | EngineCommand::SetRepeat { .. }
@@ -1920,6 +1926,7 @@ impl Engine {
             EngineCommand::PlayExistingQueueRow {
                 index,
                 local,
+                start_playing,
                 automatic_start,
                 ..
             } => {
@@ -1927,10 +1934,10 @@ impl Engine {
                     self.restore_resolved_queue(None, index, 0, false, automatic_start, false)
                 } else {
                     match self.queue_kind {
-                        QueueKind::Playlist(_) if !automatic_start => self.play_queue_index(index),
+                        QueueKind::Playlist(_) if !automatic_start => self.play_queue_index_mode(index, start_playing),
                         QueueKind::Playlist(_) | QueueKind::ExhaustedPlaylist => Ok(false),
                         _ => self.play_resolved_queue(
-                            None, index, 0, automatic_start, true, QueueStart::Generic,
+                            None, index, 0, automatic_start, start_playing, QueueStart::Generic,
                         ),
                     }
                 }
@@ -1957,9 +1964,12 @@ impl Engine {
                 automatic_start,
                 force_shuffle,
                 occurrences,
-            } => self.play_playlist_queue(queue, index, context, automatic_start, force_shuffle, occurrences),
-            EngineCommand::JumpPlaylistRow { context, track, occurrence } =>
-                self.jump_playlist_row(&context, track, occurrence),
+                start_playing,
+            } => self.play_playlist_queue(
+                queue, index, context, automatic_start, force_shuffle, occurrences, start_playing,
+            ),
+            EngineCommand::JumpPlaylistRow { context, track, occurrence, start_playing } =>
+                self.jump_playlist_row(&context, track, occurrence, start_playing),
             EngineCommand::PlayOnlyTrack { track, context, start_playing } =>
                 self.play_only_track_mode(track, &context, start_playing),
             EngineCommand::ResumePlaylistQueue { playlist_id, members, start_playing } =>
@@ -1991,7 +2001,9 @@ impl Engine {
                 preview_lease_id,
             } => self.preview_track_edit(track, cuts, loop_range, position_ms, preview_lease_id),
             EngineCommand::PlayQueueIndex { index } => self.play_queue_index(index),
-            EngineCommand::SetQueueCursor { index, position_ms } => self.set_queue_cursor(index, position_ms),
+            EngineCommand::SetQueueCursor { index, position_ms, preserve_playlist } => {
+                self.set_queue_cursor_mode(index, position_ms, preserve_playlist)
+            }
             EngineCommand::Play => self.play(),
             EngineCommand::Pause => self.pause(),
             EngineCommand::Next => {
@@ -2704,6 +2716,7 @@ impl Engine {
         automatic_start: bool,
         force_shuffle: bool,
         occurrences: Option<Vec<usize>>,
+        start_playing: bool,
     ) -> Result<bool, String> {
         let context = context.trim();
         let id = automatic_playlist_id(context).ok_or("expected a playlist queue context")?;
@@ -2714,22 +2727,29 @@ impl Engine {
         self.resolve_queue_edits(&mut queue);
         let origins = PlaylistOrigins::new(id.to_owned(), context, &queue, occurrences.as_deref())?;
         self.play_resolved_queue(
-            Some(queue), index, 0, automatic_start || force_shuffle, true,
+            Some(queue), index, 0, automatic_start || force_shuffle, start_playing,
             QueueStart::Playlist { origins, force_shuffle },
         )
     }
 
-    fn jump_playlist_row(&mut self, context: &str, track: TrackRef, occurrence: usize) -> Result<bool, String> {
+    fn jump_playlist_row(
+        &mut self,
+        context: &str,
+        track: TrackRef,
+        occurrence: usize,
+        start_playing: bool,
+    ) -> Result<bool, String> {
         let QueueKind::Playlist(origins) = &self.queue_kind else { return Ok(false); };
         if automatic_playlist_id(context) != Some(origins.id.as_str()) {
             return Ok(false);
         }
         match origins.find(&self.state.queue, &track, occurrence) {
-            Some(index) => self.play_queue_index(index),
-            None => self.play_only_track(track, context),
+            Some(index) => self.play_queue_index_mode(index, start_playing),
+            None => self.play_only_track_mode(track, context, start_playing),
         }
     }
 
+    #[cfg(test)]
     fn play_only_track(&mut self, track: TrackRef, context: &str) -> Result<bool, String> {
         self.play_only_track_mode(track, context, true)
     }
@@ -3023,6 +3043,10 @@ impl Engine {
     }
 
     fn play_queue_index(&mut self, index: usize) -> Result<bool, String> {
+        self.play_queue_index_mode(index, true)
+    }
+
+    fn play_queue_index_mode(&mut self, index: usize, start_playing: bool) -> Result<bool, String> {
         let (duration_ms, unavailable_reason) = {
             let track = self
                 .state
@@ -3055,7 +3079,17 @@ impl Engine {
         self.update_transport_position(0);
         self.clear_error();
         self.repair_shuffle_pool(Some);
-        self.request_current_load(true)?;
+        if start_playing {
+            self.request_current_load(true)?;
+        } else {
+            self.finalize_listening(false);
+            if let Some(player) = &self.player {
+                player.stop();
+            }
+            self.invalidate_audio_signals();
+            self.reset_load_state(true);
+            self.state.playing = false;
+        }
         Ok(true)
     }
 
@@ -3072,7 +3106,17 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
     fn set_queue_cursor(&mut self, index: usize, position_ms: u32) -> Result<bool, String> {
+        self.set_queue_cursor_mode(index, position_ms, false)
+    }
+
+    fn set_queue_cursor_mode(
+        &mut self,
+        index: usize,
+        position_ms: u32,
+        preserve_playlist: bool,
+    ) -> Result<bool, String> {
         let track = self.state.queue.get(index)
             .ok_or_else(|| format!("queue index {index} is out of range"))?;
         playable_track_uri(track)?;
@@ -3080,12 +3124,14 @@ impl Engine {
         if self.state.playing {
             return Err("remote queue cursor requires paused local playback".to_owned());
         }
-        if matches!(self.queue_kind, QueueKind::Playlist(_)) {
-            // Connect can keep navigating this queue, but its cursor is not a
-            // local bookmark. Preserve the plan that Connect is about to use.
-            self.save_playlist_checkpoint(true);
+        if !preserve_playlist {
+            if matches!(self.queue_kind, QueueKind::Playlist(_)) {
+                // Connect can keep navigating this queue, but its cursor is not a
+                // local bookmark. Preserve the plan that Connect is about to use.
+                self.save_playlist_checkpoint(true);
+            }
+            self.queue_kind = QueueKind::Generic;
         }
-        self.queue_kind = QueueKind::Generic;
         let current = self.state.current_index;
         if current != Some(index) {
             let upcoming = if current.is_some() { self.upcoming_indices() } else { Vec::new() };
@@ -4944,11 +4990,11 @@ mod tests {
         engine.set_playlist_track_edit_enabled("mix", &song, true).unwrap();
         assert_eq!(engine.process_command(Command::PlayPlaylistQueue {
             queue: rows, index: 1, context: "playlist:mix".to_owned(),
-            automatic_start: false, force_shuffle: false, occurrences: None,
+            automatic_start: false, force_shuffle: false, occurrences: None, start_playing: true,
         }, &auth).await, Ok(true));
         let outgoing_plan = engine.upcoming_indices();
         assert_eq!(engine.process_command(Command::JumpPlaylistRow {
-            context: "playlist:mix".to_owned(), track: duplicate.clone(), occurrence: 1,
+            context: "playlist:mix".to_owned(), track: duplicate.clone(), occurrence: 1, start_playing: true,
         }, &auth).await, Ok(true));
         assert_eq!(engine.current_track().unwrap().name, "second occurrence");
         let plan: Vec<_> = outgoing_plan.into_iter().filter(|&index| index != 5).collect();
@@ -4974,7 +5020,7 @@ mod tests {
 
         duplicate.name = "newly added copy".to_owned();
         assert_eq!(engine.process_command(Command::JumpPlaylistRow {
-            context: "playlist:mix".to_owned(), track: duplicate, occurrence: 2,
+            context: "playlist:mix".to_owned(), track: duplicate, occurrence: 2, start_playing: true,
         }, &auth).await, Ok(true));
         assert_eq!(engine.current_track().unwrap().name, "newly added copy");
         assert_eq!(engine.playlist_queue_status("mix"), "saved");
@@ -4984,7 +5030,7 @@ mod tests {
         assert!(engine.state.shuffle);
         assert_eq!(engine.state.repeat, RepeatMode::Track);
         assert_eq!(engine.process_command(Command::JumpPlaylistRow {
-            context: "playlist:mix".to_owned(), track: track_ref(), occurrence: 0,
+            context: "playlist:mix".to_owned(), track: track_ref(), occurrence: 0, start_playing: true,
         }, &auth).await, Ok(false));
 
         engine.save_track_edit(song, 240_000, vec![range(1_000, 11_000)],
@@ -5032,7 +5078,7 @@ mod tests {
         members.insert(0, (independent.uri.clone(), independent.added_at));
         members.push((rows[0].uri.clone(), Some(99)));
         rows.push(duplicate);
-        engine.play_playlist_queue(rows, 5, "playlist:mix".to_owned(), false, false, None).unwrap();
+        engine.play_playlist_queue(rows, 5, "playlist:mix".to_owned(), false, false, None, true).unwrap();
         engine.move_queue(5, 0).unwrap();
         engine.add_queue(manual, String::new()).unwrap();
         assert_eq!(engine.current_track().unwrap().name, "deleted duplicate");
@@ -5075,7 +5121,7 @@ mod tests {
         let (first, last) = (rows[0].clone(), rows[1].clone());
         engine.set_playlist_track_excluded("mix", &last.id, true).unwrap();
         engine.state.repeat = RepeatMode::Context;
-        engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), true, true, None).unwrap();
+        engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), true, true, None, true).unwrap();
         assert_eq!(engine.current_track().unwrap().id, first.id);
         assert!(engine.upcoming_indices().is_empty());
         engine.set_playlist_track_excluded("mix", &last.id, false).unwrap();
@@ -5105,7 +5151,7 @@ mod tests {
         engine.playlist_checkpoints.set_account(Some("Listener".to_owned()));
         engine.load_playlist_checkpoints().await;
         for number in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 10] {
-            engine.play_playlist_queue(playlist_rows(), 1, format!("playlist:p{number}"), false, number == 1, None).unwrap();
+            engine.play_playlist_queue(playlist_rows(), 1, format!("playlist:p{number}"), false, number == 1, None, true).unwrap();
             engine.update_position(20_000 + number * 1_000);
             if number == 1 {
                 assert!(!engine.playlist_checkpoints.get_loaded("p0").unwrap().shuffle);
@@ -5160,10 +5206,11 @@ mod tests {
             automatic_start: false,
             force_shuffle: false,
             occurrences: Some(vec![1, 0, 0]),
+            start_playing: true,
         }, &auth).await, Ok(true));
         // Jumping to canonical occurrence 0 lands on "first copy" at index 2, not "second copy".
         assert_eq!(engine.process_command(Command::JumpPlaylistRow {
-            context: "playlist:sorted".to_owned(), track: first.clone(), occurrence: 0,
+            context: "playlist:sorted".to_owned(), track: first.clone(), occurrence: 0, start_playing: true,
         }, &auth).await, Ok(true));
         assert_eq!(engine.current_track().unwrap().name, "first copy");
 
@@ -5183,6 +5230,69 @@ mod tests {
             engine.state.queue.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
             vec![other.name.as_str(), "first copy"],
         );
+        engine.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn soloist_paused_playlist_and_preserved_cursor_keep_playlist_active() {
+        let (mut engine, _probe, _events) = engine_with_player();
+        engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
+        let (auth, _) = mpsc::unbounded_channel();
+        let rows = five_track_state().queue;
+        // Start playlist paused (Soloist mode): engine stays paused, playlist is active.
+        assert_eq!(
+            engine.process_command(Command::PlayPlaylistQueue {
+                queue: rows.clone(),
+                index: 1,
+                context: "playlist:sol".to_owned(),
+                automatic_start: false,
+                force_shuffle: false,
+                occurrences: None,
+                start_playing: false,
+            }, &auth).await,
+            Ok(true)
+        );
+        assert!(!engine.state.playing);
+        assert_eq!(engine.playlist_queue_status("sol"), "active");
+
+        // Preserved cursor update (Soloist start/pause/advance) keeps status "active".
+        assert_eq!(
+            engine.process_command(Command::SetQueueCursor {
+                index: 2, position_ms: 15_000, preserve_playlist: true,
+            }, &auth).await,
+            Ok(true)
+        );
+        assert_eq!(engine.playlist_queue_status("sol"), "active");
+        assert_eq!(engine.state.current_index, Some(2));
+
+        // Switching to another playlist checkpoints "sol", then ResumePlaylistQueue + cursor
+        // immediately restores "sol" as "active" (never leaving it "saved").
+        assert_eq!(
+            engine.process_command(Command::PlayPlaylistQueue {
+                queue: rows,
+                index: 0,
+                context: "playlist:other".to_owned(),
+                automatic_start: false,
+                force_shuffle: false,
+                occurrences: None,
+                start_playing: false,
+            }, &auth).await,
+            Ok(true)
+        );
+        assert_eq!(engine.playlist_queue_status("sol"), "saved");
+        assert_eq!(
+            engine.process_command(Command::ResumePlaylistQueue {
+                playlist_id: "sol".to_owned(), members: None, start_playing: false,
+            }, &auth).await,
+            Ok(true)
+        );
+        assert_eq!(
+            engine.process_command(Command::SetQueueCursor {
+                index: 2, position_ms: 15_000, preserve_playlist: true,
+            }, &auth).await,
+            Ok(true)
+        );
+        assert_eq!(engine.playlist_queue_status("sol"), "active");
         engine.shutdown();
     }
 
@@ -5886,7 +5996,7 @@ mod tests {
         assert!(!engine.on_audio_signal(AudioSignal::DecodeFailed { revision: old_revision }));
         assert_eq!(engine.process_command(Command::MoveQueue { from: 2, to: 0 }, &auth).await, Ok(true));
         assert_eq!(engine.process_command(Command::PlayExistingQueueRow {
-            expected_revision: old_rows, index: 2, local: true, automatic_start: false,
+            expected_revision: old_rows, index: 2, local: true, start_playing: true, automatic_start: false,
         }, &auth).await, Ok(false));
         assert_eq!(engine.process_command(Command::SetVolume { percent: 73 }, &auth).await, Ok(false));
         assert!(matches!(events.lock().unwrap().try_recv(), Ok(EngineEvent::Volume(73))));
@@ -5972,7 +6082,7 @@ mod tests {
 
         assert_eq!(
             engine.process_command(Command::PlayExistingQueueRow {
-                expected_revision: rev + 1, index: 2, local: true, automatic_start: false,
+                expected_revision: rev + 1, index: 2, local: true, start_playing: true, automatic_start: false,
             }, &auth).await,
             Ok(false)
         );
@@ -5980,7 +6090,7 @@ mod tests {
 
         assert_eq!(
             engine.process_command(Command::PlayExistingQueueRow {
-                expected_revision: rev, index: 2, local: true, automatic_start: false,
+                expected_revision: rev, index: 2, local: true, start_playing: true, automatic_start: false,
             }, &auth).await,
             Ok(true)
         );
@@ -5995,7 +6105,7 @@ mod tests {
         let at = engine.state.current_index;
         assert_eq!(
             engine.process_command(Command::PlayExistingQueueRow {
-                expected_revision: rev, index: 0, local: true, automatic_start: false,
+                expected_revision: rev, index: 0, local: true, start_playing: true, automatic_start: false,
             }, &auth).await,
             Ok(false)
         );

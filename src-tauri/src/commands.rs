@@ -1715,16 +1715,20 @@ pub async fn clear_cache(
                                 let _ = s.set_enabled(false).await;
                             }
                         }
-                        let soloist_cache = crate::app::soloist_dir().join("cache");
-                        let clear_res = if soloist_cache.exists() {
-                            tauri::async_runtime::spawn_blocking(move || {
-                                clear_cache_directory(&soloist_cache, &[])
-                            })
-                            .await
-                            .map_err(|error| format!("could not clear Soloist cache: {error}"))?
-                        } else {
+                        let soloist_dirs = [
+                            crate::app::soloist_dir().join("cache"),
+                            crate::app::soloist_dir().join("data").join("cache").join("Storage"),
+                        ];
+                        let clear_res = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+                            for dir in &soloist_dirs {
+                                if dir.exists() {
+                                    clear_cache_directory(dir, &[])?;
+                                }
+                            }
                             Ok(())
-                        };
+                        })
+                        .await
+                        .map_err(|error| format!("could not clear Soloist cache: {error}"))?;
                         if let Some(s) = soloist.as_ref() {
                             if was_enabled {
                                 let _ = s.set_enabled(true).await;

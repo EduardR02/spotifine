@@ -1484,11 +1484,18 @@ pub fn soloist_dir() -> PathBuf {
 /// blocking task, never on the UI thread (see `commands::get_cache_stats`).
 pub fn compute_cache_stats() -> CacheStats {
     let builtin_audio = directory_usage(&engine_state_dir().join("audio"));
-    let soloist_audio = directory_usage(&soloist_dir().join("cache"));
+    let soloist_cache = directory_usage(&soloist_dir().join("cache"));
+    let soloist_storage = directory_usage(&soloist_dir().join("data").join("cache").join("Storage"));
     CacheStats {
         audio: CacheUsage {
-            files: builtin_audio.files.saturating_add(soloist_audio.files),
-            bytes: builtin_audio.bytes.saturating_add(soloist_audio.bytes),
+            files: builtin_audio
+                .files
+                .saturating_add(soloist_cache.files)
+                .saturating_add(soloist_storage.files),
+            bytes: builtin_audio
+                .bytes
+                .saturating_add(soloist_cache.bytes)
+                .saturating_add(soloist_storage.bytes),
         },
         covers: directory_usage(&data_dir().join("covers")),
     }

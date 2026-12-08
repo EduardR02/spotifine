@@ -79,7 +79,7 @@ pub enum Action {
 /// that removing the engine's own current row loads its replacement paused.
 pub(crate) enum EngineOp<'a> {
     Restore { queue: &'a [Track], index: usize, position_ms: u32, context: &'a str, automatic: bool },
-    Cursor { index: usize, position_ms: u32 },
+    Cursor { index: usize, position_ms: u32, preserve_playlist: bool },
     Add(&'a Track, &'a str),
     AddBatch(&'a [Track], &'a str),
     Remove(usize),
@@ -886,7 +886,7 @@ impl Core {
         self.changed.notify_one();
         if self.remote.lock().is_none() {
             if let Some((_, Some(index), position_ms)) = resume {
-                let _ = host.engine(Some(EngineOp::Cursor { index, position_ms })).await;
+                let _ = host.engine(Some(EngineOp::Cursor { index, position_ms, preserve_playlist: true })).await;
             }
             host.publish_local();
         }
@@ -1057,7 +1057,7 @@ impl Core {
                 let _ = host.soloist_send(SoloistCommand::Pause).await;
             }
             if let Some(index) = index {
-                let _ = host.engine(Some(EngineOp::Cursor { index, position_ms: pos })).await;
+                let _ = host.engine(Some(EngineOp::Cursor { index, position_ms: pos, preserve_playlist: false })).await;
             }
             (st, was_playing)
         } else {
@@ -1115,7 +1115,7 @@ impl Core {
         };
         let soloist_active = self.soloist_backend.load(Ordering::Relaxed);
         let restored = match resume {
-            Some((index, position_ms)) => host.engine(Some(EngineOp::Cursor { index, position_ms })).await.map(Some),
+            Some((index, position_ms)) => host.engine(Some(EngineOp::Cursor { index, position_ms, preserve_playlist: false })).await.map(Some),
             None if soloist_active => host.engine(None).await.map(Some),
             None => Ok(None),
         };
@@ -1615,7 +1615,7 @@ impl Core {
     /// Commit the device's occurrence to the canonical engine queue. The engine
     /// consumes upcoming draws/history without replacing any rows.
     async fn reanchor<H: Host>(&self, host: &H, index: usize, position_ms: u32) -> Result<(), String> {
-        let view = host.engine(Some(EngineOp::Cursor { index, position_ms })).await?;
+        let view = host.engine(Some(EngineOp::Cursor { index, position_ms, preserve_playlist: false })).await?;
         let mut guard = self.remote.lock();
         let remote = guard.as_mut().ok_or(RELEASED)?;
         remote.adopt_engine(view);
@@ -2433,7 +2433,7 @@ impl Core {
         if start_playing {
             host.soloist_logged_in()?;
         }
-        let view = host.engine(Some(EngineOp::Cursor { index: row, position_ms })).await?;
+        let view = host.engine(Some(EngineOp::Cursor { index: row, position_ms, preserve_playlist: true })).await?;
         {
             let mut guard = self.soloist.lock();
             let soloist = guard.as_mut().ok_or(RELEASED)?;
@@ -2520,7 +2520,7 @@ impl Core {
             let _ = host.soloist_send(SoloistCommand::Pause).await;
         }
         if let Some((index, position_ms)) = cursor {
-            let _ = host.engine(Some(EngineOp::Cursor { index, position_ms })).await;
+            let _ = host.engine(Some(EngineOp::Cursor { index, position_ms, preserve_playlist: true })).await;
         }
         self.publish_soloist_transport(host);
         Ok(())
@@ -3031,7 +3031,7 @@ impl Core {
                 self.publish_soloist_transport(host);
             }
             Outcome::GaplessAdvance(row) => {
-                if let Ok(view) = host.engine(Some(EngineOp::Cursor { index: row, position_ms: 0 })).await {
+                if let Ok(view) = host.engine(Some(EngineOp::Cursor { index: row, position_ms: 0, preserve_playlist: true })).await {
                     if let Some(soloist) = self.soloist.lock().as_mut() {
                         soloist.state.upcoming = view.upcoming.into();
                         if let Some(engine_state) = view.state {
@@ -3246,7 +3246,7 @@ impl Host for AppHost<'_> {
         match op {
             None => {}
             Some(EngineOp::Restore { queue, index, position_ms, context, automatic }) => self.host.restore_queue(queue, index, position_ms, context, automatic, false).await?,
-            Some(EngineOp::Cursor { index, position_ms }) => self.host.set_queue_cursor(index, position_ms).await?,
+            Some(EngineOp::Cursor { index, position_ms, preserve_playlist }) => self.host.set_queue_cursor(index, position_ms, preserve_playlist).await?,
             Some(EngineOp::Add(track, context)) => self.host.add_queue(track, context).await?,
             Some(EngineOp::AddBatch(tracks, context)) => self.host.add_queue_batch(tracks, context).await?,
             Some(EngineOp::Remove(index)) => self.host.remove_queue(index).await?,
@@ -3442,7 +3442,7 @@ mod tests {
         fn apply(&mut self, op: Option<EngineOp<'_>>) -> EngineView {
             let Some(op) = op else { return EngineView { state: Some(self.state()), upcoming: self.upcoming() }; };
             match op {
-                EngineOp::Cursor { index, position_ms } => {
+                EngineOp::Cursor { index, position_ms, .. } => {
                     self.ops.push(format!("cursor {index} {position_ms}"));
                     self.current = Some(index);
                     self.position_ms = position_ms;

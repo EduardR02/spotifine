@@ -859,7 +859,8 @@ impl EngineHost {
         output: &str,
         start: PlaylistRowStart,
     ) -> Result<Option<PlayedPlaylistRow>, String> {
-        let local = output.is_empty();
+        let local = output.is_empty() || output == "soloist";
+        let start_playing = output.is_empty();
         match selection {
             PlaylistRows::Reuse(receipt) => {
                 // A fresh local start must register a new playlist run.
@@ -879,6 +880,7 @@ impl EngineHost {
                         expected_revision: install.receipt.revision,
                         index,
                         local,
+                        start_playing,
                         automatic_start: start.automatic,
                     })
                     .await?;
@@ -903,7 +905,7 @@ impl EngineHost {
                         |ranks| ranks[index],
                     );
                     let outcome = self.send_command(EngineCommand::JumpPlaylistRow {
-                        context: context.to_owned(), track: track.clone(), occurrence,
+                        context: context.to_owned(), track: track.clone(), occurrence, start_playing,
                     }).await?;
                     if outcome.changed {
                         self.clear_preview_restore_pending();
@@ -921,6 +923,7 @@ impl EngineHost {
                         automatic_start: start.automatic,
                         force_shuffle: start.force_shuffle,
                         occurrences: start.occurrences,
+                        start_playing,
                     }
                 } else {
                     EngineCommand::RestoreQueue {
@@ -1073,8 +1076,8 @@ impl EngineHost {
             .map(|_| ())
     }
 
-    pub async fn set_queue_cursor(&self, index: usize, position_ms: u32) -> Result<(), String> {
-        self.send_command(EngineCommand::SetQueueCursor { index, position_ms })
+    pub async fn set_queue_cursor(&self, index: usize, position_ms: u32, preserve_playlist: bool) -> Result<(), String> {
+        self.send_command(EngineCommand::SetQueueCursor { index, position_ms, preserve_playlist })
             .await
             .map(|_| ())
     }
