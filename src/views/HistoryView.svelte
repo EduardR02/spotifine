@@ -292,7 +292,7 @@
   <header class="page-head history-head">
     <h1 class="page-title">Listening history</h1>
     <p class="sub">
-      Only kept locally.
+      Only kept locally
       {#if !showSummary && !error}
         <span class="hi-sub-count" aria-live="polite">
           · {#if !loaded}Loading…{:else if filtering}{countFormatter.format(total)} of {countFormatter.format(recorded)} {recorded === 1 ? "play" : "plays"}{:else}{countFormatter.format(recorded)} {recorded === 1 ? "play" : "plays"}{/if}
@@ -361,7 +361,7 @@
   {:else if loaded && !total}
     <div class="empty history-empty">
       <p class="h">{filtering ? "No plays match that" : "Nothing played yet"}</p>
-      <p>{filtering ? "Try another song title or artist." : "A song joins this list once you have listened to about half a minute of it."}</p>
+      <p>{filtering ? "Try another song title or artist." : "Songs appear here after you listen for at least 30 seconds."}</p>
       {#if filtering}
         <div class="actions"><button class="pill" type="button" onclick={() => (query = "")}><Icon name="x" size={13} /> Clear filter</button></div>
       {/if}

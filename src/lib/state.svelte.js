@@ -782,7 +782,7 @@ export function loadDetail(name = route.name, id = route.id) {
     detail[key] = payload ?? null;
   };
   const fail = (reason) => {
-    if (seq === browseSeq && epoch === searchSessionEpoch) detail.error = String(reason || "Nothing came back from the engine.");
+    if (seq === browseSeq && epoch === searchSessionEpoch) detail.error = String(reason || "Could not load page.");
   };
   if (slot === "playlist") api.browsePlaylist(id).then(settle(slot)).catch(fail);
   else if (slot === "radio") api.browseRadio(id).then(settle(slot)).catch(fail);

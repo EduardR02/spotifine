@@ -1173,7 +1173,7 @@
     {#if !top.length && !hasReleases && !appearsOnCount && !popularReleases.length && !relatedArtists.length && !pick && !playlistShelves.artist.length && !playlistShelves.discovered.length && !songwriter && !songwriterLoading}
       <div class="empty">
         <p class="h">Nothing to show for this artist.</p>
-        <p class="sub">The engine returned no popular songs or releases.</p>
+        <p class="sub">No songs or releases available.</p>
       </div>
     {/if}
   {/if}

@@ -74,7 +74,12 @@
 
   const currentBackend = $derived(requestedBackend ?? appSettings?.playback_backend ?? "builtin");
   const soloistActive = $derived(currentBackend === "soloist");
-  const soloistState = $derived(soloist.status?.state ?? "off");
+  const soloistState = $derived(
+    soloist.status?.state === "off" && backendSwitching && requestedBackend === "soloist"
+      ? (soloist.status?.has_api_key ? (soloist.status?.installed ? "starting" : "downloading") : "setup_required")
+      : (soloist.status?.state ?? "off"),
+  );
+  const soloistNeedsSetup = $derived(soloistState === "setup_required" || soloistState === "needs_pairing");
   const soloistPending = $derived(["downloading", "starting", "updating", "needs_pairing"].includes(soloistState));
 
   async function switchBackend(backend) {
@@ -227,8 +232,8 @@
       field: "normalisation",
       title: "Volume normalization",
       description: soloistActive
-        ? "Built-in engine only — Spotify Soloist uses the Normalize volume setting from your Spotify app instead."
-        : "Levels tracks using Spotify's loudness tags, so quiet and loud masters play at a similar volume. Constant per-track gain only — it can turn tracks down but never compresses or limits dynamics. Switching briefly reconnects playback.",
+        ? "Built-in engine only — Soloist uses your Spotify app's Normalize volume setting."
+        : "Match loudness across tracks using Spotify's loudness tags, without compression. Briefly reconnects playback.",
       fallback: "Could not update volume normalization.",
       apply: (v) => api.setNormalisation(v),
     },
@@ -236,7 +241,7 @@
       key: "launchAtLogin",
       field: "launch_at_login",
       title: "Launch at login",
-      description: "Starts Spotifine when you sign in.",
+      description: "Start Spotifine when you sign in.",
       fallback: "Could not update launch at login.",
       apply: (v) => api.setLaunchAtLogin(v),
     },
@@ -244,7 +249,7 @@
       key: "startMinimized",
       field: "start_minimized",
       title: "Start minimized",
-      description: "Opens the window minimized; closing it still exits the app.",
+      description: "Open minimized. Closing the window still quits.",
       fallback: "Could not update start minimized.",
       apply: (v) => api.setStartMinimized(v),
     },
@@ -253,7 +258,7 @@
       field: "minimize_to_tray",
       title: "Minimize to tray",
       descId: "tray-description",
-      description: "Minimize to the notification area instead of the taskbar. Click the tray icon to reopen Spotifine. Closing the window still quits.",
+      description: "Minimize to the system tray instead of the taskbar. Closing still quits.",
       fallback: "Could not update minimize to tray.",
       apply: (v) => api.setMinimizeToTray(v),
     }] : []),
@@ -261,7 +266,7 @@
       key: "animatedCanvas",
       field: "animated_canvas",
       title: "Animated Canvas",
-      description: "Show Spotify's looping Canvas videos in the Now playing panel. Turning this on also turns Canvas on for your Spotify account, as Spotify's own Videos and Canvas setting does; turning it off only hides Canvas here.",
+      description: "Show looping Canvas videos in Now Playing. Turning this on also enables Canvas on your Spotify account.",
       fallback: "Could not update animated Canvas.",
       apply: async (v) => {
         let refused = "";
@@ -367,7 +372,9 @@
         key: "spotifyListening",
         title: "Listening history & personalization",
         descId: "spotify-listening-description",
-        description: "Let Spotify record what you listen to, as its own app normally does, for your listening history and personalized recommendations. Off stops additional listening reports from this app; your local history stays. Spotify still receives the requests needed to stream music.",
+        description: soloistActive
+          ? "Built-in engine only — Soloist reports playback directly to Spotify."
+          : "Report plays to Spotify for listening history and recommendations. Local history is unaffected.",
         checked: requestedSettings.spotifyListening ?? appSettings?.spotify_listening_enabled ?? true,
         fallback: "Could not update Spotify listening history.",
         apply: (v) => api.setSpotifyListeningEnabled(v),
@@ -377,8 +384,7 @@
     <div class="set-group personal-app">
       <h2>Likes, follows &amp; devices</h2>
       <p class="set-intro">
-        Your own free Spotify developer app, for this same account, lets Spotifine like songs,
-        follow artists and people, and play on your other devices.
+        Connect your own free Spotify developer app to like songs, follow artists, and play on other devices.
         <button class="link-more inline-link" onclick={() => openUrl(GUIDE).catch(() => {})}>Setup guide</button>
       </p>
       {#if !personalConnected()}
@@ -447,8 +453,8 @@
           <div>
             <div class="k">Device access</div>
             <div class="d">
-              Lets the player bar play on your other Spotify devices: a phone, a speaker, another Spotify app.
-              {#if personalDevicesAuthorized()}Off hides them and stops every device check; Spotify keeps the permission, so turning it back on is instant.{/if}
+              Play on phones, speakers, or other Spotify apps from the player bar.
+              {#if personalDevicesAuthorized()}Turning this off stops device checks without revoking access.{/if}
             </div>
             {#if settingErrors.devices}<div class="inline-error" role="alert">{settingErrors.devices}</div>{/if}
           </div>
@@ -477,9 +483,9 @@
           <div class="k">Audio backend</div>
           <div class="d">
             {#if soloistActive}
-              Official Spotify Soloist — up to 24-bit/44.1 kHz Lossless. Audio quality (320 kbps vs Lossless) and volume normalization follow your Spotify app's Spotify Connect settings; Spotifine keeps full control of your queue, shuffle, and cache limit.
+              Official Spotify engine with up to Lossless audio. Audio quality and volume normalization follow your Spotify app's Connect settings.
             {:else}
-              Built-in engine — 320 kbps with playback speed, song cuts &amp; loops, volume normalization, and instant micro-faded pause/play. Switch to Spotify Soloist for official Lossless audio or if Spotify restricts legacy playback keys on your account.
+              320 kbps via librespot. Supports playback speed, song cuts/loops, and volume normalization. Switch to Soloist for Lossless audio or blocked accounts.
             {/if}
           </div>
           {#if backendError}<div class="inline-error" role="alert">{backendError}</div>{/if}
@@ -496,22 +502,21 @@
       </div>
 
       {#if soloistActive}
-        {#if !soloist.status?.logged_in}
+        {#if soloistNeedsSetup}
           <ol class="setup">
             <li>
               <span class="step">1</span>
               <span class="step-copy">
-                Generate a personal Soloist API key in the
+                Create a personal Soloist API key in the
                 <button class="link-more inline-link" onclick={() => openUrl(DASHBOARD).catch(() => {})}>Spotify developer dashboard</button>
-                (<button class="link-more inline-link" onclick={() => openUrl(SOLOIST_DOCS).catch(() => {})}>Soloist docs</button>)
-                and save it below. Spotifine downloads and updates Soloist automatically from Spotify.
+                (<button class="link-more inline-link" onclick={() => openUrl(SOLOIST_DOCS).catch(() => {})}>docs</button>)
+                and save it below.
               </span>
             </li>
             <li>
               <span class="step">2</span>
               <span class="step-copy">
-                To link your account once: open the official Spotify app (phone, desktop, or web), open the <strong>Connect / Devices</strong> picker, and tap
-                <strong>{soloist.status?.device_name || "Spotifine"}</strong>. After that first tap, Soloist remembers your session automatically.
+                Open the official Spotify app once and select <strong>{soloist.status?.device_name || "Spotifine"}</strong> in the Devices menu to pair.
               </span>
             </li>
           </ol>
@@ -526,7 +531,7 @@
                 bind:this={soloistKeyInput}
                 type={soloistKeyVisible ? "text" : "password"}
                 bind:value={soloistKey}
-                placeholder={soloist.status?.has_api_key ? "Saved in system credential store" : "Paste your Spotify Soloist API key"}
+                placeholder={soloist.status?.has_api_key ? "Saved in system credential store" : "Paste your Soloist API key"}
                 autocomplete="off"
                 spellcheck="false"
                 disabled={!!soloistBusy || !!presentation.name}
@@ -565,18 +570,18 @@
               <span class="status-dot"></span>
               <span class="k status-text">
                 {#if soloistState === "ready"}Ready · Paired as {soloist.status?.device_name || "Spotifine"}
-                {:else if soloistState === "needs_pairing"}Waiting to pair — open Spotify's Devices menu and pick "{soloist.status?.device_name || "Spotifine"}" once
-                {:else if soloistState === "downloading"}Downloading official Spotify Soloist…
+                {:else if soloistState === "needs_pairing"}Waiting to pair — select "{soloist.status?.device_name || "Spotifine"}" in Spotify's Devices menu
+                {:else if soloistState === "downloading"}Downloading Spotify Soloist…
                 {:else if soloistState === "updating"}Updating Spotify Soloist…
                 {:else if soloistState === "starting"}Starting Spotify Soloist…
                 {:else if soloistState === "setup_required"}API key required
                 {:else if soloistState === "error"}Could not start Spotify Soloist
                 {:else}Standby{/if}
               </span>
+              {#if soloist.status?.version}
+                <span class="soloist-version">· {soloist.status.version}</span>
+              {/if}
             </div>
-            {#if soloist.status?.version}
-              <div class="d soloist-version">{soloist.status.version}</div>
-            {/if}
             {#if soloistUpdateNote}
               <div class="d soloist-note" role="status">{soloistUpdateNote}</div>
             {/if}
@@ -622,11 +627,11 @@
           </div>
         {/if}
       {/snippet}
-      {@render cacheRow("audio", "Audio cache", "Downloaded audio retained for offline replay.", cacheStats.audio, audioMeter)}
+      {@render cacheRow("audio", "Audio cache", "Downloaded audio kept for offline replay.", cacheStats.audio, audioMeter)}
       <div class="set-row" data-cache-limit>
         <div>
           <div class="k">Audio cache limit</div>
-          <div class="d">Maximum downloaded audio kept on disk. Applies after the next restart.</div>
+          <div class="d">Max downloaded audio on disk. Applies after restart.</div>
           {#if settingErrors.audioCacheLimit}<div class="inline-error" role="alert">{settingErrors.audioCacheLimit}</div>{/if}
         </div>
         <div class="set-ctl">
@@ -639,11 +644,11 @@
           />
         </div>
       </div>
-      {@render cacheRow("covers", "Cover cache", "Artwork downloaded once, then served from disk.", cacheStats.covers)}
+      {@render cacheRow("covers", "Cover cache", "Cached artwork on disk.", cacheStats.covers)}
       <div class="set-row">
         <div>
           <div class="k">Cache activity</div>
-          <div class="d">{cacheStats.error ?? "Artwork is fetched on demand and cached."}</div>
+          <div class="d">{cacheStats.error ?? "Artwork is cached as you browse."}</div>
         </div>
         <div class="set-ctl">
           <button class="pill" onclick={() => refreshCacheStats().catch(() => {})} disabled={cacheStats.loading}>
@@ -715,7 +720,7 @@
     background: var(--gold, #e6b450);
     box-shadow: 0 0 0 3px color-mix(in srgb, var(--gold, #e6b450) 18%, transparent);
   }
-  .soloist-version { margin-top: 2px; font-family: var(--font-mono); font-size: var(--t-11); opacity: 0.72; }
+  .soloist-version { margin-left: 2px; font-family: var(--font-mono); font-size: var(--t-11); color: var(--fg-3); font-weight: var(--w-reg); }
   .soloist-note { margin-top: 2px; color: var(--foam); }
   .engine-error-row { grid-template-columns: minmax(0, 1fr); }
   .compact .personal-app .set-row { grid-template-columns: minmax(0, 1fr); gap: var(--s3); }

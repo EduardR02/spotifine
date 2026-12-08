@@ -99,7 +99,7 @@
   {:else}
     <div class="empty">
       <p class="h">No tracks on this release.</p>
-      <p class="sub">Nothing came back from the engine for this album.</p>
+      <p class="sub">No tracks available for this album.</p>
     </div>
   {/if}
 </DetailShell>

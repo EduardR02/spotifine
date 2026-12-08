@@ -39,7 +39,7 @@
         <span class="sep">/</span><span class="num">{queue.length} in the queue</span>
       </p>
       {#if playback.shuffle}
-        <p class="shuffle-note">Shuffle is on, so this is the order it drew rather than the queue's.</p>
+        <p class="shuffle-note">Shuffled order</p>
       {/if}
     {/if}
   </div>
@@ -88,12 +88,12 @@
   {:else if queue.length}
     <div class="empty">
       <p class="h">Nothing is up next.</p>
-      <p class="sub">Every track still in the queue is set to be skipped in automatic playback.</p>
+      <p class="sub">All remaining tracks are set to be skipped.</p>
     </div>
   {:else}
     <div class="empty">
       <p class="h">The queue is empty.</p>
-      <p class="sub">Play music or an audio podcast, or add songs from a track menu.</p>
+      <p class="sub">Play a song or add one from any track menu.</p>
       <div class="actions">
         <button class="pill" onclick={() => navigate("library")}>
           <Icon name="library" size={14} />Go to your library

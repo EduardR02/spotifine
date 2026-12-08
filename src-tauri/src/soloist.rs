@@ -1140,13 +1140,19 @@ impl SoloistManager {
             return Err("Spotify Soloist has no official build for this platform.".to_owned());
         }
         let has_key = self.refresh_has_api_key().await;
+        let installed = self.paths.binary.is_file();
         let status = self.update_status(|s| {
             s.enabled = true;
             s.has_api_key = has_key;
+            s.installed = installed;
             s.error.clear();
-            if !has_key {
-                s.state = "setup_required".to_owned();
-            }
+            s.state = if !has_key {
+                "setup_required".to_owned()
+            } else if installed {
+                "starting".to_owned()
+            } else {
+                "downloading".to_owned()
+            };
         });
         if !has_key {
             return Ok(status);

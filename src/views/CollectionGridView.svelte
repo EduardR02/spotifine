@@ -156,14 +156,14 @@
             <button class="pill" type="button" onclick={() => navigate("library")}>Back to Home</button>
           </div>
         {:else if isFans}
-          <p class="h">No related artists in this profile.</p>
-          <p class="sub">Fans also like is only shown when Spotify supplies the related-artist list.</p>
+          <p class="h">No related artists.</p>
+          <p class="sub">No related artists listed by Spotify.</p>
         {:else if isAppears}
-          <p class="h">No Appears On releases are available.</p>
-          <p class="sub">Spotify did not return release summaries for this artist.</p>
+          <p class="h">No Appears On releases.</p>
+          <p class="sub">No appearances listed by Spotify.</p>
         {:else}
-          <p class="h">No {title.toLowerCase()} in this profile.</p>
-          <p class="sub">This collection is only shown when Spotify supplies playlist references.</p>
+          <p class="h">No {title.toLowerCase()}.</p>
+          <p class="sub">No playlists listed by Spotify.</p>
         {/if}
       </div>
     {/if}

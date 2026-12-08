@@ -234,8 +234,8 @@
     {/if}
     {#if !opened.length && !recents.length}
       <div class="empty">
-        <p class="h">Search all of Spotify.</p>
-        <p class="sub">Songs, albums, artists, playlists and audio podcasts come back from one query, and a pasted Spotify link opens directly. What you open from here is kept on this page.</p>
+        <p class="h">Search Spotify</p>
+        <p class="sub">Find songs, albums, artists, playlists, or podcasts — or paste a Spotify link.</p>
       </div>
     {/if}
     {#if playError}<p class="inline-error" role="alert">{playError}</p>{/if}

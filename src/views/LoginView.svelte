@@ -26,8 +26,7 @@
     <span class="tag">Spotifine</span>
     <h1 class="page-title">Sign in to start listening</h1>
     <p class="sub">
-      Authorisation opens in your browser. Nothing is stored here but the
-      session the core hands back.
+      Opens Spotify in your browser to sign in. Only your session is saved locally.
     </p>
   </div>
 
