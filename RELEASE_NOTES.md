@@ -1,2 +1,4 @@
-- Cut playback CPU and GPU usage by ~11–14× on high-refresh displays by stepping the seek bar per physical pixel instead of running a continuous 240 Hz compositor animation.
-- Lowered live Canvas video and rapid Canvas switching GPU overhead (-22% to -46% GPU CPU, 0 jank frames at 240 Hz).
+- Added optional **Spotify Soloist** playback engine in **Settings → Playback engine** for official **Lossless** audio (up to 24-bit/44.1 kHz FLAC) and accounts restricted from legacy `librespot` keys, with automatic download/updates and full Spotifine queue, shuffle, skip-track, and Resume queue control.
+- Adopted the Liquid Crystal frosted-glass UI with optimized haze and bevel rendering, adaptive artwork-derived active playlist and playing-track highlight colors, edge-to-edge bottom melt, and cleaner Settings/History/Queue copy.
+- Added a fast 4 ms anti-pop micro-fade with clean hardware buffer flushing on built-in pause and play.
+- Fixed playlist shuffle unskip, repeat-all lap rollover with excluded tracks, track-edit refresh, and Search top-result layout.
