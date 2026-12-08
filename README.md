@@ -42,6 +42,42 @@ Spotifine checks for updates once a day while running. When a new version is
 available, a download button appears next to Settings to install it and restart.
 You can also check manually in Settings.
 
+## Playback engines
+
+Spotifine can play music through two different engines, switchable anytime in
+**Settings → Playback engine**:
+
+- **Built-in (default):** Plays 320 kbps audio directly inside Spotifine (via
+  [librespot](https://github.com/librespot-org/librespot)). Works right away
+  with no extra setup, and because Spotifine decodes the audio itself, it
+  supports playback speed (0.5×–4×), cutting or looping parts of a song, and
+  Spotifine's own volume normalization toggle.
+- **Spotify Soloist:** Spotify's own official playback engine. It supports
+  **Lossless** audio (up to 24-bit/44.1 kHz FLAC), which the built-in engine
+  cannot do. It is also the fallback if Spotify blocks `librespot` playback on
+  your account (which happens on some newer or recently migrated accounts). If
+  you don't care about playback speed or song cuts/loops, Soloist is a good
+  choice just for lossless audio.
+
+Spotifine keeps control of your queue, shuffle, skipped playlist tracks,
+**Resume queue**, and **Play only this song** on both engines. Because Soloist
+handles decoding and output itself, playback speed and song cuts/loops only work
+on the built-in engine, and Soloist's audio quality (320 kbps vs Lossless) and
+volume normalization follow your official Spotify app's Spotify Connect
+settings. Soloist also reports plays to Spotify directly as an official Connect
+device; Spotifine turns off its own Spotify reporting while Soloist is active so
+plays aren't counted twice.
+
+To switch to **Spotify Soloist**:
+
+1. Open **Settings → Playback engine** and choose **Spotify Soloist**.
+2. Create a personal Soloist API key in the
+   [Spotify developer dashboard](https://developer.spotify.com/dashboard) and
+   paste it into Settings (stored in your OS credential store). Spotifine
+   downloads Soloist directly from Spotify and updates it when builds expire.
+3. Open the official Spotify app once and pick **Spotifine** in the device
+   picker to link your account. After that, Soloist remembers the session.
+
 ## Not affiliated with Spotify
 
 This is an unofficial client with no connection to Spotify AB. "Spotify" is
@@ -64,7 +100,8 @@ The interface is frosted glass lit by whatever is playing: a still haze taken
 from the song's Canvas or cover. It changes with the song and costs nothing
 while the song plays.
 
-Audio is 320 kbps and gapless. Media keys work when the app isn't focused, and
+Audio is gapless — 320 kbps on the built-in engine, or up to Lossless with
+Spotify Soloist. Media keys work when the app isn't focused, and
 it shows up in Windows Quick Settings and on the lock screen. Played songs are
 cached, so replaying them uses no network. When the system's audio output
 changes, playback follows it. It can launch at login, minimized if you want.
@@ -132,37 +169,12 @@ other device, and that device's own controls work with it. Other devices play
 Spotify's original audio, so playback speed and song edits only apply on this
 computer.
 
-### Spotify Soloist (optional lossless playback)
-
-If you want official lossless playback (up to 24-bit/44.1 kHz FLAC) — or if
-Spotify refuses legacy audio keys on your account — switch **Playback engine**
-in Settings from **Built-in** to **Spotify Soloist**:
-
-1. Create a personal Soloist API key in the
-   [Spotify developer dashboard](https://developer.spotify.com/dashboard)
-   and paste it into Spotifine's Settings. The key is stored in your OS
-   credential store.
-2. Spotifine downloads Spotify's official Soloist binary directly from
-   Spotify's CDN, manages it in the background, and updates it automatically
-   when builds expire.
-3. Open the official Spotify app once and pick **Spotifine** in the device
-   picker to pair your account.
-
-Spotifine's queue, shuffle, Resume queue, and Play only this song all keep
-working with Soloist. Because Spotify's engine handles audio decoding directly,
-playback speed, song cuts/loops, and volume normalization require the Built-in
-engine.
-
 ## Limitations
 
-Windows and macOS 14 or later only, and you need Spotify Premium. Spotify
-currently blocks legacy `librespot` audio keys on some accounts (mostly newer
-or recently migrated ones); switching **Playback engine** to **Spotify Soloist**
-in Settings uses Spotify's official playback daemon instead.
-
-The built-in engine plays 320 kbps Ogg Vorbis (no lossless). If you want
-lossless audio, switch to **Spotify Soloist** in Settings (trading away
-playback speed and song cuts/loops).
+Windows and macOS 14 or later only, and you need Spotify Premium. If Spotify
+blocks the built-in engine on your account — or if you want lossless audio —
+switch **Playback engine** to **Spotify Soloist** in Settings (see
+[Playback engines](#playback-engines)).
 
 ## Building
 
