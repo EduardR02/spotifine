@@ -411,7 +411,7 @@
         <div class="error-banner glass-card" role="alert">
           <span class="error-text">{bannerError}</span>
           {#if legacyKeyRefused}
-            <button class="pill accent" onclick={() => { dismissBanner(); navigate("settings"); }}>
+            <button class="pill accent" onclick={() => { dismissBanner(); navigate("settings", "playback-engine"); }}>
               Switch to Spotify Soloist
             </button>
           {/if}

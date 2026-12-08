@@ -636,6 +636,10 @@ const mock = {
         emit("soloist-status", clone(soloistStatus));
         return clone(soloistStatus);
       case "soloist_install_or_update":
+        soloistStatus.installed = true;
+        if (soloistStatus.enabled && soloistStatus.has_api_key) soloistStatus.state = "needs_pairing";
+        emit("soloist-status", clone(soloistStatus));
+        return { status: clone(soloistStatus), updated: false, message: "Already on the latest version." };
       case "soloist_reset_session":
         soloistStatus.installed = true;
         if (soloistStatus.enabled && soloistStatus.has_api_key) soloistStatus.state = "needs_pairing";

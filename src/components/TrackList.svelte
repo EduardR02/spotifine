@@ -29,6 +29,7 @@
   import { createRowWindow, collectIndices } from "../lib/virtual.svelte.js";
   import { scrollbar } from "../lib/scrollbar.js";
   import { vuMeter } from "../lib/vu-meter.js";
+  import { coverTone } from "../lib/covertone.svelte.js";
   import { pressTrack, justDragged, registerReorderZone, trackDrag } from "../lib/dnd.svelte.js";
   import { occurrenceKeys, occurrences } from "../lib/occurrence-keys.js";
 
@@ -520,6 +521,7 @@
 {#snippet trackRows(items, start, indices = null)}
   {#each items as track, k (rowKeys[indices ? indices[k] : start + k])}
     {@const i = indices ? indices[k] : start + k}
+    {@const rowTone = i === currentRow ? coverTone(track.cover_url, track.album_id || track.uri) : null}
     <div
       class="tl-row"
       class:current={i === currentRow}
@@ -528,6 +530,7 @@
       class:drag-source={rowIsSource(i)}
       data-i={i}
       data-row-key={rowKeys[i]}
+      style:--mark={rowTone?.mark ?? null}
       style:transform={rowDragTransform(i)}
       style:position={indices ? "absolute" : null}
       style:top={indices ? `${i * ROW_H}px` : null}

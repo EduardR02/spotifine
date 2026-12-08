@@ -291,7 +291,14 @@
 <section class="view page history-page" class:dense style:--hi-cols={cols}>
   <header class="page-head history-head">
     <h1 class="page-title">Listening history</h1>
-    <p class="sub">Every song you actually listened to, kept only on this computer.</p>
+    <p class="sub">
+      Only kept locally.
+      {#if !showSummary && !error}
+        <span class="hi-sub-count" aria-live="polite">
+          · {#if !loaded}Loading…{:else if filtering}{countFormatter.format(total)} of {countFormatter.format(recorded)} {recorded === 1 ? "play" : "plays"}{:else}{countFormatter.format(recorded)} {recorded === 1 ? "play" : "plays"}{/if}
+        </span>
+      {/if}
+    </p>
   </header>
 
   <div class="history-block-sentinel" bind:this={blockSentinel} aria-hidden="true"></div>
@@ -300,11 +307,11 @@
       {#if showSummary}
         <p class="detail-meta history-summary" aria-live="polite">
           {#if error}History unavailable
-          {:else if !loaded}Reading the archive…
+          {:else if !loaded}Loading…
           {:else if filtering}
             <span class="num">{countFormatter.format(total)}</span> of <span class="num">{countFormatter.format(recorded)}</span> {recorded === 1 ? "play" : "plays"}
           {:else}
-            <span class="num">{countFormatter.format(recorded)}</span> {recorded === 1 ? "play" : "plays"} recorded
+            <span class="num">{countFormatter.format(recorded)}</span> {recorded === 1 ? "play" : "plays"}
           {/if}
         </p>
       {/if}

@@ -1,6 +1,7 @@
 <script>
   import { navigate, libraryKind, isWritablePlaylist } from "../lib/state.svelte.js";
   import { railDrag, trackDrag } from "../lib/dnd.svelte.js";
+  import { coverTone } from "../lib/covertone.svelte.js";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
   /* `parent` is the folder the row sits in (null at the top level): a row
@@ -9,6 +10,7 @@
   let { playlist, active = false, playing = false, pinned = false, depth = 0, parent = null, onmenu, onpress = null, observeCover } = $props();
   const writable = $derived(isWritablePlaylist(playlist));
   const needsCover = $derived(!playlist.cover_url && !playlist.cover_urls?.length);
+  const activeTone = $derived(active ? coverTone(playlist.cover_url || playlist.cover_urls, playlist.id) : null);
 </script>
 
 <button class="lib-row" class:active class:playing
@@ -17,6 +19,8 @@
   data-pid={writable ? playlist.id : undefined} data-parent={parent ?? ""}
   use:observeCover={needsCover ? playlist.id : null}
   style:padding-left={`${8 + depth * 16}px`}
+  style:--mark={activeTone?.mark ?? null}
+  style:--plate-wash={activeTone ? `color-mix(in srgb, ${activeTone.mark} 15%, transparent)` : null}
   aria-haspopup="menu"
   onclick={() => navigate(libraryKind(playlist), playlist.id)}
   onpointerdown={(event) => onpress?.(event, playlist)}

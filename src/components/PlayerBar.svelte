@@ -20,6 +20,7 @@
     session,
   } from "../lib/state.svelte.js";
   import { personalConnected, setLiked } from "../lib/personal.svelte.js";
+  import { soloist } from "../lib/soloist.svelte.js";
   import Icon from "./Icon.svelte";
   import Cover from "./Cover.svelte";
   import ArtistLinks from "./ArtistLinks.svelte";
@@ -372,6 +373,9 @@
             {/if}
           </span>
           <ArtistLinks class="p-artists" track={current} />
+          {#if soloistActive && soloist.status?.logged_in && !isEpisode}
+            <span class="p-lossless" title="Playing via Spotify Soloist">Lossless</span>
+          {/if}
         </span>
         {/if}
         {#if controls.library}
@@ -476,18 +480,13 @@
     </div>
 
     <div class="p-right">
-      {#if controls.speed}
+      {#if controls.speed && dspOutput}
         <button
           class="p-speed"
           class:on={speedPercent !== 100}
           bind:this={speedButton}
           use:speedWheel
-          disabled={!dspOutput}
-          title={dspOutput
-            ? "Playback speed — scroll to adjust, double-click to reset"
-            : soloistActive
-              ? "Spotify Soloist plays lossless audio at normal speed — switch to Built-in in Settings for speed control"
-              : "Spotify devices play original audio at normal speed"}
+          title="Playback speed — scroll to adjust, double-click to reset"
           aria-label="Playback speed"
           aria-expanded={speedOpen}
           onclick={toggleSpeedMenu}
@@ -605,6 +604,12 @@
   .speed-error { margin: var(--s2) 0; color: var(--love); font-size: var(--t-11); line-height: 1.4; }
   .p-title-line { display: flex; align-items: baseline; gap: var(--s2); min-width: 0; }
   .p-title-line .p-title { min-width: 0; flex: 1; }
+  .p-lossless {
+    display: block; margin-top: 1px; color: var(--rose);
+    font-family: var(--font-small); font-size: 10px; font-weight: var(--w-semi);
+    letter-spacing: 0.04em; line-height: 1.2;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
   .p-edit-indicator {
     display: inline-flex; align-items: center; gap: 4px; flex: none; padding: 2px 5px;
     border: 1px solid color-mix(in srgb, var(--gold) 34%, transparent); border-radius: var(--rf);

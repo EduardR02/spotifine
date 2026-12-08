@@ -6,6 +6,7 @@ import { api, appSettings, playback } from "./state.svelte.js";
 export const soloist = $state({ status: null, loading: false, error: "" });
 
 let listening = null;
+let initialized = false;
 let pending = null;
 
 function applyStatus(status) {
@@ -44,7 +45,8 @@ export function watchSoloist() {
       applyStatus(payload);
     });
   }
-  if (!soloist.status && !pending) {
+  if (!initialized) {
+    initialized = true;
     refreshSoloist().catch(() => {});
   }
 }
@@ -77,9 +79,10 @@ export async function clearSoloistApiKey() {
 }
 
 export async function installOrUpdateSoloist() {
-  const status = await invoke("soloist_install_or_update");
-  applyStatus(status);
-  return status;
+  const outcome = await invoke("soloist_install_or_update");
+  if (outcome?.status) applyStatus(outcome.status);
+  else if (outcome) applyStatus(outcome);
+  return outcome;
 }
 
 export async function resetSoloistSession() {

@@ -26,6 +26,7 @@ function palette(hue, chroma) {
     wash: hex(0.35 + lift, cw, h),
     washDeep: hex(0.26 + lift, cw * 0.82, h),
     glow: hex(0.6, Math.min(0.14, c * 1.25), h),
+    mark: hex(0.79, Math.min(0.145, Math.max(0.065, c * 1.35)), h),
     tileA: hex(0.68, Math.min(0.14, c * 1.3), h),
     tileB: hex(0.32, Math.min(0.1, c * 0.9), h),
   };
