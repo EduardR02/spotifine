@@ -38,6 +38,7 @@
   import { panel, setPanelWidth, nowPlayingShown } from "./lib/panel.svelte.js";
   import { startPanelDrag } from "./lib/panel-drag.js";
   import { spaceControlsPlayback } from "./lib/playback-shortcuts.js";
+  import { installKeyboardNav } from "./lib/keyboard-nav.js";
   import { devicesEnabled, watchPersonal } from "./lib/personal.svelte.js";
   import { watchSoloist, requestBannerSoloistSwitch } from "./lib/soloist.svelte.js";
   import { setMeterActivity } from "./lib/vu-meter.js";
@@ -314,6 +315,7 @@
   });
 
   // Shared focus + visibility signals for meters, playhead, and remote devices.
+  $effect(() => installKeyboardNav());
   $effect(() => {
     ui.windowFocused = document.hasFocus();
     const on = () => (ui.windowFocused = true);

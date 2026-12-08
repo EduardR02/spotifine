@@ -466,6 +466,7 @@
     transition: background-color var(--d1) var(--ease);
   }
   .hi-main:hover { background: var(--pool), var(--pool-rest); }
+  :global(:root[data-kbd-nav]) .hi-main:focus-visible { box-shadow: var(--focus-ring-inset); }
   .hi-row.opens-day::before { content: ""; position: absolute; inset: 0 0 auto; height: 1px; background: var(--rule-accent); }
   .hi-row.opens-day .hi-main { border-radius: 0 0 var(--r2) var(--r2); }
   .hi-row.opens-day.heads-list::before { content: none; }
@@ -476,7 +477,7 @@
   .hi-row.opens-day .hi-when { align-content: end; padding-bottom: 6px; }
   .hi-art { position: relative; display: block; flex: none; width: 36px; height: 36px; }
   .hi-go { position: absolute; inset: 0; z-index: 1; display: grid; place-items: center; border-radius: var(--r1); background: color-mix(in srgb, var(--bg-0) 55%, transparent); color: var(--fg); opacity: 0; transition: opacity var(--d1) var(--ease); }
-  .hi-main:hover .hi-go, .hi-main:focus-visible .hi-go { opacity: 1; }
+  .hi-main:hover .hi-go, :global(:root[data-kbd-nav]) .hi-main:focus-visible .hi-go { opacity: 1; }
   .hi-copy { display: grid; gap: 3px; min-width: 0; }
   .hi-copy strong, .hi-copy > span, .hi-source { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hi-copy strong { font-size: var(--t-13); font-weight: var(--w-med); color: var(--fg); transition: color var(--d1) var(--ease); }

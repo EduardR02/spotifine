@@ -614,7 +614,7 @@
     display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; border-radius: var(--rf);
     color: var(--bg-0); background: var(--rose-ink); transition: background var(--d1) var(--ease), box-shadow var(--d1) var(--ease);
   }
-  .p-saved:hover .p-saved-mark, .p-saved:focus-within .p-saved-mark {
+  .p-saved:hover .p-saved-mark, :global(:root[data-kbd-nav]) .p-saved:focus-within .p-saved-mark {
     background: color-mix(in srgb, var(--rose-ink) 82%, #ffffff);
     box-shadow: 0 0 0 3px color-mix(in srgb, var(--rose-ink) 22%, transparent);
   }
@@ -635,9 +635,9 @@
     transition: color var(--d1) var(--ease), background-color var(--d1) var(--ease);
   }
   .p-saved-row:hover:not(:disabled) { background: var(--pool), var(--pool-rest); color: var(--fg); }
-  .p-heart { display: grid; place-items: center; flex: none; width: 32px; height: 32px; --gh-top: rgb(255 255 255 / 0.82); --gh-foot: rgb(255 255 255 / 0.34); }
+  .p-heart { display: grid; place-items: center; flex: none; width: 32px; height: 32px; border-radius: var(--rf); --gh-top: rgb(255 255 255 / 0.82); --gh-foot: rgb(255 255 255 / 0.34); }
   .p-heart.inert { cursor: default; }
-  button.p-heart:hover:not(:disabled), button.p-heart:focus-visible { --gh-top: color-mix(in srgb, var(--rose-ink) 55%, #ffffff); --gh-foot: color-mix(in srgb, var(--rose-ink) 70%, transparent); }
+  button.p-heart:hover:not(:disabled), :global(:root[data-kbd-nav]) button.p-heart:focus-visible { --gh-top: color-mix(in srgb, var(--rose-ink) 55%, #ffffff); --gh-foot: color-mix(in srgb, var(--rose-ink) 70%, transparent); }
   button.p-heart:active:not(:disabled) .glass-heart { transform: scale(0.92); }
   button.p-heart:disabled { opacity: 0.5; }
   .glass-heart { display: block; overflow: visible; transition: transform var(--d1) var(--ease); }
@@ -656,6 +656,6 @@
   .speed-value { font-size: var(--t-15); font-variant-numeric: tabular-nums; }
   .speed-presets { display: flex; gap: 2px; margin: var(--s2) calc(var(--s2) * -1) 0; }
   .speed-preset { flex: 1; height: 36px; border-radius: var(--r2); color: var(--fg-1); font-size: var(--t-12); font-variant-numeric: tabular-nums; transition: background-color var(--d1) var(--ease), color var(--d1) var(--ease); }
-  .speed-preset:hover, .speed-preset:focus-visible { background: rgba(255, 255, 255, 0.08); color: var(--fg); outline: none; }
+  .speed-preset:hover, :global(:root[data-kbd-nav]) .speed-preset:focus-visible { background: rgba(255, 255, 255, 0.08); color: var(--fg); box-shadow: none; }
   .speed-preset.on { color: var(--accent); }
 </style>

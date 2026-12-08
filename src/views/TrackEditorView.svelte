@@ -727,7 +727,7 @@
   transition: border-color var(--d1) var(--ease), opacity var(--d1) var(--ease);
 }
 .enable-row:hover:not(:has(.enable-check:disabled)) { border-color: color-mix(in srgb, var(--fg) 18%, var(--line-2)); }
-.enable-row:focus-within { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+:global(:root[data-kbd-nav]) .enable-row:focus-within { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
 .enable-row:has(.enable-check:disabled) { opacity: .55; }
 .enable-row span { display: grid; gap: 2px; }
 .enable-row strong { font-weight: var(--w-semi); }

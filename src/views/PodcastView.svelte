@@ -392,17 +392,17 @@
   .sort-mark { color: var(--accent); }
   .episode-results { margin: 0 0 var(--s3); font-family: var(--font-small); font-size: var(--t-11); color: var(--fg-3); }
   .ep-row { position: absolute; left: 0; right: 0; height: var(--row); display: grid; grid-template-columns: 60px minmax(0, 1fr) auto; align-items: center; gap: var(--s4); padding: 0 var(--s3); border-radius: var(--r2); transition: background-color var(--d1) var(--ease); }
-  .ep-row:focus-within { background: var(--hover); }
+  :global(:root[data-kbd-nav]) .ep-row:focus-within { background: var(--hover); }
   .ep-row:hover { background: var(--pool), var(--pool-rest); }
   .ep-row.current { background: var(--row-lit); }
-  .ep-row.current:focus-within { background: var(--row-lit), var(--hover); }
+  :global(:root[data-kbd-nav]) .ep-row.current:focus-within { background: var(--row-lit), var(--hover); }
   .ep-row.current:hover { background: var(--pool), var(--row-lit), var(--pool-rest); }
   .ep-row.current .ep-title { color: var(--accent); }
   .ep-art { position: relative; width: 60px; height: 60px; border-radius: var(--r1); }
   .ep-art :global(.art) { transition: filter var(--d1) var(--ease); }
-  .ep-row:is(:hover, :focus-within, .current) .ep-art :global(.art) { filter: brightness(0.62); }
+  .ep-row:is(:hover, .current) .ep-art :global(.art), :global(:root[data-kbd-nav]) .ep-row:focus-within .ep-art :global(.art) { filter: brightness(0.62); }
   .ep-play { position: absolute; inset: 0; display: grid; place-items: center; border-radius: inherit; opacity: 0; transition: opacity var(--d1) var(--ease); }
-  .ep-row:hover .ep-play, .ep-play:focus-visible, .ep-row.current .ep-play { opacity: 1; }
+  .ep-row:hover .ep-play, :global(:root[data-kbd-nav]) .ep-play:focus-visible, .ep-row.current .ep-play { opacity: 1; }
   .ep-play-disc { display: grid; place-items: center; width: 30px; height: 30px; border-radius: var(--rf); background: var(--accent) var(--bead); color: var(--accent-ink); box-shadow: var(--bead-edge), 0 6px 14px -4px rgba(0, 0, 0, 0.7); transition: background-color var(--d1) var(--ease), transform var(--d1) var(--ease); }
   .ep-play:hover .ep-play-disc { background-color: var(--accent-hi); }
   .ep-play:active .ep-play-disc { transform: scale(0.93); }
@@ -415,7 +415,7 @@
   .ep-desc { margin-top: 2px; color: var(--fg-3); font-size: var(--t-12); line-height: 1.5; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
   .ep-row:hover .ep-desc { color: var(--fg-2); }
   .ep-actions { display: flex; align-items: center; gap: 2px; opacity: 0; transition: opacity var(--d1) var(--ease); }
-  .ep-row:hover .ep-actions, .ep-row:focus-within .ep-actions, .ep-actions:has([aria-expanded="true"]) { opacity: 1; }
+  .ep-row:hover .ep-actions, :global(:root[data-kbd-nav]) .ep-row:focus-within .ep-actions, .ep-actions:has([aria-expanded="true"]) { opacity: 1; }
   .ep-row.unavailable :is(.ep-art, .ep-title, .ep-desc) { opacity: 0.5; }
   .episode-about { max-width: 68ch; }
   .about p { margin: 0 0 var(--s4); color: var(--fg-1); font-size: var(--t-13); line-height: 1.7; white-space: pre-line; overflow-wrap: anywhere; user-select: text; }

@@ -243,7 +243,6 @@
   .release-art { position: relative; width: 148px; height: 148px; border-radius: var(--r3); }
   .release-sk-art { display: block; width: 148px; height: 148px; border-radius: var(--r3); }
   .release-open { position: absolute; inset: 0; z-index: 1; border-radius: var(--r3); background: none; }
-  .release-open:focus-visible { outline-offset: 3px; }
   .release-play {
     position: absolute; right: var(--s2); bottom: var(--s2); z-index: 2;
     width: 34px; height: 34px; border-radius: var(--rf);
@@ -253,7 +252,7 @@
     opacity: 0; transform: translateY(4px);
     transition: opacity var(--d1) var(--ease), transform var(--d2) var(--ease), background-color var(--d1) var(--ease);
   }
-  .release-art:hover .release-play, .release-play:focus-visible { opacity: 1; transform: none; }
+  .release-art:hover .release-play, :global(:root[data-kbd-nav]) .release-play:focus-visible, :global(:root[data-kbd-nav]) .release-open:focus-visible ~ .release-play { opacity: 1; transform: none; }
   .release-play:hover { background-color: var(--accent-hi); }
   .release-body h3 { margin: 0; }
   .release-name {

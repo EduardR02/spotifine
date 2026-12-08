@@ -76,7 +76,7 @@
   /* Keep display: grid scoped to [open] so closed <dialog> stays hidden. */
   .lightbox[open] { display: grid; }
   .lightbox::backdrop { background: color-mix(in srgb, var(--bg-0) 92%, transparent); }
-  .lightbox:focus-visible { outline: none; }
+  .lightbox:focus-visible, :global(:root[data-kbd-nav]) .lightbox:focus-visible { outline: none; box-shadow: none; }
   .shot { display: flex; flex-direction: column; align-items: center; gap: var(--s3); margin: 0; }
   .shot img {
     width: auto; height: auto; max-width: min(1600px, 84vw); max-height: 82vh; border-radius: var(--r3);

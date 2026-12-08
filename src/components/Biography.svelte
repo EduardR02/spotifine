@@ -83,12 +83,12 @@
   .bio-p + .bio-p { margin-top: var(--s3); }
   .bio-body :global(strong) { font-weight: var(--w-med); color: var(--fg); }
   .bio-link {
-    color: var(--fg); cursor: pointer; text-decoration: underline;
+    border-radius: var(--r1); color: var(--fg); cursor: pointer; text-decoration: underline;
     text-decoration-color: color-mix(in srgb, var(--foam) 42%, transparent);
     text-decoration-thickness: 1px; text-underline-offset: 2px;
     transition: color var(--d1) var(--ease), text-decoration-color var(--d1) var(--ease);
   }
-  .bio-link:hover, .bio-link:focus-visible { color: var(--accent); text-decoration-color: var(--accent); }
+  .bio-link:hover, :global(:root[data-kbd-nav]) .bio-link:focus-visible { color: var(--accent); text-decoration-color: var(--accent); }
   .bio-toggle { display: inline-block; margin-top: var(--s2); color: var(--fg-2); font-size: var(--t-12); transition: color var(--d1) var(--ease); }
   .bio-toggle:hover { color: var(--accent); }
 </style>
