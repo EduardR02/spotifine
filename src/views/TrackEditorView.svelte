@@ -1,6 +1,6 @@
 <script>
   import { untrack } from "svelte";
-  import { api, route, playback, positionMs as projectedPlaybackPositionMs, getTrackEditorTrack, goBack, setNavigationGuard, allocatePreviewLeaseId } from "../lib/state.svelte.js";
+  import { api, appSettings, settingsState, route, playback, positionMs as projectedPlaybackPositionMs, getTrackEditorTrack, goBack, setNavigationGuard, allocatePreviewLeaseId } from "../lib/state.svelte.js";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
   import TrackEditWaveform from "../components/TrackEditWaveform.svelte";
@@ -21,6 +21,12 @@
   const track = $derived(getTrackEditorTrack(route.id, playlistId));
   const duration = $derived(Math.max(1, Math.round(Number(track?.duration_ms) || 1)));
   const ready = $derived(!!track && !loading && !loadError);
+  const previewUnavailable = $derived(
+    !settingsState.loaded ? "Checking the playback engine…"
+      : playback.output_device_id ? "Choose This computer to preview edits."
+      : appSettings.playback_backend === "soloist" ? "Switch to the Built-in engine in Settings to preview edits."
+      : "",
+  );
 
   let loading = $state(true), saving = $state(false), loadError = $state(""), actionError = $state("");
   let cuts = $state([]), loopRange = $state(null), selected = $state(null);
@@ -233,13 +239,13 @@
   );
   const previewQueueMatches = $derived(previewQueueEditMatches && (!preview.queueId || queueIdentity === preview.queueId));
   const previewQueueActive = $derived(
-    previewQueueMatches && !preview.busy && (preview.state === "playing" || preview.state === "paused" || preview.state === "stale"),
+    !previewUnavailable && previewQueueMatches && !preview.busy && (preview.state === "playing" || preview.state === "paused" || preview.state === "stale"),
   );
   const previewIsCurrent = $derived(
-    previewQueueMatches && draftSignature === preview.signature && (preview.state === "playing" || preview.state === "paused"),
+    !previewUnavailable && previewQueueMatches && draftSignature === preview.signature && (preview.state === "playing" || preview.state === "paused"),
   );
   const previewNeedsUpdate = $derived(!!preview.signature && draftSignature !== preview.signature);
-  const previewActionLabel = $derived(preview.busy ? "Preparing preview…" : previewNeedsUpdate ? "Update preview" : "Preview draft");
+  const previewActionLabel = $derived(!previewUnavailable && preview.busy ? "Preparing preview…" : previewNeedsUpdate ? "Update preview" : "Preview draft");
 
   const PREVIEW_COPY = {
     playing: ["Playing", "You are hearing the edited version."],
@@ -249,6 +255,7 @@
     idle: ["Ready", "Play the preview to hear your edit."],
   };
   const previewStatus = $derived.by(() => {
+    if (previewUnavailable) return { label: "Preview unavailable", copy: previewUnavailable, active: false };
     if (preview.busy) return { label: "Preparing…", copy: "Applying your cuts and loop.", active: false };
     const [label, copy] = PREVIEW_COPY[preview.state] ?? PREVIEW_COPY.idle;
     return { label, copy, active: (preview.state === "playing" || preview.state === "paused") && previewIsCurrent };
@@ -272,7 +279,8 @@
   }
 
   function maybeRestorePreview(context) {
-    if (!context || context.restoreRequested || !context.attempted) return;
+    // A failed Built-in preview can still own the lease, but other outputs cannot restore it.
+    if (!context?.attempted || context.restoreRequested || previewUnavailable) return;
     context.restoreRequested = true;
     try {
       Promise.resolve(api.restorePreview(context.previewLeaseId)).catch((r) => reportPreviewRestoreError(context, r));
@@ -285,10 +293,10 @@
     if (!context || context.tornDown) return;
     context.tornDown = true;
     resetPreviewLifecycle();
-    const record = context.invocation;
-    if (record && !record.settled) {
+    if (context.invocation) {
       // Wait for an in-flight compile before restoring so cleanup never races it.
-      record.promise.finally(() => maybeRestorePreview(context));
+      const restore = () => maybeRestorePreview(context);
+      context.invocation.then(restore, restore);
     } else {
       maybeRestorePreview(context);
     }
@@ -315,7 +323,7 @@
   }
 
   async function playPreview() {
-    if (!ready || !track || preview.busy || preview.awaiting || validation.firstError || !previewContext) return;
+    if (!ready || !track || previewUnavailable || preview.busy || preview.awaiting || validation.firstError || !previewContext) return;
     const context = previewContext;
     const nextCuts = canonicalCuts(cuts), nextLoop = canonicalLoop(loopRange);
     const signature = editSnapshot(nextCuts, nextLoop);
@@ -334,14 +342,8 @@
     context.attempted = true;
     let invocation;
     try {
-      invocation = Promise.resolve(api.previewTrackEdit(track, nextCuts, nextLoop, position, context.previewLeaseId));
-    } catch (reason) {
-      invocation = Promise.reject(reason);
-    }
-    const record = { promise: invocation, settled: false };
-    context.invocation = record;
-    invocation.finally(() => { record.settled = true; });
-    try {
+      invocation = api.previewTrackEdit(track, nextCuts, nextLoop, position, context.previewLeaseId);
+      context.invocation = invocation;
       await invocation;
       if (!previewRequestActive(request)) return;
       const targetQueue = editorTrackCurrent && queueEditSignature === request.signature;
@@ -362,7 +364,7 @@
       preview.state = request.recoveryState && previewQueueMatches ? "stale" : "error";
       actionError = String(reason || "Could not preview this edit.");
     } finally {
-      if (context.invocation === record) context.invocation = null;
+      if (context.invocation === invocation) context.invocation = null;
     }
   }
 
@@ -529,7 +531,7 @@
       </div>
       <div class="preview-strip">
         <div class="preview-actions">
-          <button class="preview-button" disabled={!ready || preview.busy || !!validation.firstError} onclick={playPreview} title={previewActionLabel}>
+          <button class="preview-button" disabled={!ready || !!previewUnavailable || preview.busy || !!validation.firstError} onclick={playPreview} title={previewActionLabel}>
             <Icon name="play" size={14} />
             {previewActionLabel}
           </button>
@@ -540,9 +542,9 @@
             </button>
           {/if}
         </div>
-        <div class="preview-copy">
+        <div class="preview-copy" class:unavailable={!!previewUnavailable}>
           <strong>{previewStatus.label}</strong>
-          <span class="tnum">{previewStatus.copy} · cursor {formatExactTime(cursorMs)}</span>
+          <span class="tnum">{previewStatus.copy}{#if !previewUnavailable} · cursor {formatExactTime(cursorMs)}{/if}</span>
         </div>
         <span class="preview-status" class:active={previewStatus.active} class:stale={preview.state === "stale"} aria-hidden="true"></span>
       </div>
@@ -664,6 +666,7 @@
 .preview-copy { display: grid; min-width: 0; gap: 2px; color: var(--fg-2); font-size: var(--t-11); }
 .preview-copy strong { color: var(--fg-1); font-size: var(--t-12); }
 .preview-copy span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.preview-copy.unavailable span { white-space: normal; }
 .preview-status {
   display: inline-flex; align-items: center; gap: 6px; margin-left: auto; padding: 3px 9px;
   border: 1px solid var(--line); border-radius: var(--rf); color: var(--fg-3);

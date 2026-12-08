@@ -5,10 +5,9 @@ import { api } from "./state.svelte.js";
 /** Reactive Spotify Soloist status mirrored from the native SoloistManager. */
 export const soloist = $state({ status: null, loading: false, error: "" });
 
-let initialized = false;
 let pending = null;
 let statusSeq = 0;
-let bannerAutoSwitchPending = false;
+let bannerAutoSwitchPending = $state(false);
 
 export function requestBannerSoloistSwitch() {
   bannerAutoSwitchPending = true;
@@ -53,23 +52,23 @@ export function refreshSoloist() {
 export function watchSoloist() {
   let alive = true;
   let unlisten = null;
+  const pull = () => { if (alive) refreshSoloist().catch(() => {}); };
   listen("soloist-status", ({ payload }) => {
+    if (!alive) return;
     statusSeq += 1;
     pending = null;
     soloist.loading = false;
     applyStatus(payload);
   }).then((fn) => {
-    if (alive) unlisten = fn;
-    else fn();
-  }).catch(() => {});
-  if (!initialized) {
-    initialized = true;
-    refreshSoloist().catch(() => {});
-  }
+    if (!alive) return fn();
+    unlisten = fn;
+    pull();
+  }, pull).catch(() => {});
   return () => {
     alive = false;
-    unlisten?.();
-    unlisten = null;
+    pending = null;
+    soloist.loading = false;
+    unlisten?.().catch(() => {});
   };
 }
 

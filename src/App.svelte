@@ -140,10 +140,15 @@
   });
 
   function keepPanelWidth(width) {
+    const before = shownWidth;
     setPanelWidth(width);
     relayoutPanel();
+    finishPanelWidth(before);
+  }
+
+  function finishPanelWidth(before = shownWidth) {
     dragWidth = null;
-    shiftHaze(window.innerWidth - box.width);
+    if (box.width !== before) shiftHaze(window.innerWidth - box.width);
     shiftHaze(null);
   }
 
@@ -165,8 +170,7 @@
       onEnd(commit) {
         cancelPanelDrag = null;
         if (commit && dragWidth != null && dragWidth !== from) keepPanelWidth(dragWidth);
-        dragWidth = null;
-        shiftHaze(null, !commit);
+        else finishPanelWidth();
         panel.resizing = false;
       },
     });
@@ -411,7 +415,13 @@
         <div class="error-banner glass-card" role="alert">
           <span class="error-text">{bannerError}</span>
           {#if legacyKeyRefused}
-            <button class="pill accent" onclick={() => { dismissBanner(); requestBannerSoloistSwitch(); navigate("settings", "playback-engine"); }}>
+            <button class="pill accent" onclick={() => {
+              navigate("settings", "playback-engine");
+              if (route.name === "settings" && route.id === "playback-engine") {
+                dismissBanner();
+                requestBannerSoloistSwitch();
+              }
+            }}>
               Switch to Spotify Soloist
             </button>
           {/if}

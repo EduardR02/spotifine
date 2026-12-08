@@ -13,7 +13,9 @@ mod soloist;
 mod tray;
 mod types;
 
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use tauri::Manager;
@@ -132,21 +134,51 @@ fn report_window_state(window: tauri::WebviewWindow) {
     }
 }
 
-pub(crate) fn shutdown_for_exit(app: &tauri::AppHandle) {
-    if let (Some(router), Some(host)) = (
-        app.try_state::<Arc<playback_router::PlaybackRouter>>(),
-        app.try_state::<Arc<EngineHost>>(),
-    ) {
-        if let Some((index, position_ms)) = router.soloist_exit_cursor() {
-            let _ = tauri::async_runtime::block_on(async {
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_millis(300),
-                    host.set_queue_cursor(index, position_ms, true),
-                )
-                .await;
-            });
+fn release_runtime_worker<T>(wait: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::try_current().is_ok_and(|handle| handle.runtime_flavor() == RuntimeFlavor::MultiThread) {
+        tokio::task::block_in_place(wait)
+    } else {
+        wait()
+    }
+}
+
+fn wait_for_exit_checkpoint(
+    checkpoint: impl Future<Output = Result<(), String>> + Send + 'static,
+) -> Result<(), String> {
+    let (done, result) = std::sync::mpsc::channel();
+    // The Windows updater invokes its exit callback on a Tokio worker.
+    // Schedule the checkpoint without entering that runtime recursively.
+    let task = tauri::async_runtime::spawn(async move {
+        let _ = done.send(checkpoint.await);
+    });
+    match release_runtime_worker(|| result.recv_timeout(Duration::from_millis(300))) {
+        Ok(result) => result,
+        Err(error) => {
+            task.abort();
+            Err(error.to_string())
         }
     }
+}
+
+fn checkpoint_soloist_cursor(app: &tauri::AppHandle) {
+    let Some((index, position_ms)) = app
+        .try_state::<Arc<playback_router::PlaybackRouter>>()
+        .and_then(|router| router.soloist_exit_cursor())
+    else { return; };
+    let Some(host) = app.try_state::<Arc<EngineHost>>() else { return; };
+    let host = Arc::clone(host.inner());
+    if let Err(error) = wait_for_exit_checkpoint(async move {
+        host.set_queue_cursor(index, position_ms, true).await?;
+        host.drain_events().await;
+        Ok(())
+    }) {
+        log::warn(&format!("could not checkpoint the Spotify Soloist cursor: {error}"));
+    }
+}
+
+pub(crate) fn shutdown_for_exit(app: &tauri::AppHandle) {
+    checkpoint_soloist_cursor(app);
     if let Some(soloist) = app.try_state::<Arc<soloist::SoloistManager>>() {
         soloist.shutdown_sync();
     }
@@ -417,17 +449,7 @@ pub fn run() {
                 }
             });
 
-            let soloist_backend = !presentation::active()
-                && startup_settings.playback_backend == "soloist"
-                && soloist::platform_build().is_some();
-            if soloist_backend {
-                let start_soloist = soloist.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(error) = start_soloist.set_enabled(true).await {
-                        log::warn(&format!("could not start Spotify Soloist on launch: {error}"));
-                    }
-                });
-            }
+            let soloist_backend = startup_settings.playback_backend == "soloist";
 
             let router = playback_router::PlaybackRouter::new(
                 host.clone(),
@@ -438,7 +460,10 @@ pub fn run() {
             );
             app.manage(router.clone());
             let output_app = app.handle().clone();
-            tauri::async_runtime::spawn(async move { router.watch(output_app).await });
+            tauri::async_runtime::spawn(async move {
+                router.initialize_soloist_backend().await;
+                router.watch(output_app).await;
+            });
 
             // Souvlaki needs the native window handle on Windows. On macOS it
             // attaches to the app's event loop without one.
@@ -476,4 +501,13 @@ pub fn run() {
                 shutdown_for_exit(app_handle);
             }
         });
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn updater_exit_checkpoint_works_from_a_runtime_worker() {
+    let result = tauri::async_runtime::spawn(async {
+        wait_for_exit_checkpoint(async { Err("could not save cursor".into()) })
+    }).await.unwrap();
+    assert_eq!(result.unwrap_err(), "could not save cursor");
 }

@@ -848,6 +848,8 @@ pub struct PlaylistMembership {
 pub struct QueueMetadata {
     pub excluded_track_ids: Vec<String>,
     pub upcoming: Vec<usize>,
+    /// An exhausted shuffled repeat-all queue can replay its sole eligible row.
+    pub repeat_current_on_eof: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

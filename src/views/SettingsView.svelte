@@ -58,16 +58,22 @@
   $effect(() => () => clearTimeout(soloistUpdateTimer));
 
   $effect(() => {
-    if (route.name !== "settings" || route.id !== "playback-engine" || !settingsState.loaded) return;
-    untrack(() => {
-      if (consumeBannerSoloistSwitch() && currentBackend !== "soloist" && !presentation.name && soloist.status?.supported === true) {
-        switchBackend("soloist");
-      }
-      tick().then(() => {
-        playbackEngineSection?.scrollIntoView({ behavior: "smooth", block: "center" });
-        soloistKeyInput?.focus();
-      });
+    if (route.name !== "settings" || route.id !== "playback-engine") return;
+    tick().then(() => {
+      playbackEngineSection?.scrollIntoView({ behavior: "smooth", block: "center" });
+      soloistKeyInput?.focus();
     });
+    return () => { consumeBannerSoloistSwitch(); };
+  });
+
+  $effect(() => {
+    if (route.name !== "settings" || route.id !== "playback-engine" || !settingsState.loaded) return;
+    const supported = soloist.status?.supported;
+    if (appSettings.playback_backend === "soloist" || presentation.name || supported === false) {
+      consumeBannerSoloistSwitch();
+    } else if (supported === true && !backendSwitching && !soloistBusy && consumeBannerSoloistSwitch()) {
+      untrack(() => switchBackend("soloist"));
+    }
   });
 
   $effect(() => {

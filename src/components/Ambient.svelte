@@ -1,8 +1,8 @@
 <script>
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { playback, session, ui, coverUrl as imageUrl } from "../lib/state.svelte.js";
   import { coverTone, warmCoverTone } from "../lib/covertone.svelte.js";
-  import { haze, publishLight, publishHazeBackdrop, frost, watchFrost, watchShift, transparency } from "../lib/ambient.svelte.js";
+  import { haze, publishLight, publishHazeBackdrop, frost, watchFrost, refreshFrost, watchShift, transparency } from "../lib/ambient.svelte.js";
   import { rgbOf, parseFrost, parseEdge, RESTRAINED } from "../lib/haze.js";
   import { layoutEdges, drawStrip, holdTwin } from "../lib/edges.js";
   import { frame } from "../lib/window-frame.svelte.js";
@@ -56,7 +56,7 @@
   });
 
   // Dev harness telemetry and plane-frost helper.
-  const stats = import.meta.env.DEV ? { posts: 0, received: 0, renders: 0, uploads: 0, samples: 0, workerMs: 0, gpu: null, fades: [], settles: [] } : null;
+  const stats = import.meta.env.DEV ? { posts: 0, received: 0, renders: 0, uploads: 0, samples: 0, stripBakes: 0, workerMs: 0, gpu: null, fades: [], settles: [] } : null;
   if (import.meta.env?.DEV) {
     window.__haze = stats;
     let worn = [];
@@ -73,7 +73,7 @@
     const stop = watchFrost((clip, boxes) => {
       el.style.setProperty("--frost-clip", clip);
       layoutEdges(edgePlanes, boxes);
-      for (const s of stack) paintEdges(s);
+      if (!edgeFlush) for (const s of stack) paintEdges(s);
     });
     return () => {
       stop();
@@ -90,40 +90,60 @@
 
   const edgePlanes = [];
 
-  function paintEdges(entry, force = false) {
+  function paintEdges(entry) {
     const holder = entry.el.children[2];
     const twin = entry.twin;
     holder.hidden = !twin;
     if (!twin) return;
-    const slid = dragEdge == null ? entry.shift : null;
-    const view = { w: window.innerWidth || 1, h: window.innerHeight || 1, dpr: frame.dpr, slide: slid };
-    const at = `${slid ? `${slid.from},${slid.edge},${slid.stretch}` : ""}|${view.w}x${view.h}@${view.dpr}`;
+    const sliding = dragEdge !== null;
+    const slid = entry.shift;
+    const view = sliding ? null : { w: window.innerWidth || 1, h: window.innerHeight || 1, dpr: frame.dpr, slide: slid };
+    const at = view && `${slid ? `${slid.from},${slid.edge},${slid.stretch}` : ""}|${view.w}x${view.h}@${view.dpr}`;
+    entry.placed ??= [];
     entry.drawn ??= [];
     let i = 0;
     edgePlanes.forEach(({ box, shape, strips }, p) => {
-      const key = `${i}|${box.x},${box.y},${shape}|${at}`;
-      const same = !force && entry.drawn[p] === key;
+      const position = `${i}|${box.x},${box.y},${shape}`;
+      const key = view && `${position}|${at}`;
+      const moved = entry.placed[p] !== position;
+      const bake = !sliding && entry.drawn[p] !== key;
       for (const strip of strips) {
         let canvas = holder.children[i++];
-        if (!canvas) canvas = holder.appendChild(document.createElement("canvas"));
-        if (same) continue;
-        const [x, y, w, h] = strip.rect;
-        Object.assign(canvas.style, {
-          left: `${box.x + x}px`,
-          top: `${box.y + y}px`,
-          width: `${w}px`,
-          height: `${h}px`,
-        });
-        drawStrip(canvas, twin, box, strip, view);
+        const fresh = !canvas;
+        if (fresh) {
+          if (sliding) continue; // Only stretch pixels that have already been baked.
+          canvas = holder.appendChild(document.createElement("canvas"));
+        }
+        if (canvas.hidden) canvas.hidden = false;
+        if (moved || fresh) {
+          const [x, y, w, h] = strip.rect;
+          Object.assign(canvas.style, {
+            left: `${box.x + x}px`,
+            top: `${box.y + y}px`,
+            width: `${w}px`,
+            height: `${h}px`,
+          });
+        }
+        if (bake || fresh) {
+          drawStrip(canvas, twin, box, strip, view);
+          if (stats) stats.stripBakes++;
+        }
       }
-      entry.drawn[p] = key;
+      entry.placed[p] = position;
+      if (!sliding) entry.drawn[p] = key;
     });
-    entry.drawn.length = edgePlanes.length;
-    while (holder.children.length > i) holder.lastElementChild.remove();
+    entry.placed.length = edgePlanes.length;
+    if (sliding) {
+      for (; i < holder.children.length; i++) holder.children[i].hidden = true;
+    } else {
+      entry.drawn.length = edgePlanes.length;
+      while (holder.children.length > i) holder.lastElementChild.remove();
+    }
   }
 
   function releaseEdges(entry) {
     entry.twin = null;
+    entry.placed = null;
     entry.drawn = null;
     const holder = entry.el.children[2];
     holder.hidden = true;
@@ -254,21 +274,37 @@
 
   // Slide existing layers while dragging the panel seam; repaint edges once on release.
   let dragEdge = null;
+  let edgeFlush = null;
 
   function coversPanel(geo) {
     const v = geo?.immersive ? geo.video : null;
     return Boolean(v && v.y <= 0.5 && v.y + v.h >= geo.h - 0.5 && v.x + v.w >= geo.w - 0.5);
   }
 
-  $effect(() => watchShift((edge, cancel) => {
-    dragEdge = edge;
-    if (edge != null || cancel) for (const entry of stack) slide(entry, edge);
-    if (edge == null) {
-      for (const entry of stack) paintEdges(entry, true);
-      const top = stack.at(-1);
-      if (top) publishHazeBackdrop(top.el.children[0], top.shift);
-    }
-  }));
+  $effect(() => {
+    const stop = watchShift((edge) => {
+      if (edge != null) {
+        edgeFlush = null;
+        dragEdge = edge;
+        for (const entry of stack) slide(entry, edge);
+        return;
+      }
+      if (dragEdge == null || edgeFlush) return;
+      const flush = tick().then(() => {
+        if (edgeFlush !== flush) return;
+        refreshFrost();
+        edgeFlush = dragEdge = null;
+        for (const entry of stack) paintEdges(entry);
+        const top = stack.at(-1);
+        if (top) publishHazeBackdrop(top.el.children[0], top.shift);
+      });
+      edgeFlush = flush;
+    });
+    return () => {
+      edgeFlush = dragEdge = null;
+      stop();
+    };
+  });
 
   function slide(entry, edge) {
     const [hazeCanvas, frostClip] = entry.el.children;

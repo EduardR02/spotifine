@@ -722,13 +722,15 @@ static SETTINGS: LazyLock<Mutex<AppSettings>> = LazyLock::new(|| {
     Mutex::new(settings)
 });
 
-/// The settings this run follows. A presentation run holds two of them off
-/// whatever is saved: Spotify listening reports, which would report its
-/// plays, and Connect devices, whose names are the account's.
+/// Returns the preferences that apply to this run without changing saved settings.
 fn effective(mut settings: AppSettings) -> AppSettings {
-    if crate::presentation::active() {
+    let presenting = crate::presentation::active();
+    if presenting {
         settings.spotify_listening_enabled = false;
         settings.devices_enabled = false;
+    }
+    if settings.playback_backend == "soloist" && (presenting || crate::soloist::platform_build().is_none()) {
+        settings.playback_backend = "builtin".to_owned();
     }
     settings
 }
@@ -1820,14 +1822,20 @@ mod tests {
             true,
         )
         .unwrap();
-        let held = effective(AppSettings::default());
+        let saved = AppSettings { playback_backend: "soloist".into(), ..AppSettings::default() };
+        let held = effective(saved.clone());
         assert!(!held.spotify_listening_enabled && !held.devices_enabled, "listening reports and devices are held off");
+        assert_eq!(held.playback_backend, "builtin");
         assert_eq!(stored_files(&root), before, "not one stored byte changed");
 
         // The same write in an ordinary run does land: the comparison above
         // could have seen one.
         drop(presenting);
-        assert!(effective(AppSettings::default()).spotify_listening_enabled);
+        let restored = effective(saved);
+        assert!(restored.spotify_listening_enabled);
+        if crate::soloist::platform_build().is_some() {
+            assert_eq!(restored.playback_backend, "soloist");
+        }
         remember_last_account(&root, "someone-else").unwrap();
         assert_ne!(stored_files(&root), before);
         std::fs::remove_dir_all(root).unwrap();

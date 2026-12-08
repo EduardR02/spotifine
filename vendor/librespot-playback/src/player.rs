@@ -130,6 +130,7 @@ enum PlayerCommand {
     Seek {
         position_ms: u32,
         play: bool,
+        keep_output_running: bool,
         transition: DecoderTransition,
     },
     SetSession(Session),
@@ -210,6 +211,7 @@ pub enum PlayerEvent {
     EndOfTrack {
         play_request_id: u64,
         track_id: SpotifyUri,
+        decoder_revision: u64,
     },
     // The player was unable to load the requested track.
     Unavailable {
@@ -646,8 +648,10 @@ impl Player {
     }
 
 
-    pub fn seek(&self, position_ms: u32, play: bool, transition: DecoderTransition) {
-        self.command(PlayerCommand::Seek { position_ms, play, transition });
+    /// `keep_output_running` is for renderers that discard their queued PCM
+    /// before seeking and let native callbacks drain the device during the gap.
+    pub fn seek(&self, position_ms: u32, play: bool, keep_output_running: bool, transition: DecoderTransition) {
+        self.command(PlayerCommand::Seek { position_ms, play, keep_output_running, transition });
     }
 
     pub fn set_session(&self, session: Session) {
@@ -1719,9 +1723,11 @@ impl Future for PlayerInternal {
                                             error!(
                                                 "Skipping to next track, unable to decode samples for track <{track_id:?}>: {e:?}"
                                             );
+                                            let decoder_revision = self.decoder_revision;
                                             self.send_event(PlayerEvent::EndOfTrack {
                                                 track_id,
                                                 play_request_id,
+                                                decoder_revision,
                                             })
                                         }
                                     }
@@ -1734,9 +1740,11 @@ impl Future for PlayerInternal {
                             error!(
                                 "Skipping to next track, unable to get next packet for track <{track_id:?}>: {e:?}"
                             );
+                            let decoder_revision = self.decoder_revision;
                             self.send_event(PlayerEvent::EndOfTrack {
                                 track_id,
                                 play_request_id,
+                                decoder_revision,
                             })
                         }
                     }
@@ -2066,6 +2074,7 @@ impl PlayerInternal {
                     self.send_event(PlayerEvent::EndOfTrack {
                         track_id: track_id.clone(),
                         play_request_id,
+                        decoder_revision: self.decoder_revision,
                     })
                 } else {
                     error!("PlayerInternal handle_packet: Invalid PlayerState");
@@ -2163,6 +2172,17 @@ impl PlayerInternal {
         }
     }
 
+    fn take_ended_track_at(&mut self, position_ms: u32) -> Result<(SpotifyUri, PlayerLoadedTrackData), Error> {
+        let PlayerState::EndOfTrack { track_id, mut loaded_track, .. } =
+            mem::replace(&mut self.state, PlayerState::Invalid)
+        else {
+            unreachable!("only a retained EOF track can be restarted");
+        };
+        // The last reported packet start is not the decoder's current cursor.
+        loaded_track.stream_position_ms = loaded_track.decoder.seek(position_ms)?;
+        Ok((track_id, loaded_track))
+    }
+
     fn handle_command_load(
         &mut self,
         track_id: SpotifyUri,
@@ -2195,27 +2215,9 @@ impl PlayerInternal {
         } = &self.state
         {
             if *previous_track_id == track_id {
-                let mut loaded_track = match mem::replace(&mut self.state, PlayerState::Invalid) {
-                    PlayerState::EndOfTrack { loaded_track, .. } => loaded_track,
-                    _ => {
-                        return Err(Error::internal(format!(
-                            "PlayerInternal::handle_command_load repeating the same track: invalid state: {:?}",
-                            self.state
-                        )));
-                    }
-                };
-
-                // This decoder reached EOF; its last reported packet start
-                // isn't where a new playback of the same track starts.
-                loaded_track.stream_position_ms = loaded_track.decoder.seek(position_ms)?;
+                let (track_id, loaded_track) = self.take_ended_track_at(position_ms)?;
                 self.preload = PlayerPreload::None;
                 self.start_playback(track_id, play_request_id, loaded_track, play);
-                if let PlayerState::Invalid = self.state {
-                    return Err(Error::internal(format!(
-                        "PlayerInternal::handle_command_load repeating the same track: start_playback() did not transition to valid player state: {:?}",
-                        self.state
-                    )));
-                }
                 return Ok(());
             }
         }
@@ -2497,9 +2499,11 @@ impl PlayerInternal {
     /// Commits without stopping the sink. A load while playing keeps the
     /// device running, so what it still holds plays out at once; stopped and
     /// restarted, that remnant of the old track would sound after the load.
-    fn commit_transition(&mut self, transition: DecoderTransition) -> bool {
+    fn commit_transition(&mut self, transition: DecoderTransition, keep_output_running: bool) -> bool {
         if !(transition.commit)() {
-            self.handle_pause();
+            if !keep_output_running {
+                self.handle_pause();
+            }
             return false;
         }
         self.decoder_revision = transition.revision;
@@ -2526,7 +2530,7 @@ impl PlayerInternal {
                 play_request_id,
                 cache_epoch,
             } => {
-                if self.commit_transition(transition) {
+                if self.commit_transition(transition, false) {
                     self.cache_epoch = cache_epoch;
                     if let Err(error) = self.handle_command_load(track_id.clone(), play_request_id, play, position_ms) {
                         self.fail_decoder_transition(track_id, play_request_id, error)?;
@@ -2536,9 +2540,27 @@ impl PlayerInternal {
 
             PlayerCommand::Preload { track_id, cache_epoch } => self.handle_command_preload(track_id, cache_epoch),
 
-            PlayerCommand::Seek { position_ms, play, transition } => {
-                if self.commit_transition(transition) {
-                    self.handle_pause();
+            PlayerCommand::Seek { position_ms, play, keep_output_running, transition } => {
+                let continuous = play && keep_output_running;
+                if self.commit_transition(transition, continuous) {
+                    if keep_output_running {
+                        if let PlayerState::EndOfTrack { track_id, play_request_id, .. } = &self.state {
+                            // An incumbent read can reach EOF after the seek supersedes its event.
+                            let (uri, request) = (track_id.clone(), *play_request_id);
+                            match self.take_ended_track_at(position_ms) {
+                                Ok((track, loaded)) => self.start_playback(track, request, loaded, play),
+                                Err(error) => self.fail_decoder_transition(uri, request, error)?,
+                            }
+                            return Ok(());
+                        }
+                    }
+                    if continuous && self.state.is_playing() {
+                        // Pause decoder work, but keep the emptied output ring
+                        // running so old device PCM cannot freeze across a slow seek.
+                        self.state.playing_to_paused();
+                    } else {
+                        self.handle_pause();
+                    }
                     // Failure must not resume old PCM under the target revision.
                     if let Err(error) = self.handle_command_seek(position_ms) {
                         let (track_id, play_request_id) = match &self.state {
@@ -2555,7 +2577,7 @@ impl PlayerInternal {
             }
 
             PlayerCommand::Play(transition) => {
-                if transition.is_none_or(|transition| self.commit_transition(transition)) {
+                if transition.is_none_or(|transition| self.commit_transition(transition, false)) {
                     self.handle_play();
                 }
             }
@@ -2648,6 +2670,7 @@ impl PlayerInternal {
                             self.send_event(PlayerEvent::EndOfTrack {
                                 track_id,
                                 play_request_id,
+                                decoder_revision: self.decoder_revision,
                             })
                         }
                     }
@@ -3171,6 +3194,7 @@ mod tests {
         commands.send(PlayerCommand::Seek {
             position_ms: 42_000,
             play,
+            keep_output_running: false,
             transition: DecoderTransition { revision: 2, commit: Box::new(|| true), is_current: Box::new(|| true) },
         }).unwrap();
         let mut context = Context::from_waker(futures_util::task::noop_waker_ref());
@@ -3229,6 +3253,69 @@ mod tests {
             let mut context = Context::from_waker(futures_util::task::noop_waker_ref());
             assert!(Pin::new(&mut player).poll(&mut context).is_pending());
             assert_eq!(output.lock().unwrap().frames, [0]);
+        }
+    }
+
+    #[test]
+    fn renderer_seek_drains_the_device_tail_during_a_decode_gap_instead_of_replaying_it() {
+        struct SeekGap {
+            output: Arc<Mutex<OutputProbe>>,
+            device_tail: Arc<Mutex<Option<u32>>>,
+        }
+
+        impl AudioDecoder for SeekGap {
+            fn seek(&mut self, position_ms: u32) -> Result<u32, DecoderError> {
+                // A device callback during the decoder's seek drains old PCM
+                // only while the native stream is running.
+                if self.output.lock().unwrap().running {
+                    self.device_tail.lock().unwrap().take();
+                }
+                Ok(position_ms)
+            }
+
+            fn next_packet(&mut self) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>> {
+                Ok(None)
+            }
+        }
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        for (keep_output_running, play, ended) in [(true, true, false), (true, true, true), (true, false, false), (false, true, false)] {
+            let (_commands, receiver) = mpsc::unbounded_channel();
+            let output = Arc::new(Mutex::new(OutputProbe::default()));
+            let device_tail = Arc::new(Mutex::new(Some(1_000)));
+            let mut player = test_player(PlayerState::Stopped, receiver, &output);
+            let loaded = loaded_track(SeekGap {
+                output: Arc::clone(&output),
+                device_tail: Arc::clone(&device_tail),
+            }).unwrap();
+            player.start_playback(test_track(), 1, loaded, true);
+            let (events, mut heard) = mpsc::unbounded_channel();
+            player.event_senders.push(events);
+            if ended {
+                player.decoder_is_current = Some(Box::new(|| false));
+                player.handle_packet(None, 1.0);
+                assert!(heard.try_recv().is_err(), "superseded EOF is not delivered");
+            }
+            if keep_output_running && play && !ended {
+                player.handle_command(PlayerCommand::Seek {
+                    position_ms: 30_000, play, keep_output_running,
+                    transition: DecoderTransition { revision: 2, commit: Box::new(|| false), is_current: Box::new(|| false) },
+                }).unwrap();
+            }
+
+            player.handle_command(PlayerCommand::Seek {
+                position_ms: 42_000, play, keep_output_running,
+                transition: DecoderTransition { revision: 2, commit: Box::new(|| true), is_current: Box::new(|| true) },
+            }).unwrap();
+            if play {
+                assert!(matches!(player.state, PlayerState::Playing { stream_position_ms: 42_000, .. }));
+                let first_output = device_tail.lock().unwrap().take().unwrap_or(42_000);
+                assert_eq!(first_output, if keep_output_running { 42_000 } else { 1_000 });
+            } else {
+                assert!(matches!(player.state, PlayerState::Paused { stream_position_ms: 42_000, .. }));
+                assert!(!output.lock().unwrap().running);
+            }
         }
     }
 

@@ -1062,26 +1062,65 @@ test("preview leases isolate stale restores, newer catalogue starts, and first-p
   });
 });
 
-test("saved listening preference stays visible on uncertain live apply and fences late failures", async () => {
+test("independent app preferences keep their own IPC confirmations when full snapshots arrive out of order", async () => {
+  const { playback_backend, start_minimized, spotify_listening_enabled } = state.appSettings;
+  try {
+    await withDeferredCommands(async (pending) => {
+      const initial = { playback_backend: "builtin", start_minimized: false, spotify_listening_enabled: true };
+      Object.assign(state.appSettings, initial);
+      const backend = state.api.setPlaybackBackend("soloist");
+      const listening = state.api.setSpotifyListeningEnabled(false);
+      const minimized = state.api.setStartMinimized(true);
+
+      pending[2].resolve({ ...initial, start_minimized: true });
+      await minimized;
+      expect(state.appSettings.start_minimized).toBe(true);
+
+      const afterBackend = { ...initial, start_minimized: true, playback_backend: "soloist" };
+      pending[1].resolve({ settings: { ...afterBackend, spotify_listening_enabled: false }, apply_error: null });
+      await listening;
+      expect(state.appSettings.playback_backend).toBe("builtin");
+      expect(state.appSettings.spotify_listening_enabled).toBe(false);
+
+      pending[0].resolve({ settings: afterBackend, soloist: { enabled: true } });
+      await backend;
+      expect(state.appSettings).toMatchObject({
+        playback_backend: "soloist", start_minimized: true, spotify_listening_enabled: false,
+      });
+
+      const backToBuiltIn = state.api.setPlaybackBackend("builtin");
+      const failedToggle = state.api.setStartMinimized(false).catch((e) => e);
+      pending[4].reject(new Error("Start minimized could not be saved"));
+      expect(await failedToggle).toBeInstanceOf(Error);
+      pending[3].resolve({
+        settings: { ...afterBackend, playback_backend: "builtin", spotify_listening_enabled: false },
+        soloist: { enabled: false },
+      });
+      await backToBuiltIn;
+      expect(state.appSettings).toMatchObject({ playback_backend: "builtin", start_minimized: true });
+    });
+  } finally {
+    Object.assign(state.appSettings, { playback_backend, start_minimized, spotify_listening_enabled });
+  }
+});
+
+test("a saved listening preference stays visible on uncertain live apply, before the next write settles", async () => {
   const initial = state.appSettings.spotify_listening_enabled;
   try {
     await withDeferredCommands(async (pending) => {
       state.appSettings.spotify_listening_enabled = false;
-      const change = state.api.setSpotifyListeningEnabled(true).catch((e) => e);
-      pending[0].resolve({ settings: { spotify_listening_enabled: true }, apply_error: "Live application could not be confirmed" });
-      expect(await change).toBeInstanceOf(Error);
-      expect(state.appSettings.spotify_listening_enabled).toBe(true);
-    });
+      const first = state.api.setSpotifyListeningEnabled(true).catch((e) => e);
+      const next = state.api.setSpotifyListeningEnabled(false);
 
-    await withDeferredCommands(async (pending) => {
-      state.appSettings.spotify_listening_enabled = false;
-      const obsolete = state.api.setSpotifyListeningEnabled(false).catch((e) => e);
-      const current = state.api.setSpotifyListeningEnabled(true);
-      pending[1].resolve({ settings: { spotify_listening_enabled: true }, apply_error: null });
-      await current;
-      pending[0].resolve({ settings: { spotify_listening_enabled: false }, apply_error: "The old live update could not be confirmed" });
-      expect(await obsolete).toBeInstanceOf(Error);
+      expect(pending).toHaveLength(1);
+      pending[0].resolve({ settings: { spotify_listening_enabled: true }, apply_error: "Live application could not be confirmed" });
+      expect(await first).toBeInstanceOf(Error);
       expect(state.appSettings.spotify_listening_enabled).toBe(true);
+
+      await settle();
+      pending[1].resolve({ settings: { spotify_listening_enabled: false }, apply_error: null });
+      await next;
+      expect(state.appSettings.spotify_listening_enabled).toBe(false);
     });
   } finally {
     state.appSettings.spotify_listening_enabled = initial;

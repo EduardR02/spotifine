@@ -30,6 +30,7 @@
   import { scrollbar } from "../lib/scrollbar.js";
   import { vuMeter } from "../lib/vu-meter.js";
   import { coverTone } from "../lib/covertone.svelte.js";
+  import { frame } from "../lib/window-frame.svelte.js";
   import { pressTrack, justDragged, registerReorderZone, trackDrag } from "../lib/dnd.svelte.js";
   import { occurrenceKeys, occurrences } from "../lib/occurrence-keys.js";
 
@@ -512,7 +513,8 @@
 {#snippet trackRows(items, start, indices = null)}
   {#each items as track, k (rowKeys[indices ? indices[k] : start + k])}
     {@const i = indices ? indices[k] : start + k}
-    {@const rowTone = i === currentRow ? coverTone(track.cover_url, track.album_id || track.uri) : null}
+    {@const showMeter = i === currentRow && frame.visible}
+    {@const rowTone = showMeter ? coverTone(track.cover_url, track.album_id || track.uri) : null}
     <div
       class="tl-row"
       class:current={i === currentRow}
@@ -535,7 +537,7 @@
     >
       <span class="c-idx">
         <span class="n">{i + 1}</span>
-        {#if i === currentRow}
+        {#if showMeter}
           <canvas class="eq" use:vuMeter={rowTone?.mark}></canvas>
         {/if}
         <button

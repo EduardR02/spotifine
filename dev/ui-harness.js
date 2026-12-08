@@ -1,6 +1,7 @@
 /**
  * Browser UI harness without the Tauri shell.
  * Supports `?real` (owner account), `?mac`, `?presentation` and `?resume-queue` (membership edge cases).
+ * Use `?legacy-keys-refused` to exercise the playback error's Soloist switch.
  */
 import { findFolder, insertFirst, moveItem, removeFolder, removePlaylist, renameFolder } from "../src/lib/library-tree.js";
 
@@ -557,7 +558,11 @@ function trackCreditsPayload(id) {
   };
 }
 
-const settings = { animated_canvas: true, devices_enabled: true, spotify_listening_enabled: true, playback_backend: "builtin" };
+const settings = {
+  audio_cache_limit_mb: 1024, animated_canvas: true, devices_enabled: true,
+  launch_at_login: false, start_minimized: false, minimize_to_tray: false, normalisation: false,
+  spotify_listening_enabled: true, playback_backend: "builtin",
+};
 const soloistStatus = {
   supported: true, enabled: false, installed: false, version: "",
   has_api_key: false, state: "off", logged_in: false, is_active: false,
@@ -573,10 +578,16 @@ const outputDevices = [
 ];
 const personalFollows = new Set(["spotify:artist:ar1"]);
 const playlistIdFrom = (args) => args.playlistId ?? args.playlist_id ?? args.id ?? "p1";
+const legacyKeysRefused = new URLSearchParams(location.search).has("legacy-keys-refused");
 
 window.__fixtures = fixtures;
 const mock = {
   invoke: async (cmd, args = {}) => {
+    if (legacyKeysRefused && cmd === "play" && settings.playback_backend === "builtin" && !playback.output_device_id) {
+      const error = "Spotify refused legacy playback keys for this track.";
+      emit("playback-action-error", error);
+      throw new Error(error);
+    }
     if ((playback.output_device_id || settings.playback_backend === "soloist") && ["set_playback_speed", "preview_track_edit", "restore_preview"].includes(cmd)) {
       const error = playback.output_device_id
         ? "Playback speed and track-editor previews require This computer; Spotify devices play original audio"
@@ -761,8 +772,16 @@ const mock = {
       case "set_app_settings":
       case "set_settings":
         Object.assign(settings, args.settings ?? args); emit("settings", clone(settings)); return null;
+      case "set_audio_cache_limit":
+        settings.audio_cache_limit_mb = args.mb;
+        return clone(settings);
       case "set_animated_canvas":
-        settings.animated_canvas = Boolean(args.enabled ?? args.value); emit("settings", clone(settings)); return null;
+      case "set_launch_at_login":
+      case "set_start_minimized":
+      case "set_minimize_to_tray":
+      case "set_normalisation":
+        settings[cmd.slice(4)] = Boolean(args.enabled);
+        return clone(settings);
       case "set_spotify_listening_enabled":
         settings.spotify_listening_enabled = Boolean(args.enabled); return { settings: clone(settings), apply_error: null };
       case "set_devices_enabled":
@@ -980,7 +999,7 @@ window.__TAURI_INTERNALS__ = {
   convertFileSrc: (source) => new URL(source, location.origin).href,
   metadata: { currentWindow: { label: "main" }, currentWebview: { windowLabel: "main", label: "main" } },
   invoke: async (cmd, args = {}) => {
-    calls.push({ cmd, args });
+    calls.push({ cmd, args: cmd === "soloist_set_api_key" ? { ...args, key: "[redacted]" } : args });
     const presented = presenting ? presentationAnswer(cmd) : undefined;
     if (presented !== undefined) return presented;
     return realMode ? realMode.invoke(cmd, args) : mock.invoke(cmd, args);

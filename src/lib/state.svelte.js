@@ -161,18 +161,28 @@ export function openTrackEditor(track, playlistId = null) {
   navigate("track-editor", track.id, sourcePlaylist);
 }
 
-function applyAppSettings(value) {
-  if (!value || typeof value !== "object") return;
-  Object.assign(appSettings, value);
+const appSettingsWrites = new Map();
+let bootSettingsOverrides = new Set();
+
+function applyInitialAppSettings(settings) {
+  if (!settings || typeof settings !== "object") return;
+  for (const [field, value] of Object.entries(settings)) {
+    if (!bootSettingsOverrides.has(field)) appSettings[field] = value;
+  }
+  bootSettingsOverrides = null;
   settingsState.loaded = true;
 }
 
-let appSettingsRevision = 0;
-function mutateAppSettings(command, args) {
-  const revision = ++appSettingsRevision;
-  return invoke(command, args).then((value) => {
-    if (revision === appSettingsRevision) applyAppSettings(value);
-    return value;
+function mutateAppSettings(field, command, args) {
+  let queue = appSettingsWrites.get(field);
+  if (!queue) appSettingsWrites.set(field, queue = createSerialQueue());
+  return queue.run(async () => {
+    const result = await invoke(command, args);
+    // The full snapshot can predate an independent write. Only this field was confirmed.
+    const settings = result.settings ?? result;
+    appSettings[field] = settings[field];
+    bootSettingsOverrides?.add(field);
+    return result;
   });
 }
 
@@ -1962,26 +1972,19 @@ export const api = {
   browseTrackCredits: (id) => sessionInvoke("browse_track_credits", { id }),
   getCacheStats: () => invoke("get_cache_stats"),
   clearCache: (kind) => invoke("clear_cache", { kind }),
-  setAudioCacheLimit: (mb) => mutateAppSettings("set_audio_cache_limit", { mb }),
-  setNormalisation: (enabled) => mutateAppSettings("set_normalisation", { enabled: !!enabled }),
+  setAudioCacheLimit: (mb) => mutateAppSettings("audio_cache_limit_mb", "set_audio_cache_limit", { mb }),
+  setNormalisation: (enabled) => mutateAppSettings("normalisation", "set_normalisation", { enabled: !!enabled }),
   setSpotifyListeningEnabled: async (enabled) => {
-    const revision = ++appSettingsRevision;
-    const result = await invoke("set_spotify_listening_enabled", { enabled: !!enabled });
-    if (revision === appSettingsRevision) applyAppSettings(result.settings);
+    const result = await mutateAppSettings("spotify_listening_enabled", "set_spotify_listening_enabled", { enabled: !!enabled });
     if (result.apply_error) throw new Error(result.apply_error);
     return result.settings;
   },
-  setLaunchAtLogin: (enabled) => mutateAppSettings("set_launch_at_login", { enabled: !!enabled }),
-  setStartMinimized: (enabled) => mutateAppSettings("set_start_minimized", { enabled: !!enabled }),
-  setMinimizeToTray: (enabled) => mutateAppSettings("set_minimize_to_tray", { enabled: !!enabled }),
-  setAnimatedCanvas: (enabled) => mutateAppSettings("set_animated_canvas", { enabled: !!enabled }),
-  setDevicesEnabled: (enabled) => mutateAppSettings("set_devices_enabled", { enabled: !!enabled }),
-  setPlaybackBackend: async (backend) => {
-    const revision = ++appSettingsRevision;
-    const result = await invoke("set_playback_backend", { backend });
-    if (revision === appSettingsRevision && result?.settings) applyAppSettings(result.settings);
-    return result;
-  },
+  setLaunchAtLogin: (enabled) => mutateAppSettings("launch_at_login", "set_launch_at_login", { enabled: !!enabled }),
+  setStartMinimized: (enabled) => mutateAppSettings("start_minimized", "set_start_minimized", { enabled: !!enabled }),
+  setMinimizeToTray: (enabled) => mutateAppSettings("minimize_to_tray", "set_minimize_to_tray", { enabled: !!enabled }),
+  setAnimatedCanvas: (enabled) => mutateAppSettings("animated_canvas", "set_animated_canvas", { enabled: !!enabled }),
+  setDevicesEnabled: (enabled) => mutateAppSettings("devices_enabled", "set_devices_enabled", { enabled: !!enabled }),
+  setPlaybackBackend: (backend) => mutateAppSettings("playback_backend", "set_playback_backend", { backend }),
   enableAccountCanvas: () => invoke("enable_account_canvas").then((wrote) => {
     if (wrote) canvasLookups.forget();
     return wrote;
@@ -2180,9 +2183,9 @@ export async function initEvents() {
   if (failures.length > 0) ui.error = failures.join("; ");
 
   const stateAtPull = stateEvents, volumeAtPull = volumeEvents, positionAtPull = positionEvents;
-  const sessionAtPull = sessionEvents, libraryAtPull = libraryEvents, settingsAtPull = appSettingsRevision;
+  const sessionAtPull = sessionEvents, libraryAtPull = libraryEvents;
   api.getState().then((payload) => {
-    if (settingsAtPull === appSettingsRevision) applyAppSettings(payload.settings);
+    applyInitialAppSettings(payload.settings);
     if (stateEvents === stateAtPull) {
       let snapshot = payload?.playback ?? payload;
       if (snapshot && (volumeEvents !== volumeAtPull || positionEvents !== positionAtPull || sessionEvents !== sessionAtPull)) {

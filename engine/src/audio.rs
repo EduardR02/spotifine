@@ -1121,12 +1121,15 @@ struct OutputStream(cpal::Stream);
 // though all captured state is Send/mutex-guarded and AudioUnit is Send.
 unsafe impl Send for OutputStream {}
 
+type NativeOutput = (OutputStream, cpal::SupportedStreamConfig);
+type PendingOpen = std::sync::mpsc::Sender<Result<NativeOutput, OutputError>>;
+
 #[derive(Default)]
 struct OutputControl {
     stream: Arc<Mutex<Option<OutputStream>>>,
     status: Arc<OutputStatus>,
     error: Arc<Mutex<Option<String>>>,
-    pending: Mutex<Option<std::sync::mpsc::Sender<Result<(OutputStream, cpal::SupportedStreamConfig), OutputError>>>>,
+    pending: Mutex<Option<PendingOpen>>,
 }
 
 impl OutputControl {
@@ -1135,13 +1138,54 @@ impl OutputControl {
         self.status.fail(false);
     }
 
+    fn cancel_open(sender: PendingOpen) {
+        let _ = sender.send(Err(OutputError::Other("audio opening cancelled".to_owned())));
+    }
+
+    fn cancel_pending_open(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.status.is_running() {
+            if let Some(sender) = pending.take() {
+                Self::cancel_open(sender);
+            }
+        }
+    }
+
+    fn open_stream(
+        &self,
+        open: impl FnOnce() -> Result<NativeOutput, OutputError> + Send + 'static,
+        timeout: Duration,
+    ) -> Option<NativeOutput> {
+        let opened = open_with_deadline(open, timeout, |sender| {
+            // Either pause takes the registered sender, or registration sees
+            // its already-published intent and cancels without opening.
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.status.is_running() {
+                *pending = Some(sender);
+            } else {
+                Self::cancel_open(sender);
+            }
+        });
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner).take();
+        match opened {
+            Ok(output) => Some(output),
+            Err((error, blocked)) => {
+                self.status.abandon_attempt();
+                if self.status.is_running() {
+                    *self.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+                    self.status.fail(blocked);
+                }
+                None
+            }
+        }
+    }
+
     /// Non-blocking pause: transitions immediately to `FADING_OUT` so the RT
     /// callback ramps to zero over ~4 ms and flushes the OS ring buffer with
     /// silence asynchronously before suspending the native stream.
     fn pause(&self) {
-        if let Some(pending) = self.pending.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            let _ = pending.send(Err(OutputError::Other("audio opening cancelled".to_owned())));
-        }
+        // Publish non-playing before waking an opener so it cannot mistake
+        // intentional cancellation for a device failure.
         let mut cur = self.status.play_state.load(Ordering::Acquire);
         loop {
             let (epoch, state) = unpack_play_state(cur);
@@ -1149,6 +1193,7 @@ impl OutputControl {
                 return;
             }
             if state != PLAY_STATE_PLAYING {
+                self.cancel_pending_open();
                 let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(output) = stream.as_ref() {
                     if let Err(error) = output.0.pause() {
@@ -1166,6 +1211,7 @@ impl OutputControl {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    self.cancel_pending_open();
                     let has_stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner).is_some();
                     if !has_stream {
                         let stopped_word = pack_play_state(epoch.wrapping_add(2), PLAY_STATE_STOPPED);
@@ -1252,10 +1298,8 @@ impl OutputControl {
 
     /// Immediate synchronous stop for non-retaining stops and sink teardown (`Drop`).
     fn pause_immediate(&self) {
-        if let Some(pending) = self.pending.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            let _ = pending.send(Err(OutputError::Other("audio opening cancelled".to_owned())));
-        }
         self.status.transition(PLAY_STATE_STOPPED);
+        self.cancel_pending_open();
         self.status.reset_fade.store(true, Ordering::Release);
         let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(output) = stream.as_ref() {
@@ -1486,7 +1530,9 @@ where
                 };
                 let running = state == PLAY_STATE_PLAYING;
                 let fading_out = state == PLAY_STATE_FADING_OUT;
-                if running && status.reset_fade.swap(false, Ordering::AcqRel) {
+                if running && status.reset_fade.load(Ordering::Acquire)
+                    && status.reset_fade.swap(false, Ordering::AcqRel)
+                {
                     source.reset_envelope();
                 }
                 if running && !status.ready.load(Ordering::Relaxed) {
@@ -1667,45 +1713,27 @@ impl Sink for OutputSink {
             let format = self.format;
             let ring = Arc::clone(&self.live.ring);
             let status = Arc::clone(&self.live.output.status);
-            let opened = open_with_deadline(move || {
+            let opened = self.live.output.open_stream(move || {
                 let host = cpal::host_from_id(host)
                     .map_err(|error| OutputError::Other(error.to_string()))?;
                 create_stream(&host, format, &ring, &status, attempt)
-            }, crate::auth::AUDIO_START_TIMEOUT, |sender| {
-                *self.live.output.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
-                if !self.live.output.status.is_running() {
-                    self.live.output.pause();
-                }
-            });
-            self.live.output.pending.lock().unwrap_or_else(PoisonError::into_inner).take();
-            match opened {
-                Ok((stream, config)) => {
-                    let mut native = self.live.output.stream.lock().unwrap_or_else(PoisonError::into_inner);
-                    if !self.live.output.status.is_running()
-                        || self.live.output.status.attempt.load(Ordering::Acquire) != attempt
-                        || !current_decoder_revision(revision)
-                    {
-                        return Ok(());
-                    }
-                    self.output_rate = config.sample_rate().0;
-                    self.live.ring.capacity.store(write_ahead_samples(self.output_rate), Ordering::Relaxed);
-                    let mut processing = self.live.processing.lock().unwrap_or_else(PoisonError::into_inner);
-                    processing.output_rate = self.output_rate;
-                    processing.resampler = Resampler::new(SAMPLE_RATE, self.output_rate, NUM_CHANNELS as u16);
-                    eprintln!("audio output: {} Hz, {} channels, {:?}", self.output_rate, config.channels(), config.sample_format());
-                    *native = Some(stream);
-                    *self.live.output.error.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                }
-                Err((error, blocked)) => {
-                    self.live.output.status.abandon_attempt();
-                    if !self.live.output.status.is_running() {
-                        return Ok(());
-                    }
-                    *self.live.output.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-                    self.live.output.status.fail(blocked);
-                    return Ok(());
-                }
+            }, crate::auth::AUDIO_START_TIMEOUT);
+            let Some((stream, config)) = opened else { return Ok(()); };
+            let mut native = self.live.output.stream.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.live.output.status.is_running()
+                || self.live.output.status.attempt.load(Ordering::Acquire) != attempt
+                || !current_decoder_revision(revision)
+            {
+                return Ok(());
             }
+            self.output_rate = config.sample_rate().0;
+            self.live.ring.capacity.store(write_ahead_samples(self.output_rate), Ordering::Relaxed);
+            let mut processing = self.live.processing.lock().unwrap_or_else(PoisonError::into_inner);
+            processing.output_rate = self.output_rate;
+            processing.resampler = Resampler::new(SAMPLE_RATE, self.output_rate, NUM_CHANNELS as u16);
+            eprintln!("audio output: {} Hz, {} channels, {:?}", self.output_rate, config.channels(), config.sample_format());
+            *native = Some(stream);
+            *self.live.output.error.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
         let stream = self.live.output.stream.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.live.output.status.is_running() {
@@ -2161,6 +2189,54 @@ mod tests {
             Err(("cancelled".to_owned(), false)));
         player.join().unwrap();
         release.send(()).unwrap();
+    }
+
+    #[test]
+    fn native_pause_cancels_open_on_either_side_of_registration_without_reporting_failure() {
+        let pauses: [fn(&OutputControl); 2] = [OutputControl::pause, OutputControl::pause_immediate];
+        for pause in pauses {
+            for pause_first in [false, true] {
+                let output = OutputControl::default();
+                output.status.transition(PLAY_STATE_PLAYING);
+                if pause_first {
+                    pause(&output);
+                }
+
+                let (started, opening) = std::sync::mpsc::channel();
+                let (release, blocked) = std::sync::mpsc::channel();
+                let (result, observed) = std::sync::mpsc::channel();
+                std::thread::scope(|scope| {
+                    let output = &output;
+                    scope.spawn(move || {
+                        let opened = output.open_stream(move || {
+                            started.send(()).unwrap();
+                            let _ = blocked.recv();
+                            Err(OutputError::Other("late driver failure".to_owned()))
+                        }, Duration::from_secs(2));
+                        result.send((opened.is_some(), output.status.failed.load(Ordering::Acquire))).unwrap();
+                    });
+                    if !pause_first {
+                        opening.recv_timeout(Duration::from_secs(1)).expect("native opening began");
+                        let pending = output.pending.lock().unwrap();
+                        let pauser = scope.spawn(|| pause(output));
+                        let deadline = Instant::now() + Duration::from_secs(1);
+                        while output.status.is_running() && Instant::now() < deadline {
+                            std::thread::yield_now();
+                        }
+                        let published = !output.status.is_running();
+                        drop(pending);
+                        pauser.join().unwrap();
+                        assert!(published, "pause intent must be visible before touching the pending sender");
+                    }
+                    assert_eq!(observed.recv_timeout(Duration::from_secs(1)).unwrap(), (false, false));
+                    if pause_first {
+                        assert_eq!(opening.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected),
+                            "late registration must not start a driver open");
+                    }
+                    let _ = release.send(());
+                });
+            }
+        }
     }
 
     #[test]

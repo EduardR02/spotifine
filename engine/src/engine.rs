@@ -705,9 +705,16 @@ impl Engine {
             Some(id) => self.playlist_excluded_track_ids(id)?,
             None => Vec::new(),
         };
+        let upcoming = self.upcoming_indices();
+        let repeat_current_on_eof = upcoming.is_empty()
+            && self.shuffled_context_repeat_current().is_some_and(|current| {
+                !(0..self.state.queue.len())
+                    .any(|index| index != current && self.automatic_track_eligible(index))
+            });
         Ok(QueueMetadata {
             excluded_track_ids,
-            upcoming: self.upcoming_indices(),
+            upcoming,
+            repeat_current_on_eof,
         })
     }
 
@@ -3123,7 +3130,7 @@ impl Engine {
         }
         self.shuffle_pool.retain(|candidate| *candidate != target);
         if departed != target
-            && self.automatic_track_eligible(departed)
+            && self.shuffle_pool_eligible(departed)
             && !self.shuffle_pool.contains(&departed)
         {
             self.shuffle_pool.push(departed);
@@ -3160,13 +3167,31 @@ impl Engine {
         if current != Some(index) {
             let upcoming = if current.is_some() { self.upcoming_indices() } else { Vec::new() };
             if let Some(offset) = upcoming.iter().position(|candidate| *candidate == index) {
-                for _ in 0..=offset {
-                    if let Some(previous) = self.state.current_index {
+                if self.state.shuffle {
+                    // The upcoming prefix is the bag's eligible draw order.
+                    // Compact once instead of repeatedly shifting skipped rows.
+                    let mut consumed = upcoming[..=offset].iter().rev().peekable();
+                    self.shuffle_pool.retain(|pooled| {
+                        if consumed.peek().copied() == Some(pooled) {
+                            consumed.next();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    for previous in current.into_iter().chain(upcoming[..offset].iter().copied()) {
                         self.push_history(previous);
                     }
-                    let next = self.take_next_index_with_skip(false, true)
-                        .ok_or_else(|| "canonical queue plan was exhausted".to_owned())?;
-                    self.state.current_index = Some(next);
+                    self.state.current_index = Some(index);
+                } else {
+                    for _ in 0..=offset {
+                        if let Some(previous) = self.state.current_index {
+                            self.push_history(previous);
+                        }
+                        let next = self.take_next_index_with_skip(false, true)
+                            .ok_or_else(|| "canonical queue plan was exhausted".to_owned())?;
+                        self.state.current_index = Some(next);
+                    }
                 }
             } else if let Some(offset) = self.history.iter().rposition(|candidate| *candidate == index) {
                 while self.history.len() > offset {
@@ -3338,7 +3363,7 @@ impl Engine {
             return Ok(true);
         }
         let was_playing = self.state.playing;
-        self.player()?.seek(position, was_playing,
+        self.player()?.seek(position, was_playing, true,
             crate::audio::decoder_transition(self.audio_revision));
         self.update_position(position);
         self.clear_error();
@@ -3552,7 +3577,14 @@ impl Engine {
             return Ok(false);
         }
         self.state.repeat = mode;
-        self.order_changed();
+        if self.state.shuffle && mode == RepeatMode::Context
+            && self.state.current_index.is_some()
+            && !self.shuffle_pool.iter().any(|&index| self.automatic_track_eligible(index))
+        {
+            self.rebuild_shuffle_pool();
+        } else {
+            self.order_changed();
+        }
         self.preload_next();
         Ok(true)
     }
@@ -3632,6 +3664,7 @@ impl Engine {
                 let replacement =
                     first_automatic_wrapping(&self.state.queue, start, &self.track_edits);
                 self.state.current_index = replacement;
+                self.refresh_current_playlist_edit();
                 self.state.duration_ms = replacement
                     .map(|replacement| self.state.queue[replacement].duration_ms)
                     .unwrap_or(0);
@@ -4058,7 +4091,13 @@ impl Engine {
             }
             if self.state.repeat == RepeatMode::Context {
                 self.rebuild_shuffle_pool();
-                return self.draw_shuffle_index();
+                return self.draw_shuffle_index().or_else(|| {
+                    if at_end && !skip_current_for_repeat {
+                        self.shuffled_context_repeat_current()
+                    } else {
+                        None
+                    }
+                });
             }
             return None;
         }
@@ -4068,6 +4107,16 @@ impl Engine {
             self.state.repeat,
             &self.track_edits,
         )
+    }
+
+    fn shuffled_context_repeat_current(&self) -> Option<usize> {
+        if !self.state.shuffle
+            || self.state.repeat != RepeatMode::Context
+            || matches!(self.queue_kind, QueueKind::OnlyTrack)
+        {
+            return None;
+        }
+        self.state.current_index.filter(|&index| self.automatic_track_eligible(index))
     }
 
     fn draw_shuffle_index(&mut self) -> Option<usize> {
@@ -4156,6 +4205,16 @@ impl Engine {
         upcoming
     }
 
+    // Keep skipped playlist rows in the lap so unskipping can restore their place.
+    fn shuffle_pool_eligible(&self, index: usize) -> bool {
+        let track = &self.state.queue[index];
+        if self.preview_mode || matches!(self.queue_kind, QueueKind::Playlist(_)) {
+            !track.unavailable
+        } else {
+            automatic_track_eligible(&self.track_edits, track)
+        }
+    }
+
     /// Draws a fresh Fisher–Yates shuffle bag (never contains `current_index`; empty when shuffle is off).
     fn rebuild_shuffle_pool(&mut self) {
         self.order_changed();
@@ -4164,19 +4223,8 @@ impl Engine {
             return;
         }
         let current = self.state.current_index;
-        let queue = &self.state.queue;
-        let track_edits = &self.track_edits;
-        let preview_mode = self.preview_mode;
-        for (index, track) in queue.iter().enumerate() {
-            if Some(index) == current {
-                continue;
-            }
-            let eligible = if preview_mode || matches!(self.queue_kind, QueueKind::Playlist(_)) {
-                !track.unavailable
-            } else {
-                automatic_track_eligible(track_edits, track)
-            };
-            if eligible {
+        for index in 0..self.state.queue.len() {
+            if Some(index) != current && self.shuffle_pool_eligible(index) {
                 self.shuffle_pool.push(index);
             }
         }
@@ -4242,11 +4290,8 @@ impl Engine {
             return;
         }
         let added: Vec<usize> = (first_new..self.state.queue.len())
-            .filter(|&index| self.state.current_index != Some(index) && if matches!(self.queue_kind, QueueKind::Playlist(_)) {
-                !self.state.queue[index].unavailable
-            } else {
-                self.automatic_track_eligible(index)
-            }).collect();
+            .filter(|&index| self.state.current_index != Some(index) && self.shuffle_pool_eligible(index))
+            .collect();
         self.splice_many_into_shuffle_pool(added);
     }
 
@@ -4371,7 +4416,8 @@ impl Engine {
             PlayerEvent::EndOfTrack {
                 play_request_id,
                 track_id,
-            } if self.is_current_event(play_request_id, &track_id) => {
+                decoder_revision,
+            } if decoder_revision == self.audio_revision && self.is_current_event(play_request_id, &track_id) => {
                 if !self.end_of_track_is_genuine() {
                     eprintln!(
                         "transport: {track_id} ended at {} ms of {} ms having produced {}; treating it as a failed load",
@@ -4921,6 +4967,14 @@ mod tests {
         SpotifyUri::from_uri("spotify:track:0123456789ABCDEFGHIJKL").expect("valid track uri")
     }
 
+    fn track_ended(engine: &Engine, play_request_id: u64) -> PlayerEvent {
+        PlayerEvent::EndOfTrack {
+            play_request_id,
+            track_id: track_uri(),
+            decoder_revision: engine.audio_revision,
+        }
+    }
+
     fn playback_state(duration_ms: u32) -> PlaybackState {
         PlaybackState {
             ready: true,
@@ -5169,6 +5223,128 @@ mod tests {
         assert!(engine.resume_playlist_queue("mix", Some(&[(first.uri.clone(), first.added_at)])).await.unwrap());
         assert_eq!(engine.current_track().unwrap().id, first.id);
         assert_eq!(engine.state.position_ms, 0, "the only retained song starts a new repeat-all lap");
+        engine.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removing_current_playlist_row_starts_the_successor_after_its_new_intro_cut() {
+        let (mut engine, _probe, events) = engine_with_player();
+        engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
+        engine.track_edits = TrackEditStore::in_memory();
+        let rows = two_track_state().queue;
+        let successor = rows[1].clone();
+        engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), false, false, None, true).unwrap();
+        engine.save_track_edit(successor.id.clone(), successor.duration_ms, vec![range(0, 7_000)], None).unwrap();
+        engine.set_playlist_track_edit_enabled("mix", &successor.id, true).unwrap();
+
+        let (auth, _) = mpsc::unbounded_channel();
+        assert_eq!(engine.process_command(Command::RemoveQueue { index: 0 }, &auth).await, Ok(true));
+        assert_eq!(engine.state.position_ms, 7_000);
+        engine.emit_state().unwrap();
+        let state = captured_states(&events).pop().unwrap().0;
+        assert_eq!(state.current_uri, successor.uri);
+        assert!(state.playing);
+        assert_eq!((state.position_ms, state.duration_ms), (0, successor.duration_ms - 7_000));
+        engine.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resuming_a_playlist_bookmark_at_eof_rolls_over_to_the_next_lap() {
+        for (shuffle, single_eligible) in [(false, true), (true, true), (true, false)] {
+            let (mut engine, _probe, _events) = engine_with_player();
+            engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
+            engine.track_edits = TrackEditStore::in_memory();
+            let rows = two_track_state().queue;
+            let expected = rows[0].uri.clone();
+            if single_eligible {
+                engine.set_playlist_track_excluded("mix", &rows[1].id, true).unwrap();
+            }
+            engine.state.repeat = RepeatMode::Context;
+            engine.state.shuffle = shuffle;
+            engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), false, false, None, true).unwrap();
+            if !single_eligible {
+                engine.advance(false).unwrap();
+                assert_ne!(engine.current_track().unwrap().uri, expected);
+                let metadata = engine.queue_metadata(None).unwrap();
+                assert!(metadata.upcoming.is_empty() && !metadata.repeat_current_on_eof);
+            }
+            engine.update_position(engine.state.duration_ms);
+            let detour = contextual_track(QUEUE_IDS[0], "search:detour");
+            engine.play_only_track(detour, "search:detour").unwrap();
+            // With both rows included, the old refill could draw row 1 (the already-finished row).
+            engine.random_state = 1;
+            assert_eq!(engine.resume_playlist_queue("mix", None).await, Ok(true));
+            assert_eq!(engine.current_track().unwrap().uri, expected);
+            assert_eq!(engine.state.position_ms, 0);
+            engine.shutdown();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn previous_keeps_a_skipped_departure_available_for_later_unskip() {
+        let (mut engine, _probe, _events) = engine_with_player();
+        engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
+        engine.track_edits = TrackEditStore::in_memory();
+        let rows = two_track_state().queue;
+        let next = rows[1].clone();
+        engine.state.shuffle = true;
+        engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), false, false, None, true).unwrap();
+        engine.advance(false).unwrap();
+        assert_eq!(engine.current_track().unwrap().uri, next.uri);
+
+        engine.set_playlist_track_excluded("mix", &next.id, true).unwrap();
+        engine.previous().unwrap();
+        assert_eq!(engine.state.current_index, Some(0));
+        assert!(engine.queue_metadata(None).unwrap().upcoming.is_empty());
+        engine.set_playlist_track_excluded("mix", &next.id, false).unwrap();
+        engine.advance(false).unwrap();
+        assert_eq!(engine.state.current_index, Some(1));
+        assert!(engine.state.playing);
+        engine.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shuffled_cursor_consumes_playable_visits_but_leaves_skipped_rows_in_order() {
+        let (mut engine, _probe, _events) = engine_with_player();
+        engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
+        engine.track_edits = TrackEditStore::in_memory();
+        let rows = five_track_state().queue;
+        engine.state.shuffle = true;
+        engine.random_state = 1;
+        engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), false, false, None, false).unwrap();
+        let order = engine.queue_metadata(None).unwrap().upcoming;
+        let skipped = [&engine.state.queue[order[0]], &engine.state.queue[order[1]]]
+            .map(|row| row.id.clone());
+        for id in &skipped {
+            engine.set_playlist_track_excluded("mix", id, true).unwrap();
+        }
+
+        engine.set_queue_cursor_mode(order[3], 8_000, true).unwrap();
+        assert_eq!((engine.state.current_index, engine.state.position_ms), (Some(order[3]), 8_000));
+        for id in &skipped {
+            engine.set_playlist_track_excluded("mix", id, false).unwrap();
+        }
+        assert_eq!(engine.queue_metadata(None).unwrap().upcoming, &order[..2]);
+        engine.seek_transport(0).unwrap();
+        engine.previous().unwrap();
+        assert_eq!(engine.state.current_index, Some(order[2]));
+        engine.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enabling_shuffle_repeat_all_reseeds_an_exhausted_non_singleton_lap() {
+        let (mut engine, _probe, _events) = engine_with_player();
+        engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
+        let rows = two_track_state().queue;
+        engine.state.shuffle = true;
+        engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), false, false, None, false).unwrap();
+        engine.set_queue_cursor_mode(1, 0, true).unwrap();
+        assert!(engine.queue_metadata(None).unwrap().upcoming.is_empty());
+
+        engine.set_repeat(RepeatMode::Context).unwrap();
+        let metadata = engine.queue_metadata(None).unwrap();
+        assert_eq!(metadata.upcoming, [0]);
+        assert!(!metadata.repeat_current_on_eof);
         engine.shutdown();
     }
 
@@ -5768,6 +5944,7 @@ mod tests {
             engine.state = two_track_state();
             engine.load_current(true).unwrap();
             let old = engine.play_request_id.unwrap();
+            let old_revision = engine.audio_revision;
             if revisit {
                 engine.state.current_index = Some(1);
                 engine.load_current(true).unwrap();
@@ -5779,7 +5956,7 @@ mod tests {
             for event in [
                 PlayerEvent::PlayRequestIdChanged { play_request_id: old },
                 PlayerEvent::Unavailable { play_request_id: old, track_id: track_uri() },
-                PlayerEvent::EndOfTrack { play_request_id: old, track_id: track_uri() },
+                PlayerEvent::EndOfTrack { play_request_id: old, track_id: track_uri(), decoder_revision: old_revision },
                 PlayerEvent::Stopped { play_request_id: old, track_id: track_uri() },
             ] {
                 assert!(!engine.on_player_event(event));
@@ -6022,7 +6199,7 @@ mod tests {
         assert_eq!(engine.process_command(Command::Next, &auth).await, Ok(true));
         assert_eq!(engine.state.current_index, Some(2));
         assert!(!engine.on_player_event(PlayerEvent::EndOfTrack {
-            play_request_id: old_request, track_id: track_uri(),
+            play_request_id: old_request, track_id: track_uri(), decoder_revision: old_revision,
         }));
         assert!(!engine.on_audio_signal(AudioSignal::DecodeFailed { revision: old_revision }));
         assert_eq!(engine.process_command(Command::MoveQueue { from: 2, to: 0 }, &auth).await, Ok(true));
@@ -6327,7 +6504,7 @@ mod tests {
         note_audio(&mut engine);
         engine.update_position(engine.state.duration_ms);
         assert_eq!(engine.pause(), Ok(true));
-        assert!(engine.on_player_event(PlayerEvent::EndOfTrack { play_request_id: 7, track_id: track_uri() }));
+        assert!(engine.on_player_event(track_ended(&engine, 7)));
         assert_eq!((engine.state.current_index, engine.state.playing), (Some(1), false));
         engine.shutdown();
 
@@ -6341,10 +6518,59 @@ mod tests {
         let next = engine.state.queue[1].uri.clone();
         assert_eq!(engine.preload_row().map(|row| row.uri.clone()), Some(next));
         engine.update_position(engine.state.duration_ms);
-        assert!(engine.on_player_event(PlayerEvent::EndOfTrack { play_request_id: 7, track_id: track_uri() }));
+        assert!(engine.on_player_event(track_ended(&engine, 7)));
         assert_eq!(engine.state.current_index, Some(1));
         assert!(engine.preload_row().is_none());
         engine.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shuffled_repeat_all_restarts_the_only_eligible_row_at_genuine_eof() {
+        for with_other_rows in [false, true] {
+            let (mut engine, _probe, _events) = engine_with_player();
+            engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
+            engine.track_edits = TrackEditStore::in_memory();
+            let mut rows = playback_state(240_000).queue;
+            if with_other_rows {
+                rows.push(contextual_track(QUEUE_IDS[0], "playlist:mix"));
+                rows.push(unavailable_track(QUEUE_IDS[1]));
+                engine.set_playlist_track_excluded("mix", QUEUE_IDS[0], true).unwrap();
+            }
+            engine.state.repeat = RepeatMode::Context;
+            engine.state.shuffle = true;
+            engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), false, false, None, true).unwrap();
+            let end_track = |engine: &mut Engine| {
+                note_audio(engine);
+                engine.update_position(engine.state.duration_ms);
+                let play_request_id = engine.play_request_id.unwrap();
+                assert!(engine.on_player_event(track_ended(engine, play_request_id)));
+                play_request_id
+            };
+            for _ in 0..2 {
+                let metadata = engine.queue_metadata(None).unwrap();
+                assert!(metadata.upcoming.is_empty() && metadata.repeat_current_on_eof);
+                let finished_request = end_track(&mut engine);
+                assert!(engine.state.playing);
+                assert_eq!((engine.state.current_index, engine.state.position_ms), (Some(0), 0));
+                assert_ne!(engine.play_request_id, Some(finished_request));
+            }
+
+            if with_other_rows {
+                let current = engine.current_track().unwrap().id.clone();
+                engine.set_playlist_track_excluded("mix", &current, true).unwrap();
+                assert!(!engine.queue_metadata(None).unwrap().repeat_current_on_eof);
+                end_track(&mut engine);
+            } else {
+                let request = engine.play_request_id.unwrap();
+                assert!(fail_current_row(&mut engine, request));
+                fire_due_retry(&mut engine);
+                let retry = engine.play_request_id.unwrap();
+                assert!(fail_current_row(&mut engine, retry));
+            }
+            assert!(!engine.state.playing, "an excluded or failed row must not repeat");
+            assert_eq!(engine.playlist_queue_status("mix"), "none");
+            engine.shutdown();
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -6513,7 +6739,9 @@ mod tests {
         assert!(engine.preview_track_edit(track, vec![range(3_000, 4_000)], None, 7_000, 2).is_ok());
         engine.play_request_id = Some(9);
         assert!(!engine.on_player_event(PlayerEvent::Playing { play_request_id: 9, track_id: uri.clone(), position_ms: 7_000 }));
-        assert!(engine.on_player_event(PlayerEvent::EndOfTrack { play_request_id: 9, track_id: uri.clone() }));
+        assert!(engine.on_player_event(PlayerEvent::EndOfTrack {
+            play_request_id: 9, track_id: uri.clone(), decoder_revision: engine.audio_revision,
+        }));
         assert!(history_rows(&engine).is_empty());
         engine.shutdown();
         assert!(history_rows(&engine).is_empty());
@@ -7208,7 +7436,7 @@ mod tests {
         engine.state.playing = true;
         assert!(!engine.on_player_event(PlayerEvent::Playing { play_request_id: 7, track_id: track_uri(), position_ms: 0 }));
         engine.update_position(3_000);
-        assert!(engine.on_player_event(PlayerEvent::EndOfTrack { play_request_id: 7, track_id: track_uri() }));
+        assert!(engine.on_player_event(track_ended(&engine, 7)));
         assert!(engine.state.current_index == Some(0) && engine.loading_failed && engine.retry_current_at.is_some());
         assert_eq!(engine.recent_unavailable.len(), 1);
 
@@ -7218,7 +7446,7 @@ mod tests {
         engine.state.playing = true;
         note_audio(&mut engine);
         engine.update_position(engine.state.duration_ms / 2);
-        assert!(engine.on_player_event(PlayerEvent::EndOfTrack { play_request_id: 7, track_id: track_uri() }));
+        assert!(engine.on_player_event(track_ended(&engine, 7)));
         assert!(engine.state.current_index == Some(0) && engine.loading_failed);
 
         // Genuine end-of-track after decoded audio advances cleanly.
@@ -7228,8 +7456,32 @@ mod tests {
         assert!(!engine.on_player_event(PlayerEvent::Playing { play_request_id: 7, track_id: track_uri(), position_ms: 0 }));
         note_audio(&mut engine);
         engine.update_position(engine.state.duration_ms);
-        assert!(engine.on_player_event(PlayerEvent::EndOfTrack { play_request_id: 7, track_id: track_uri() }));
+        assert!(engine.on_player_event(track_ended(&engine, 7)));
         assert!(engine.state.current_index == Some(1) && engine.state.playing && engine.recent_unavailable.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn seek_ignores_buffered_eof_for_its_incumbent_revision_but_accepts_later_eof() {
+        let (mut engine, _probe, _events) = engine_with_player();
+        engine.state = two_track_state();
+        engine.play_queue_index(0).unwrap();
+        let request = engine.play_request_id.unwrap();
+        note_audio(&mut engine);
+        let incumbent_revision = engine.audio_revision;
+        let buffered = track_ended(&engine, request);
+        assert_eq!(engine.seek_transport(12_000), Ok(true));
+        assert_eq!(engine.play_request_id, Some(request));
+        assert_ne!(engine.audio_revision, incumbent_revision);
+
+        assert!(!engine.on_player_event(buffered));
+        assert_eq!((engine.state.current_index, engine.state.position_ms), (Some(0), 12_000));
+        assert!(engine.state.playing && engine.state.error.is_none());
+
+        note_audio(&mut engine);
+        engine.update_position(engine.state.duration_ms);
+        assert!(engine.on_player_event(track_ended(&engine, request)));
+        assert_eq!(engine.state.current_index, Some(1));
+        engine.shutdown();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -7545,7 +7797,7 @@ mod tests {
             cuts: Vec::new(), loop_range: Some(loop_range(1_500, 2_000, 2)),
         });
         note_audio(&mut engine);
-        assert!(!engine.on_player_event(PlayerEvent::EndOfTrack { play_request_id: 7, track_id: track_uri() }));
+        assert!(!engine.on_player_event(track_ended(&engine, 7)));
         assert!(engine.loop_decoder_eof);
         assert!(engine.on_audio_signal(AudioSignal::LoopBoundary { position_ms: 1_500, revision: engine.audio_revision }));
         assert_eq!(engine.state.position_ms, 1_500);
@@ -7559,7 +7811,7 @@ mod tests {
         });
         note_audio(&mut raced);
         raced.loop_jump_pending = true;
-        assert!(raced.on_player_event(PlayerEvent::EndOfTrack { play_request_id: 7, track_id: track_uri() }));
+        assert!(raced.on_player_event(track_ended(&raced, 7)));
         assert_eq!(raced.state.position_ms, 900);
         assert!(!raced.loop_jump_pending);
 
@@ -7584,7 +7836,7 @@ mod tests {
             at_end.reset_loop_pass_for_position(position_ms);
             note_audio(&mut at_end);
             assert_eq!(at_end.loop_pass, 3);
-            assert!(at_end.on_player_event(PlayerEvent::EndOfTrack { play_request_id: 7, track_id: track_uri() }));
+            assert!(at_end.on_player_event(track_ended(&at_end, 7)));
             assert!(!at_end.loop_decoder_eof && !at_end.loop_jump_pending);
             assert_eq!(at_end.state.position_ms, 100_000);
         }
@@ -7747,7 +7999,7 @@ mod tests {
 
         note_audio(&mut engine);
         engine.update_position(engine.state.duration_ms);
-        assert!(engine.on_player_event(PlayerEvent::EndOfTrack { play_request_id: 7, track_id: track_uri() }));
+        assert!(engine.on_player_event(track_ended(&engine, 7)));
         assert_eq!((engine.state.current_index, engine.state.playing, engine.state.playback_speed(), engine.audible_speed), (Some(1), true, 1.5, None));
 
         assert_eq!(engine.set_playback_speed(2.0), Ok(true));
@@ -7757,7 +8009,9 @@ mod tests {
         engine.play_request_id = Some(8);
         note_audio(&mut engine);
         engine.update_position(engine.state.duration_ms);
-        assert!(engine.on_player_event(PlayerEvent::EndOfTrack { play_request_id: 8, track_id: episode }));
+        assert!(engine.on_player_event(PlayerEvent::EndOfTrack {
+            play_request_id: 8, track_id: episode, decoder_revision: engine.audio_revision,
+        }));
         assert_eq!((engine.state.current_index, engine.state.playback_speed()), (Some(2), 1.0));
         engine.shutdown();
     }
@@ -7811,7 +8065,7 @@ mod tests {
         assert!(eof_engine.player.is_some());
         assert!(eof_engine.on_player_signal(PlayerSignal::Event {
             generation: eof_gen,
-            event: PlayerEvent::EndOfTrack { play_request_id: 7, track_id: track_uri() },
+            event: track_ended(&eof_engine, 7),
         }));
         assert_eq!((eof_engine.state.current_index, eof_engine.state.playing, eof_engine.current_needs_load), (Some(1), true, true));
         assert!(eof_engine.play_request_id.is_none() && eof_engine.next_work_deadline() == Some(reconnect));

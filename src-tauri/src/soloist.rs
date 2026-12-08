@@ -8,10 +8,11 @@
 //! `soloist setup-api-key --data-dir ...` over stdin (keeping the key out of
 //! process command lines), and supervised with `--ws 127.0.0.1:0`.
 
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -895,28 +896,6 @@ fn configure_hidden_std(cmd: &mut std::process::Command) {
     }
 }
 
-fn terminate_pid_sync(pid: u32) {
-    #[cfg(windows)]
-    {
-        let mut cmd = std::process::Command::new("taskkill");
-        cmd.args(["/PID", &pid.to_string(), "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        configure_hidden_std(&mut cmd);
-        let _ = cmd.status();
-    }
-    #[cfg(unix)]
-    {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
 /// Probes `soloist --version` synchronously on startup/install.
 pub fn probe_version_sync(binary: &Path) -> Option<String> {
     if !binary.is_file() {
@@ -995,22 +974,25 @@ async fn apply_api_key_to_data_dir(
 // Supervisor & WebSocket client
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 struct ControlState {
     ws_tx: Option<mpsc::Sender<SoloistCommand>>,
+    session_id: u64,
     stop_tx: Option<watch::Sender<bool>>,
-    child: Option<Arc<AsyncMutex<Option<tokio::process::Child>>>>,
-    supervisor_task: Option<tokio::task::JoinHandle<()>>,
+    child: Option<tokio::process::Child>,
+    closed: bool,
 }
 
-impl Default for ControlState {
-    fn default() -> Self {
-        Self {
-            ws_tx: None,
-            stop_tx: None,
-            child: None,
-            supervisor_task: None,
-        }
+impl ControlState {
+    fn stopping(&self) -> bool {
+        self.closed || self.stop_tx.as_ref().is_some_and(|tx| *tx.borrow())
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionEvent {
+    pub(crate) session_id: u64,
+    pub(crate) event: SoloistEvent,
 }
 
 /// Manages the Spotify Soloist binary, API key, background daemon process, and
@@ -1020,12 +1002,13 @@ pub struct SoloistManager {
     http: reqwest::Client,
     status: Mutex<SoloistStatus>,
     status_tx: broadcast::Sender<SoloistStatus>,
-    events_tx: broadcast::Sender<SoloistEvent>,
+    events_tx: broadcast::Sender<SessionEvent>,
     control: Mutex<ControlState>,
+    supervisor_task: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     op_lock: AsyncMutex<()>,
+    binary_install: Arc<AsyncMutex<()>>,
     cache_limit_mb: AtomicU64,
     initial_volume: AtomicU8,
-    child_pid: AtomicU32,
 }
 
 impl SoloistManager {
@@ -1056,10 +1039,11 @@ impl SoloistManager {
             status_tx,
             events_tx,
             control: Mutex::new(ControlState::default()),
+            supervisor_task: AsyncMutex::new(None),
             op_lock: AsyncMutex::new(()),
+            binary_install: Arc::new(AsyncMutex::new(())),
             cache_limit_mb: AtomicU64::new(cache_limit_mb),
             initial_volume: AtomicU8::new(100),
-            child_pid: AtomicU32::new(0),
         })
     }
 
@@ -1071,7 +1055,7 @@ impl SoloistManager {
         self.status_tx.subscribe()
     }
 
-    pub fn subscribe_events(&self) -> broadcast::Receiver<SoloistEvent> {
+    pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<SessionEvent> {
         self.events_tx.subscribe()
     }
 
@@ -1088,6 +1072,10 @@ impl SoloistManager {
         self.control.lock().ws_tx.is_some()
     }
 
+    pub(crate) fn session_id(&self) -> u64 {
+        self.control.lock().session_id
+    }
+
     fn update_status(&self, mutate: impl FnOnce(&mut SoloistStatus)) -> SoloistStatus {
         let (changed, next) = {
             let mut guard = self.status.lock();
@@ -1102,9 +1090,15 @@ impl SoloistManager {
         next
     }
 
-    /// Sends a typed command to the connected Soloist daemon.
-    pub async fn send(&self, command: SoloistCommand) -> Result<(), String> {
-        let tx = self.control.lock().ws_tx.clone();
+    /// Sends only to the session the caller prepared its command for.
+    pub(crate) async fn send(&self, session_id: u64, command: SoloistCommand) -> Result<(), String> {
+        let tx = {
+            let ctl = self.control.lock();
+            if ctl.session_id != session_id {
+                return Err("Spotify Soloist disconnected. Try again in a moment.".to_owned());
+            }
+            ctl.ws_tx.clone()
+        };
         let Some(tx) = tx else {
             return Err(self.not_ready_message());
         };
@@ -1138,26 +1132,27 @@ impl SoloistManager {
     }
 
     /// Enables or disables the managed Soloist daemon.
-    pub async fn set_enabled(self: &Arc<Self>, enabled: bool) -> Result<SoloistStatus, String> {
+    pub(crate) async fn set_enabled(self: &Arc<Self>, enabled: bool) -> SoloistStatus {
         let _op = self.op_lock.lock().await;
         if presentation::active() {
-            return Ok(self.update_status(|s| {
+            return self.update_status(|s| {
                 s.enabled = false;
                 s.state = "off".to_owned();
-            }));
+            });
         }
         if !enabled {
             self.stop_locked().await;
-            return Ok(self.update_status(|s| {
+            return self.update_status(|s| {
                 s.enabled = false;
                 s.state = "off".to_owned();
                 s.logged_in = false;
                 s.is_active = false;
                 s.error.clear();
-            }));
+            });
         }
-        if platform_build().is_none() {
-            return Err("Spotify Soloist has no official build for this platform.".to_owned());
+        let current = self.status();
+        if current.enabled || !current.supported {
+            return current;
         }
         let has_key = self.refresh_has_api_key().await;
         let installed = self.paths.binary.is_file();
@@ -1175,10 +1170,10 @@ impl SoloistManager {
             };
         });
         if !has_key {
-            return Ok(status);
+            return status;
         }
         self.start_supervisor_locked().await;
-        Ok(self.status())
+        self.status()
     }
 
     /// Saves a Soloist API key into the OS credential store, configures Soloist
@@ -1380,27 +1375,9 @@ impl SoloistManager {
     /// Synchronously stops any running Soloist child process on app exit so
     /// no orphan daemon is ever left behind.
     pub fn shutdown_sync(&self) {
-        let (stop_tx, child) = {
-            let mut ctl = self.control.lock();
-            ctl.ws_tx = None;
-            (ctl.stop_tx.take(), ctl.child.take())
-        };
-        if let Some(tx) = stop_tx {
-            let _ = tx.send(true);
-        }
-        let mut killed = false;
-        if let Some(child_lock) = child {
-            if let Ok(mut guard) = child_lock.try_lock() {
-                if let Some(proc) = guard.as_mut() {
-                    let _ = proc.start_kill();
-                    killed = true;
-                }
-            }
-        }
-        let pid = self.child_pid.swap(0, Ordering::AcqRel);
-        if !killed && pid != 0 {
-            terminate_pid_sync(pid);
-        }
+        let mut ctl = self.control.lock();
+        ctl.closed = true;
+        self.request_stop(&mut ctl);
         let _ = std::fs::remove_file(self.paths.ws_addr_path());
         let _ = std::fs::remove_file(self.paths.ws_port_path());
     }
@@ -1416,35 +1393,58 @@ impl SoloistManager {
             .is_some()
     }
 
+    fn request_stop(&self, ctl: &mut ControlState) {
+        if let Some(tx) = &ctl.stop_tx {
+            tx.send_replace(true);
+        }
+        self.end_session(ctl);
+        if let Some(child) = ctl.child.as_mut() {
+            let _ = child.start_kill();
+        }
+    }
+
+    fn end_session(&self, ctl: &mut ControlState) {
+        if ctl.ws_tx.take().is_none() {
+            return;
+        }
+        // Advance on disconnect, before any replacement session can be used.
+        ctl.session_id = ctl.session_id.wrapping_add(1);
+        self.update_status(|s| {
+            s.logged_in = false;
+            s.is_active = false;
+        });
+        let _ = self.events_tx.send(SessionEvent {
+            session_id: ctl.session_id,
+            event: SoloistEvent::Disconnected,
+        });
+    }
+
     async fn stop_locked(&self) {
-        let (stop_tx, task, child) = {
-            let mut ctl = self.control.lock();
-            ctl.ws_tx = None;
-            (
-                ctl.stop_tx.take(),
-                ctl.supervisor_task.take(),
-                ctl.child.take(),
-            )
-        };
-        if let Some(tx) = stop_tx {
-            let _ = tx.send(true);
+        self.request_stop(&mut self.control.lock());
+        let mut task = self.supervisor_task.lock().await;
+        if let Some(handle) = task.as_mut() {
+            let _ = handle.await;
+            *task = None;
         }
-        if let Some(child_lock) = child {
-            let mut guard = child_lock.lock().await;
-            if let Some(proc) = guard.as_mut() {
-                let _ = proc.kill().await;
-            }
+        // A stopped supervisor may have dispatched extraction to the blocking
+        // pool. Don't let it race the next lifecycle operation.
+        let _install = self.binary_install.lock().await;
+    }
+
+    /// Holds the lifecycle lock so a backend change cannot restart the daemon
+    /// halfway through audio cache deletion.
+    pub(crate) async fn with_cache_stopped<T, F: Future<Output = T>>(
+        self: &Arc<Self>,
+        clear: F,
+    ) -> T {
+        let _op = self.op_lock.lock().await;
+        self.stop_locked().await;
+        let result = clear.await;
+        let status = self.status();
+        if status.enabled && status.has_api_key {
+            self.start_supervisor_locked().await;
         }
-        if let Some(mut handle) = task {
-            if tokio::time::timeout(Duration::from_secs(3), &mut handle)
-                .await
-                .is_err()
-            {
-                handle.abort();
-            }
-        }
-        let _ = tokio::fs::remove_file(self.paths.ws_addr_path()).await;
-        let _ = tokio::fs::remove_file(self.paths.ws_port_path()).await;
+        result
     }
 
     async fn fetch_archive(&self, url: &str, phase: &str) -> Result<(Vec<u8>, Option<String>), String> {
@@ -1479,15 +1479,18 @@ impl SoloistManager {
         let (bytes, release_tag) = self.fetch_archive(build.url, phase).await?;
         let dest = self.paths.binary.clone();
         let binary_name = build.binary_name;
+        let tag_path = self.paths.release_tag_path();
+        let install = Arc::clone(&self.binary_install).lock_owned().await;
         let version = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let _install = install;
             extract_binary_from_archive(&bytes, binary_name, &dest)?;
+            if let Some(tag) = release_tag {
+                let _ = std::fs::write(tag_path, tag);
+            }
             Ok(probe_version_sync(&dest).unwrap_or_default())
         })
         .await
         .map_err(|e| format!("Soloist extraction task failed: {e}"))??;
-        if let Some(tag) = release_tag {
-            let _ = tokio::fs::write(self.paths.release_tag_path(), tag).await;
-        }
         log::info(&format!("installed Spotify Soloist: {version}"));
         self.update_status(|s| {
             s.installed = true;
@@ -1516,18 +1519,35 @@ impl SoloistManager {
     }
 
     async fn start_supervisor_locked(self: &Arc<Self>) {
-        self.stop_locked().await;
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let manager = Arc::clone(self);
-        let handle = tokio::spawn(async move {
-            manager.run_supervisor(stop_rx).await;
-        });
-        let mut ctl = self.control.lock();
-        ctl.stop_tx = Some(stop_tx);
-        ctl.supervisor_task = Some(handle);
+        self.start_task_locked(Self::run_supervisor).await;
     }
 
-    async fn run_supervisor(self: Arc<Self>, mut stop_rx: watch::Receiver<bool>) {
+    async fn start_task_locked<F: Future<Output = ()> + Send + 'static>(
+        self: &Arc<Self>,
+        run: impl FnOnce(Arc<Self>) -> F,
+    ) {
+        self.stop_locked().await;
+        let mut task = self.supervisor_task.lock().await;
+        let mut ctl = self.control.lock();
+        if ctl.closed {
+            return;
+        }
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        ctl.stop_tx = Some(stop_tx);
+        let run = run(Arc::clone(self));
+        let manager = Arc::clone(self);
+        *task = Some(tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => {}
+                _ = run => {}
+            }
+            manager.end_session(&mut manager.control.lock());
+            manager.kill_child().await;
+        }));
+    }
+
+    async fn run_supervisor(self: Arc<Self>) {
         if !self.paths.binary.is_file() {
             if let Err(error) = self.download_and_extract("downloading").await {
                 log::error(&format!("Soloist download failed: {error}"));
@@ -1546,9 +1566,6 @@ impl SoloistManager {
                 });
             }
         }
-        if *stop_rx.borrow() {
-            return;
-        }
         if let Err(error) = self.ensure_key_applied().await {
             log::error(&format!("Soloist key setup failed: {error}"));
             self.update_status(|s| {
@@ -1561,7 +1578,7 @@ impl SoloistManager {
         let mut crash_count: u32 = 0;
         let mut updated_for_expiry = false;
 
-        while !*stop_rx.borrow() {
+        loop {
             self.update_status(|s| {
                 s.state = "starting".to_owned();
                 s.logged_in = false;
@@ -1602,20 +1619,25 @@ impl SoloistManager {
                 .kill_on_drop(true);
             configure_hidden(&mut cmd);
 
-            let mut child = match cmd.spawn() {
-                Ok(child) => child,
-                Err(error) => {
-                    self.set_supervisor_error(format!(
-                        "Could not start Spotify Soloist: {error}"
-                    ));
+            let (stdout, stderr) = {
+                let mut ctl = self.control.lock();
+                if ctl.stopping() {
                     return;
                 }
+                let mut child = match cmd.spawn() {
+                    Ok(child) => child,
+                    Err(error) => {
+                        self.set_supervisor_error(format!("Could not start Spotify Soloist: {error}"));
+                        return;
+                    }
+                };
+                let pipes = (child.stdout.take(), child.stderr.take());
+                ctl.child = Some(child);
+                pipes
             };
-            self.child_pid
-                .store(child.id().unwrap_or(0), Ordering::Release);
 
             let last_stderr = Arc::new(Mutex::new(String::new()));
-            if let Some(stderr) = child.stderr.take() {
+            if let Some(stderr) = stderr {
                 let last = Arc::clone(&last_stderr);
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(stderr).lines();
@@ -1628,7 +1650,7 @@ impl SoloistManager {
                     }
                 });
             }
-            if let Some(stdout) = child.stdout.take() {
+            if let Some(stdout) = stdout {
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(stdout).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
@@ -1640,20 +1662,11 @@ impl SoloistManager {
                 });
             }
 
-            let child_slot = Arc::new(AsyncMutex::new(Some(child)));
-            self.control.lock().child = Some(Arc::clone(&child_slot));
-
-            let discovered = self
-                .wait_for_ws_endpoint(&child_slot, &mut stop_rx)
-                .await;
-
-            match discovered {
-                WsDiscovery::Stopped => {
-                    self.kill_child(&child_slot).await;
-                    return;
-                }
+            match self.wait_for_ws_endpoint().await {
                 WsDiscovery::Exited(code) => {
-                    self.control.lock().child = None;
+                    if self.control.lock().stopping() {
+                        return;
+                    }
                     if code == Some(EXPIRED_EXIT_CODE) && !updated_for_expiry {
                         log::info("Spotify Soloist build expired (exit code 10); updating automatically");
                         updated_for_expiry = true;
@@ -1682,11 +1695,10 @@ impl SoloistManager {
                         self.set_supervisor_error(message);
                         return;
                     }
-                    self.sleep_or_stop(Duration::from_secs(u64::from(crash_count) * 2), &mut stop_rx).await;
+                    tokio::time::sleep(Duration::from_secs(u64::from(crash_count) * 2)).await;
                     continue;
                 }
                 WsDiscovery::TimedOut => {
-                    self.kill_child(&child_slot).await;
                     self.set_supervisor_error(
                         "Spotify Soloist started but did not open its local WebSocket API."
                             .to_owned(),
@@ -1696,37 +1708,23 @@ impl SoloistManager {
                 WsDiscovery::Ready(ws_url) => {
                     log::info(&format!("connecting to Spotify Soloist at {ws_url}"));
                     let session_started = Instant::now();
-                    let session_end = self.run_ws_session(&ws_url, &mut stop_rx).await;
-                    if session_end == WsEnd::Stopped || *stop_rx.borrow() {
-                        self.kill_child(&child_slot).await;
-                        return;
+                    self.run_ws_session(&ws_url).await;
+                    {
+                        let mut ctl = self.control.lock();
+                        self.end_session(&mut ctl);
+                        if ctl.stopping() {
+                            return;
+                        }
                     }
-                    self.control.lock().ws_tx = None;
-                    let _ = self.events_tx.send(SoloistEvent::Disconnected);
                     if session_started.elapsed() >= Duration::from_secs(5) {
                         crash_count = 0;
                     }
 
                     // Give an exiting daemon (e.g., 90-day expiry exit code 10) a brief
                     // window to finish exiting before forcefully killing it.
-                    let exit_code = {
-                        let mut guard = child_slot.lock().await;
-                        if let Some(proc) = guard.as_mut() {
-                            match tokio::time::timeout(Duration::from_millis(300), proc.wait()).await {
-                                Ok(Ok(status)) => {
-                                    *guard = None;
-                                    Some(status.code())
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        }
-                    };
+                    let exit_code = self.wait_for_child_exit().await;
 
                     if let Some(code) = exit_code {
-                        self.child_pid.store(0, Ordering::Release);
-                        self.control.lock().child = None;
                         if code == Some(EXPIRED_EXIT_CODE) && !updated_for_expiry {
                             log::info("Spotify Soloist build expired; updating automatically");
                             updated_for_expiry = true;
@@ -1748,10 +1746,19 @@ impl SoloistManager {
                             });
                             return;
                         }
-                        self.sleep_or_stop(Duration::from_secs(2), &mut stop_rx).await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
                     } else {
                         // Daemon is still running; terminate and restart cleanly.
-                        self.kill_child(&child_slot).await;
+                        {
+                            let mut ctl = self.control.lock();
+                            if let Some(proc) = ctl.child.as_mut() {
+                                let _ = proc.start_kill();
+                            }
+                        }
+                        if self.wait_for_child_exit().await.is_none() {
+                            self.set_supervisor_error("Could not stop Spotify Soloist after losing its local API.".to_owned());
+                            return;
+                        }
                         crash_count += 1;
                         if crash_count > MAX_CRASH_RETRIES {
                             self.set_supervisor_error(
@@ -1759,7 +1766,7 @@ impl SoloistManager {
                             );
                             return;
                         }
-                        self.sleep_or_stop(Duration::from_secs(1), &mut stop_rx).await;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
             }
@@ -1775,35 +1782,46 @@ impl SoloistManager {
         });
     }
 
-    async fn kill_child(&self, child_slot: &Arc<AsyncMutex<Option<tokio::process::Child>>>) {
-        let mut guard = child_slot.lock().await;
-        if let Some(mut proc) = guard.take() {
-            let _ = proc.kill().await;
+    async fn kill_child(&self) {
+        let child = {
+            let mut ctl = self.control.lock();
+            // Never take a live child out of reach of synchronous shutdown
+            // without first terminating it through the owned process handle.
+            if let Some(proc) = ctl.child.as_mut() {
+                let _ = proc.start_kill();
+            }
+            ctl.child.take()
+        };
+        if let Some(mut proc) = child {
             let _ = proc.wait().await;
         }
-        self.child_pid.store(0, Ordering::Release);
-        self.control.lock().child = None;
         let _ = tokio::fs::remove_file(self.paths.ws_addr_path()).await;
         let _ = tokio::fs::remove_file(self.paths.ws_port_path()).await;
     }
 
-    async fn sleep_or_stop(&self, duration: Duration, stop_rx: &mut watch::Receiver<bool>) {
-        tokio::select! {
-            _ = tokio::time::sleep(duration) => {}
-            _ = stop_rx.changed() => {}
+    fn reap_child_if_exited(&self) -> Option<Option<i32>> {
+        let mut ctl = self.control.lock();
+        let status = ctl.child.as_mut()?.try_wait().ok()??;
+        ctl.child = None;
+        Some(status.code())
+    }
+
+    async fn wait_for_child_exit(&self) -> Option<Option<i32>> {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        loop {
+            if let Some(code) = self.reap_child_if_exited() {
+                return Some(code);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(WS_DISCOVERY_POLL).await;
         }
     }
 
-    async fn wait_for_ws_endpoint(
-        &self,
-        child_slot: &Arc<AsyncMutex<Option<tokio::process::Child>>>,
-        stop_rx: &mut watch::Receiver<bool>,
-    ) -> WsDiscovery {
+    async fn wait_for_ws_endpoint(&self) -> WsDiscovery {
         let deadline = Instant::now() + WS_DISCOVERY_TIMEOUT;
         loop {
-            if *stop_rx.borrow() {
-                return WsDiscovery::Stopped;
-            }
             if let (Ok(addr), Ok(port)) = (
                 tokio::fs::read_to_string(self.paths.ws_addr_path()).await,
                 tokio::fs::read_to_string(self.paths.ws_port_path()).await,
@@ -1814,32 +1832,20 @@ impl SoloistManager {
                     return WsDiscovery::Ready(format!("ws://{addr}:{port}"));
                 }
             }
-            {
-                let mut guard = child_slot.lock().await;
-                if let Some(proc) = guard.as_mut() {
-                    if let Ok(Some(status)) = proc.try_wait() {
-                        *guard = None;
-                        return WsDiscovery::Exited(status.code());
-                    }
-                }
+            if let Some(code) = self.reap_child_if_exited() {
+                return WsDiscovery::Exited(code);
             }
             if Instant::now() >= deadline {
                 return WsDiscovery::TimedOut;
             }
-            tokio::select! {
-                _ = tokio::time::sleep(WS_DISCOVERY_POLL) => {}
-                _ = stop_rx.changed() => return WsDiscovery::Stopped,
-            }
+            tokio::time::sleep(WS_DISCOVERY_POLL).await;
         }
     }
 
-    async fn run_ws_session(&self, ws_url: &str, stop_rx: &mut watch::Receiver<bool>) -> WsEnd {
+    async fn run_ws_session(&self, ws_url: &str) {
         let mut stream = None;
         for attempt in 0..5u8 {
-            match tokio::select! {
-                res = tokio_tungstenite::connect_async(ws_url) => res,
-                _ = stop_rx.changed() => return WsEnd::Stopped,
-            } {
+            match tokio_tungstenite::connect_async(ws_url).await {
                 Ok((ws, _)) => {
                     stream = Some(ws);
                     break;
@@ -1847,22 +1853,25 @@ impl SoloistManager {
                 Err(error) => {
                     if attempt == 4 {
                         log::warn(&format!("could not connect to Soloist WebSocket {ws_url}: {error}"));
-                        return WsEnd::Dropped;
+                        return;
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(80)) => {}
-                        _ = stop_rx.changed() => return WsEnd::Stopped,
-                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
                 }
             }
         }
         let Some(stream) = stream else {
-            return WsEnd::Dropped;
+            return;
         };
 
         let (mut write, mut read) = stream.split();
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SoloistCommand>(64);
-        self.control.lock().ws_tx = Some(cmd_tx);
+        {
+            let mut ctl = self.control.lock();
+            if ctl.stopping() {
+                return;
+            }
+            ctl.ws_tx = Some(cmd_tx);
+        }
 
         // Request auth_state proactively (Soloist also sends it on connect).
         let _ = write
@@ -1877,15 +1886,11 @@ impl SoloistManager {
 
         loop {
             tokio::select! {
-                _ = stop_rx.changed() => {
-                    let _ = write.send(Message::Close(None)).await;
-                    return WsEnd::Stopped;
-                }
                 cmd = cmd_rx.recv() => {
-                    let Some(cmd) = cmd else { return WsEnd::Stopped; };
+                    let Some(cmd) = cmd else { return; };
                     for frame in encode_commands(&cmd) {
                         if write.send(Message::Text(frame.into())).await.is_err() {
-                            return WsEnd::Dropped;
+                            return;
                         }
                     }
                 }
@@ -1893,15 +1898,21 @@ impl SoloistManager {
                     match incoming {
                         Some(Ok(Message::Text(text))) => {
                             if let Some(event) = parse_event(&text) {
+                                let ctl = self.control.lock();
+                                if ctl.stopping() {
+                                    return;
+                                }
                                 self.apply_event_to_status(&event);
-                                let _ = self.events_tx.send(event);
+                                let _ = self.events_tx.send(SessionEvent {
+                                    session_id: ctl.session_id,
+                                    event,
+                                });
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
                             let _ = write.send(Message::Pong(payload)).await;
                         }
-                        Some(Ok(Message::Close(_))) | None => return WsEnd::Dropped,
-                        Some(Err(_)) => return WsEnd::Dropped,
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
                         Some(Ok(_)) => {}
                     }
                 }
@@ -1953,26 +1964,19 @@ impl SoloistManager {
         }
     }
 
-    /// Test helper: connects directly to an external/mock WebSocket server
-    /// without spawning a real Soloist binary.
+    /// Runs the real session lifecycle against a local test WebSocket.
     #[cfg(test)]
-    pub(crate) async fn connect_ws_for_test(
-        self: &Arc<Self>,
-        ws_url: String,
-    ) -> watch::Sender<bool> {
-        let (stop_tx, mut stop_rx) = watch::channel(false);
-        let manager = Arc::clone(self);
-        tokio::spawn(async move {
-            let _ = manager.run_ws_session(&ws_url, &mut stop_rx).await;
-            manager.control.lock().ws_tx = None;
-        });
+    pub(crate) async fn connect_ws_for_test(self: &Arc<Self>, ws_url: String) {
+        let _op = self.op_lock.lock().await;
+        self.start_task_locked(move |manager| async move {
+            manager.run_ws_session(&ws_url).await;
+        }).await;
         for _ in 0..40 {
             if self.is_connected() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        stop_tx
     }
 }
 
@@ -1999,13 +2003,6 @@ enum WsDiscovery {
     Ready(String),
     Exited(Option<i32>),
     TimedOut,
-    Stopped,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WsEnd {
-    Stopped,
-    Dropped,
 }
 
 #[cfg(test)]
@@ -2268,7 +2265,7 @@ mod tests {
         ));
         let manager = SoloistManager::new(root.clone(), 1024);
         let mut events = manager.subscribe_events();
-        let stop = manager.connect_ws_for_test(format!("ws://{addr}")).await;
+        manager.connect_ws_for_test(format!("ws://{addr}")).await;
 
         // First auth_state (unpaired)
         let first = tokio::time::timeout(Duration::from_secs(2), events.recv())
@@ -2276,7 +2273,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(
-            first,
+            first.event,
             SoloistEvent::AuthState {
                 logged_in: false,
                 ..
@@ -2289,7 +2286,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(
-            second,
+            second.event,
             SoloistEvent::AuthState {
                 logged_in: true,
                 is_active: true,
@@ -2299,11 +2296,11 @@ mod tests {
         assert_eq!(manager.status().state, "ready");
 
         manager
-            .send(SoloistCommand::PlayUri("spotify:track:abc123".into()))
+            .send(manager.session_id(), SoloistCommand::PlayUri("spotify:track:abc123".into()))
             .await
             .unwrap();
         manager
-            .send(SoloistCommand::SetRepeat("track".into()))
+            .send(manager.session_id(), SoloistCommand::SetRepeat("track".into()))
             .await
             .unwrap();
 
@@ -2311,7 +2308,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let _ = stop.send(true);
+        manager.stop_locked().await;
 
         let frames = received.lock().clone();
         assert_eq!(frames[0]["command"], "get_auth_state");
@@ -2323,5 +2320,59 @@ mod tests {
         assert_eq!(frames[3]["enabled"], true);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn early_daemon_exit_leaves_no_child_for_shutdown() {
+        let root = std::env::temp_dir().join(format!("spotifine-soloist-early-exit-{}", std::process::id()));
+        let manager = SoloistManager::new(root, 1024);
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--list").stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+        configure_hidden(&mut cmd);
+        manager.control.lock().child = Some(cmd.spawn().unwrap());
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), manager.wait_for_ws_endpoint()).await.unwrap(),
+            WsDiscovery::Exited(Some(0))
+        ));
+        assert!(manager.control.lock().child.is_none(), "endpoint discovery reaped the owned process");
+        manager.shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn websocket_stop_and_close_emit_one_disconnect_and_fence_old_commands() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut first = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            close_rx.await.unwrap();
+            let _ = first.close(None).await;
+
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut second = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            second.next().await.unwrap().unwrap(); // get_auth_state
+            let frame = second.next().await.unwrap().unwrap().into_text().unwrap();
+            let command: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(command["uri"], "spotify:track:current");
+        });
+        let root = std::env::temp_dir().join(format!("spotifine-soloist-stop-{}", std::process::id()));
+        let manager = SoloistManager::new(root, 1024);
+        let mut events = manager.subscribe_events();
+        manager.connect_ws_for_test(url.clone()).await;
+        let first = manager.session_id();
+        close_tx.send(()).unwrap();
+        manager.stop_locked().await;
+
+        let disconnected = events.try_recv().unwrap();
+        assert_eq!(disconnected.event, SoloistEvent::Disconnected);
+        assert!(events.try_recv().is_err(), "close and stop must not end the same session twice");
+
+        manager.connect_ws_for_test(url).await;
+        assert!(manager.send(first, SoloistCommand::Play).await.is_err());
+        manager.send(disconnected.session_id, SoloistCommand::PlayUri("spotify:track:current".into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
+        manager.stop_locked().await;
     }
 }

@@ -52,25 +52,12 @@ pub async fn check_for_update(webview: tauri::Webview) -> Result<Option<Value>, 
     let updater = {
         let app = webview.app_handle().clone();
         updater.on_before_exit(move || {
-            if let (Some(router), Some(client)) = (
-                app.try_state::<Arc<PlaybackRouter>>(),
-                app.try_state::<Arc<EngineHost>>(),
-            ) {
-                if let Some((index, position_ms)) = router.soloist_exit_cursor() {
-                    let _ = tauri::async_runtime::block_on(async {
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_millis(300),
-                            client.set_queue_cursor(index, position_ms, true),
-                        )
-                        .await;
-                    });
-                }
-            }
+            crate::checkpoint_soloist_cursor(&app);
             if let Some(soloist) = app.try_state::<Arc<SoloistManager>>() {
                 soloist.shutdown_sync();
             }
             if let Some(client) = app.try_state::<Arc<EngineHost>>() {
-                client.checkpoint_for_update();
+                crate::release_runtime_worker(|| client.checkpoint_for_update());
             }
         })
     };
@@ -1549,7 +1536,6 @@ pub struct BackendUpdate {
 pub async fn set_playback_backend(
     app: AppHandle,
     router: State<'_, Arc<PlaybackRouter>>,
-    soloist: State<'_, Arc<SoloistManager>>,
     backend: String,
 ) -> Result<BackendUpdate, String> {
     let normalized = match backend.trim() {
@@ -1562,10 +1548,19 @@ pub async fn set_playback_backend(
         return Err("Spotify Soloist has no official build for this platform.".to_owned());
     }
     let backend_owned = normalized.to_owned();
-    router.set_soloist_backend(&app, use_soloist).await?;
-    let settings = update_app_settings_async(move |s| s.playback_backend = backend_owned).await?;
-    let status = soloist.inner().set_enabled(use_soloist).await?;
-    Ok(BackendUpdate { settings, soloist: status })
+    let router = router.inner().clone();
+    // Keep ownership of the transition through persistence and daemon setup
+    // even if the IPC caller disappears while the settings write is running.
+    tauri::async_runtime::spawn(async move {
+        let (settings, soloist) = router.set_soloist_backend(
+            &app,
+            use_soloist,
+            update_app_settings_async(move |s| s.playback_backend = backend_owned),
+        ).await?;
+        Ok(BackendUpdate { settings, soloist })
+    })
+    .await
+    .map_err(|error| format!("could not switch playback engine: {error}"))?
 }
 
 #[tauri::command]
@@ -1726,33 +1721,26 @@ pub async fn clear_cache(
                 match kind.as_str() {
                     "audio" => {
                         client.clear_audio_cache().await?;
-                        let was_enabled = soloist.as_ref().is_some_and(|s| s.status().enabled);
-                        if let Some(s) = soloist.as_ref() {
-                            if was_enabled {
-                                let _ = s.set_enabled(false).await;
-                            }
-                        }
-                        let soloist_dirs = [
-                            crate::app::soloist_dir().join("cache"),
-                            crate::app::soloist_dir().join("data").join("cache").join("Storage"),
-                        ];
-                        let clear_res = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-                            for dir in &soloist_dirs {
-                                if dir.exists() {
-                                    clear_cache_directory(dir, &[])?;
+                        let clear = async {
+                            tauri::async_runtime::spawn_blocking(move || {
+                                for dir in [
+                                    crate::app::soloist_dir().join("cache"),
+                                    crate::app::soloist_dir().join("data").join("cache").join("Storage"),
+                                ] {
+                                    if dir.exists() {
+                                        clear_cache_directory(&dir, &[])?;
+                                    }
                                 }
-                            }
-                            Ok(())
-                        })
-                        .await
-                        .map_err(|error| format!("could not clear Soloist cache: {error}"))?;
-                        if let Some(s) = soloist.as_ref() {
-                            let still_soloist = crate::app::load_app_settings().playback_backend == "soloist";
-                            if was_enabled && still_soloist {
-                                let _ = s.set_enabled(true).await;
-                            }
+                                Ok(())
+                            })
+                            .await
+                            .map_err(|error| format!("could not clear Soloist cache: {error}"))?
+                        };
+                        if let Some(soloist) = soloist {
+                            soloist.with_cache_stopped(clear).await
+                        } else {
+                            clear.await
                         }
-                        clear_res
                     }
                     _ => {
                         let root = data_dir().join("covers");

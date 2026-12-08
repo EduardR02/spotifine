@@ -181,7 +181,8 @@ impl PlaylistRun {
         let mut pool: Vec<_> = self.shuffle_pool.iter().copied().filter_map(map)
             .filter(|&index| !rows[index].unavailable).collect();
         let old_loop = self.rows[self.current].effective_edit.as_ref().and_then(|edit| edit.loop_range);
-        let retained_current = map(self.current).filter(|&index| preview_restore || eligible(&rows[index]));
+        let mapped_current = map(self.current);
+        let retained_current = mapped_current.filter(|&index| preview_restore || eligible(&rows[index]));
         let continuation = retained_current.and_then(|index| {
             let row = &rows[index];
             let cuts = row.effective_edit.as_ref().map_or(&[][..], |edit| edit.cuts.as_slice());
@@ -206,22 +207,30 @@ impl PlaylistRun {
         let (current, position) = if let Some(continuation) = continuation {
             continuation
         } else if self.shuffle {
-            let offset = pool.iter().rposition(|&index| eligible(&rows[index])).or_else(|| {
-                if self.repeat != RepeatMode::Context { return None; }
-                // There is nothing left to hear this lap. Start a new one
-                // from the retained rows, including those that may be unskipped later.
-                pool = (0..rows.len()).filter(|&index| !rows[index].unavailable).collect();
+            let mut offset = pool.iter().rposition(|&index| eligible(&rows[index]));
+            if offset.is_none() && self.repeat == RepeatMode::Context {
+                // Match a live fresh lap: keep skipped rows, but don't immediately repeat the incumbent.
+                pool.clear();
+                pool.extend((0..rows.len()).filter(|&index| {
+                    Some(index) != mapped_current && !rows[index].unavailable
+                }));
                 for index in (1..pool.len()).rev() {
                     pool.swap(index, next_random(random_state) as usize % (index + 1));
                 }
-                pool.iter().rposition(|&index| eligible(&rows[index]))
-            })?;
-            (pool.remove(offset), None)
+                offset = pool.iter().rposition(|&index| eligible(&rows[index]));
+            }
+            let next = match offset {
+                Some(offset) => pool.remove(offset),
+                None if self.repeat == RepeatMode::Context => retained_current?,
+                None => return None,
+            };
+            (next, None)
         } else {
             let next = (self.current + 1..self.rows.len())
                 .chain((0..self.current).take(if self.repeat == RepeatMode::Context { self.current } else { 0 }))
                 .filter_map(map)
-                .find(|&index| eligible(&rows[index]))?;
+                .find(|&index| eligible(&rows[index]))
+                .or_else(|| if self.repeat == RepeatMode::Context { retained_current } else { None })?;
             (next, None)
         };
         let history = self.history.iter().copied().filter_map(map).collect();

@@ -29,8 +29,8 @@ export function watchHazeBackdrop(fn) {
   return () => backdropListeners.delete(fn);
 }
 
-export function shiftHaze(edge, cancel = false) {
-  onShift?.(edge, cancel);
+export function shiftHaze(edge) {
+  onShift?.(edge);
 }
 
 export function watchShift(fn) {
@@ -57,7 +57,7 @@ export function frost(node) {
     destroy() {
       planes.delete(node);
       resizes?.unobserve(node);
-      trace();
+      refreshFrost();
     },
   };
 }
@@ -65,19 +65,19 @@ export function frost(node) {
 export function watchFrost(clip) {
   onClip = clip;
   lastClip = null;
-  resizes = new ResizeObserver(trace);
+  resizes = new ResizeObserver(refreshFrost);
   for (const el of planes) resizes.observe(el);
-  window.addEventListener("resize", trace);
-  trace();
+  window.addEventListener("resize", refreshFrost);
+  refreshFrost();
   return () => {
     onClip = null;
     resizes.disconnect();
     resizes = null;
-    window.removeEventListener("resize", trace);
+    window.removeEventListener("resize", refreshFrost);
   };
 }
 
-function trace() {
+export function refreshFrost() {
   if (!onClip) return;
   const parts = [];
   const boxes = [];
