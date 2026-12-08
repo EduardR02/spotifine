@@ -31,7 +31,7 @@
   } from "../lib/personal.svelte.js";
   import {
     soloist, setPlaybackBackend, saveSoloistApiKey, clearSoloistApiKey,
-    installOrUpdateSoloist, resetSoloistSession,
+    installOrUpdateSoloist, resetSoloistSession, consumeBannerSoloistSwitch,
   } from "../lib/soloist.svelte.js";
 
   const REDIRECT_URI = "http://127.0.0.1:5589/personal-api/callback";
@@ -55,14 +55,12 @@
   let backendError = $state("");
   let playbackEngineSection = $state(null);
   let soloistKeyInput = $state(null);
-  let autoSwitchedFromBanner = false;
   $effect(() => () => clearTimeout(soloistUpdateTimer));
 
   $effect(() => {
     if (route.name !== "settings" || route.id !== "playback-engine" || !settingsState.loaded) return;
     untrack(() => {
-      if (!autoSwitchedFromBanner && currentBackend !== "soloist" && !presentation.name && soloist.status?.supported !== false) {
-        autoSwitchedFromBanner = true;
+      if (consumeBannerSoloistSwitch() && currentBackend !== "soloist" && !presentation.name && soloist.status?.supported === true) {
         switchBackend("soloist");
       }
       tick().then(() => {
@@ -70,6 +68,12 @@
         soloistKeyInput?.focus();
       });
     });
+  });
+
+  $effect(() => {
+    if (soloistState === "ready" || soloistState === "needs_pairing") {
+      soloistError = "";
+    }
   });
 
   const currentBackend = $derived(requestedBackend ?? appSettings?.playback_backend ?? "builtin");
@@ -83,12 +87,13 @@
   const soloistPending = $derived(["downloading", "starting", "updating", "needs_pairing"].includes(soloistState));
 
   async function switchBackend(backend) {
-    if (!settingsState.loaded || backendSwitching || backend === currentBackend) return;
+    if (!settingsState.loaded || backendSwitching || !!soloistBusy || backend === currentBackend) return;
     backendSwitching = true;
     requestedBackend = backend;
     backendError = "";
     soloistError = "";
     soloistUpdateNote = "";
+    clearTimeout(soloistUpdateTimer);
     try {
       await setPlaybackBackend(backend);
     } catch (error) {
@@ -100,7 +105,7 @@
   }
 
   async function soloistAction(kind, action) {
-    if (soloistBusy) return;
+    if (soloistBusy || backendSwitching) return;
     soloistBusy = kind;
     soloistError = "";
     soloistUpdateNote = "";
@@ -495,7 +500,7 @@
             label="Playback engine"
             options={BACKENDS}
             value={currentBackend}
-            disabled={!settingsState.loaded || backendSwitching || !!presentation.name || soloist.status?.supported === false}
+            disabled={!settingsState.loaded || backendSwitching || !!soloistBusy || !!presentation.name || soloist.status?.supported === false}
             onchange={switchBackend}
           />
         </div>
@@ -534,7 +539,7 @@
                 placeholder={soloist.status?.has_api_key ? "Saved in system credential store" : "Paste your Soloist API key"}
                 autocomplete="off"
                 spellcheck="false"
-                disabled={!!soloistBusy || !!presentation.name}
+                disabled={!!soloistBusy || backendSwitching || !!presentation.name}
               />
               {#if soloistKey.length > 0}
                 <button
@@ -550,11 +555,11 @@
                 </button>
               {/if}
             </span>
-            <button type="submit" class="pill accent" disabled={!!soloistBusy || !soloistKey.trim() || !!presentation.name}>
+            <button type="submit" class="pill accent" disabled={!!soloistBusy || backendSwitching || !soloistKey.trim() || !!presentation.name}>
               {soloistBusy === "key" ? "Saving…" : "Save"}
             </button>
             {#if soloist.status?.has_api_key}
-              <button type="button" class="pill" disabled={!!soloistBusy || !!presentation.name} onclick={() => soloistAction("clear", clearSoloistApiKey)}>Remove</button>
+              <button type="button" class="pill" disabled={!!soloistBusy || backendSwitching || !!presentation.name} onclick={() => soloistAction("clear", clearSoloistApiKey)}>Remove</button>
             {/if}
           </div>
         </form>
@@ -565,7 +570,7 @@
               class="v status"
               class:ok={soloistState === "ready"}
               class:pending={soloistPending}
-              class:bad={soloistState === "error" || !!(soloistError || soloist.error)}
+              class:bad={soloistState === "error" || !!soloist.error}
             >
               <span class="status-dot"></span>
               <span class="k status-text">
@@ -577,10 +582,8 @@
                 {:else if soloistState === "setup_required"}API key required
                 {:else if soloistState === "error"}Could not start Spotify Soloist
                 {:else}Standby{/if}
+                {#if soloist.status?.version}<span class="soloist-version"> · {soloist.status.version}</span>{/if}
               </span>
-              {#if soloist.status?.version}
-                <span class="soloist-version">· {soloist.status.version}</span>
-              {/if}
             </div>
             {#if soloistUpdateNote}
               <div class="d soloist-note" role="status">{soloistUpdateNote}</div>
@@ -591,12 +594,12 @@
           </div>
           <div class="set-ctl">
             {#if soloist.status?.logged_in}
-              <button class="pill" disabled={!!soloistBusy || soloistPending || !!presentation.name} onclick={() => soloistAction("repair", resetSoloistSession)}>
+              <button class="pill" disabled={!!soloistBusy || backendSwitching || soloistPending || !!presentation.name} onclick={() => soloistAction("repair", resetSoloistSession)}>
                 {soloistBusy === "repair" ? "Resetting…" : "Re-pair"}
               </button>
             {/if}
             {#if soloist.status?.has_api_key}
-              <button class="pill" disabled={!!soloistBusy || soloistState === "downloading" || soloistState === "updating" || !!presentation.name} onclick={() => soloistAction("update", installOrUpdateSoloist)}>
+              <button class="pill" disabled={!!soloistBusy || backendSwitching || soloistState === "downloading" || soloistState === "updating" || !!presentation.name} onclick={() => soloistAction("update", installOrUpdateSoloist)}>
                 {#if soloistBusy === "update"}Checking…
                 {:else if soloist.status?.installed}Check for updates
                 {:else}Download now{/if}

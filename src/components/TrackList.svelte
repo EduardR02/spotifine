@@ -536,7 +536,7 @@
       <span class="c-idx">
         <span class="n">{i + 1}</span>
         {#if i === currentRow}
-          <canvas class="eq" use:vuMeter></canvas>
+          <canvas class="eq" use:vuMeter={rowTone?.mark}></canvas>
         {/if}
         <button
           class="go"

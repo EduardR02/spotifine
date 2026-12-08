@@ -577,8 +577,10 @@ const playlistIdFrom = (args) => args.playlistId ?? args.playlist_id ?? args.id 
 window.__fixtures = fixtures;
 const mock = {
   invoke: async (cmd, args = {}) => {
-    if (playback.output_device_id && ["set_playback_speed", "preview_track_edit", "restore_preview"].includes(cmd)) {
-      const error = "Playback speed and track-editor previews require This computer; Spotify devices play original audio";
+    if ((playback.output_device_id || settings.playback_backend === "soloist") && ["set_playback_speed", "preview_track_edit", "restore_preview"].includes(cmd)) {
+      const error = playback.output_device_id
+        ? "Playback speed and track-editor previews require This computer; Spotify devices play original audio"
+        : "Playback speed and song edits require the Built-in playback engine";
       emit("playback-action-error", error);
       throw new Error(error);
     }
@@ -622,7 +624,14 @@ const mock = {
       case "set_playback_backend": {
         settings.playback_backend = args.backend === "soloist" ? "soloist" : "builtin";
         soloistStatus.enabled = settings.playback_backend === "soloist";
-        soloistStatus.state = soloistStatus.enabled ? (soloistStatus.has_api_key ? "ready" : "setup_required") : "off";
+        if (soloistStatus.enabled) {
+          soloistStatus.state = soloistStatus.has_api_key ? "ready" : "setup_required";
+          soloistStatus.logged_in = soloistStatus.has_api_key;
+        } else {
+          soloistStatus.state = "off";
+          soloistStatus.logged_in = false;
+          soloistStatus.is_active = false;
+        }
         emit("soloist-status", clone(soloistStatus));
         return { settings: clone(settings), soloist: clone(soloistStatus) };
       }
@@ -642,6 +651,8 @@ const mock = {
         return { status: clone(soloistStatus), updated: false, message: "Already on the latest version." };
       case "soloist_reset_session":
         soloistStatus.installed = true;
+        soloistStatus.logged_in = false;
+        soloistStatus.is_active = false;
         if (soloistStatus.enabled && soloistStatus.has_api_key) soloistStatus.state = "needs_pairing";
         emit("soloist-status", clone(soloistStatus));
         return clone(soloistStatus);
@@ -953,6 +964,12 @@ function presentationAnswer(cmd) {
     case "browse_saved_shows": return [];
     case "personal_api_status": return { client_id: "", connected: false, account_id: null, devices_authorized: false, authorization_pending: false, error: null };
     case "soloist_status": return { supported: true, enabled: false, installed: false, version: "", has_api_key: false, state: "off", logged_in: false, is_active: false, device_name: "Spotifine", error: "" };
+    case "set_playback_backend":
+    case "soloist_set_api_key":
+    case "soloist_clear_api_key":
+    case "soloist_install_or_update":
+    case "soloist_reset_session":
+      throw new Error("Playback engine settings are disabled in presentation mode.");
     default: return undefined;
   }
 }

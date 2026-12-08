@@ -1,16 +1,28 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { api, appSettings, playback } from "./state.svelte.js";
+import { api } from "./state.svelte.js";
 
 /** Reactive Spotify Soloist status mirrored from the native SoloistManager. */
 export const soloist = $state({ status: null, loading: false, error: "" });
 
-let listening = null;
 let initialized = false;
 let pending = null;
+let statusSeq = 0;
+let bannerAutoSwitchPending = false;
 
-function applyStatus(status) {
+export function requestBannerSoloistSwitch() {
+  bannerAutoSwitchPending = true;
+}
+
+export function consumeBannerSoloistSwitch() {
+  if (!bannerAutoSwitchPending) return false;
+  bannerAutoSwitchPending = false;
+  return true;
+}
+
+function applyStatus(status, minSeq = 0) {
   if (!status || typeof status !== "object") return;
+  if (minSeq && statusSeq !== minSeq) return;
   soloist.status = status;
   soloist.error = status.error || "";
 }
@@ -18,9 +30,10 @@ function applyStatus(status) {
 export function refreshSoloist() {
   if (pending) return pending;
   soloist.loading = true;
+  const seq = statusSeq;
   const req = invoke("soloist_status")
     .then((status) => {
-      if (pending === req) applyStatus(status);
+      if (pending === req) applyStatus(status, seq);
       return status;
     })
     .catch((error) => {
@@ -38,55 +51,65 @@ export function refreshSoloist() {
 }
 
 export function watchSoloist() {
-  if (!listening) {
-    listening = listen("soloist-status", ({ payload }) => {
-      pending = null;
-      soloist.loading = false;
-      applyStatus(payload);
-    });
-  }
+  let alive = true;
+  let unlisten = null;
+  listen("soloist-status", ({ payload }) => {
+    statusSeq += 1;
+    pending = null;
+    soloist.loading = false;
+    applyStatus(payload);
+  }).then((fn) => {
+    if (alive) unlisten = fn;
+    else fn();
+  }).catch(() => {});
   if (!initialized) {
     initialized = true;
     refreshSoloist().catch(() => {});
   }
-}
-
-export function soloistBackendSelected() {
-  return appSettings.playback_backend === "soloist";
-}
-
-/** True only when playing locally through the built-in librespot DSP pipeline. */
-export function localDspAvailable() {
-  return !playback.output_device_id && appSettings.playback_backend !== "soloist";
+  return () => {
+    alive = false;
+    unlisten?.();
+    unlisten = null;
+  };
 }
 
 export async function setPlaybackBackend(backend) {
+  pending = null;
+  const seq = statusSeq;
   const result = await api.setPlaybackBackend(backend);
-  if (result?.soloist) applyStatus(result.soloist);
+  if (result?.soloist) applyStatus(result.soloist, seq);
   return result;
 }
 
 export async function saveSoloistApiKey(key) {
+  pending = null;
+  const seq = statusSeq;
   const status = await invoke("soloist_set_api_key", { key: key.trim() });
-  applyStatus(status);
+  applyStatus(status, seq);
   return status;
 }
 
 export async function clearSoloistApiKey() {
+  pending = null;
+  const seq = statusSeq;
   const status = await invoke("soloist_clear_api_key");
-  applyStatus(status);
+  applyStatus(status, seq);
   return status;
 }
 
 export async function installOrUpdateSoloist() {
+  pending = null;
+  const seq = statusSeq;
   const outcome = await invoke("soloist_install_or_update");
-  if (outcome?.status) applyStatus(outcome.status);
-  else if (outcome) applyStatus(outcome);
+  if (outcome?.status) applyStatus(outcome.status, seq);
+  else if (outcome) applyStatus(outcome, seq);
   return outcome;
 }
 
 export async function resetSoloistSession() {
+  pending = null;
+  const seq = statusSeq;
   const status = await invoke("soloist_reset_session");
-  applyStatus(status);
+  applyStatus(status, seq);
   return status;
 }

@@ -515,7 +515,7 @@ let cacheMarkTick = $state(0);
 export function isCached(track) {
   cacheMarkTick;
   const id = track?.id;
-  if (!id || presentation.name) return false;
+  if (!id || presentation.name || appSettings.playback_backend === "soloist") return false;
   if (cachedTrackIds.has(id)) return true;
   if (uncachedTrackIds.has(id)) return false;
   return !cacheResetActive && !!track.cached;
@@ -1900,10 +1900,6 @@ export const api = {
   resumePlaylistQueue: (playlistId, members) => {
     beginPlayback();
     return requestPlaying(true, () => invoke("resume_playlist_queue", { playlistId, members }));
-  },
-  playOnlyTrack: (track, context) => {
-    beginPlayback();
-    return requestPlaying(true, () => invoke("play_only_track", { track: contextTrack(track, context), context }));
   },
   playQueueIndex: (index) => { beginPlayback(true); return invoke("play_queue_index", { index }); },
   addQueue: (track, context = "") => {

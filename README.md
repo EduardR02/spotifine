@@ -103,7 +103,8 @@ while the song plays.
 Audio is gapless — 320 kbps on the built-in engine, or up to Lossless with
 Spotify Soloist. Media keys work when the app isn't focused, and
 it shows up in Windows Quick Settings and on the lock screen. Played songs are
-cached, so replaying them uses no network. When the system's audio output
+cached locally, so replaying them uses no network (the built-in engine also marks
+cached tracks in playlists). When the system's audio output
 changes, playback follows it. It can launch at login, minimized if you want.
 On Windows, turn on **Minimize to tray** in Settings to move the minimized
 window out of the taskbar. Click the tray icon to reopen it; Close still quits.
@@ -165,8 +166,8 @@ authorization for the same account, not another account.
 
 The player bar then shows a device button. Your queue stays in charge on the
 other device, and that device's own controls work with it. Other devices play
-Spotify's original audio, so playback speed and song edits only apply on this
-computer.
+Spotify's original audio, so playback speed and song edits only apply on the
+built-in engine on this computer.
 
 ## Limitations
 

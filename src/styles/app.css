@@ -1469,8 +1469,9 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
 }
 .set-row .v strong { color: var(--fg); font-weight: var(--w-med); }
 .set-row .v-sep { width: 3px; height: 3px; border-radius: 50%; background: var(--fg-3); flex: none; }
-.set-row .v.status { max-width: none; white-space: normal; flex-wrap: wrap; overflow: visible; }
-.set-row .v.status .status-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--fg-3); box-shadow: 0 0 0 3px transparent; }
+.set-row .v.status { display: flex; align-items: flex-start; flex-wrap: nowrap; max-width: none; white-space: normal; overflow: visible; }
+.set-row .v.status .status-dot { width: 6px; height: 6px; margin-top: 6px; border-radius: 50%; flex: none; background: var(--fg-3); box-shadow: 0 0 0 3px transparent; }
+.set-row .v.status .status-text { min-width: 0; overflow-wrap: anywhere; }
 .set-row .v.status.ok { color: var(--fg-1); }
 .set-row .v.status.ok .status-dot { background: var(--foam); box-shadow: 0 0 0 3px color-mix(in srgb, var(--foam) 14%, transparent); }
 .set-row .v.status.bad { color: var(--love); }

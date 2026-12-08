@@ -110,29 +110,54 @@ export function createMeterTicker(clock = realClock) {
   };
 }
 
-/** The unscaled bar at `dpr`, cached per colour and ratio after a successful load. */
+/** The unscaled bar at `dpr`, LRU-cached per colour and ratio after a successful load. */
+const MAX_SPRITES = 16;
 const sprites = new Map();
+function evictSprites() {
+  if (sprites.size < MAX_SPRITES) return;
+  const active = new Set();
+  for (const meter of meters.values()) {
+    if (meter.want) active.add(meter.want);
+  }
+  for (const [key, entry] of sprites) {
+    if (sprites.size < MAX_SPRITES) break;
+    if (active.has(entry)) continue;
+    sprites.delete(key);
+    entry.bitmap?.close?.();
+    entry.bitmap = null;
+  }
+}
 function spriteFor(color, dpr) {
   const key = `${color} ${dpr}`;
   let sprite = sprites.get(key);
-  if (!sprite) {
-    sprite = { bitmap: null, ready: null };
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.ceil(BAR_W * dpr)}" height="${Math.ceil(H * dpr)}" ` +
-      `viewBox="0 0 ${BAR_W} ${H}" preserveAspectRatio="none"><rect width="${BAR_W}" height="${H}" rx="1" fill="${color}"/></svg>`;
-    const img = new Image();
-    img.src = `data:image/svg+xml,${encodeURIComponent(svg)}`;
-    sprite.ready = Promise.resolve()
-      .then(() => img.decode())
-      .then(() => createImageBitmap(img))
-      .then((bitmap) => (sprite.bitmap = bitmap))
-      .catch(() => {
-        // A failed load belongs to this attempt, not to every future mount.
-        // Keep the rejection handled even if all waiting meters were removed.
-        if (sprites.get(key) === sprite) sprites.delete(key);
-        return null;
-      });
+  if (sprite) {
+    sprites.delete(key);
     sprites.set(key, sprite);
+    return sprite;
   }
+  evictSprites();
+  sprite = { bitmap: null, ready: null };
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.ceil(BAR_W * dpr)}" height="${Math.ceil(H * dpr)}" ` +
+    `viewBox="0 0 ${BAR_W} ${H}" preserveAspectRatio="none"><rect width="${BAR_W}" height="${H}" rx="1" fill="${color}"/></svg>`;
+  const img = new Image();
+  img.src = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+  sprite.ready = Promise.resolve()
+    .then(() => img.decode())
+    .then(() => createImageBitmap(img))
+    .then((bitmap) => {
+      if (sprites.get(key) !== sprite) {
+        bitmap?.close?.();
+        return null;
+      }
+      return (sprite.bitmap = bitmap);
+    })
+    .catch(() => {
+      // A failed load belongs to this attempt, not to every future mount.
+      // Keep the rejection handled even if all waiting meters were removed.
+      if (sprites.get(key) === sprite) sprites.delete(key);
+      return null;
+    });
+  sprites.set(key, sprite);
   return sprite;
 }
 
@@ -208,7 +233,7 @@ export function setMeterActivity(active) {
 
 /** Mounted on the current rows' canvas. One observer also notices display:none
     on hover, so an obscured meter has no ticking clock or drawing. */
-export function vuMeter(node) {
+export function vuMeter(node, _color = undefined) {
   if (!observer) {
     observer = new IntersectionObserver((entries) => {
       for (const entry of entries) {
@@ -229,6 +254,13 @@ export function vuMeter(node) {
   observer.observe(node);
   updateActivity();
   return {
+    update() {
+      const next = getComputedStyle(node).color;
+      if (!next || next === meter.color) return;
+      meter.color = next;
+      fit(meter);
+      draw(meter, meter.shown);
+    },
     destroy() {
       observer.unobserve(node);
       meters.delete(node);

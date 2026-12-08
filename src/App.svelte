@@ -39,7 +39,7 @@
   import { startPanelDrag } from "./lib/panel-drag.js";
   import { spaceControlsPlayback } from "./lib/playback-shortcuts.js";
   import { devicesEnabled, watchPersonal } from "./lib/personal.svelte.js";
-  import { watchSoloist } from "./lib/soloist.svelte.js";
+  import { watchSoloist, requestBannerSoloistSwitch } from "./lib/soloist.svelte.js";
   import { setMeterActivity } from "./lib/vu-meter.js";
   import { os, frame, watchFrame } from "./lib/window-frame.svelte.js";
   import { startUpdateChecks } from "./lib/updates.svelte.js";
@@ -411,7 +411,7 @@
         <div class="error-banner glass-card" role="alert">
           <span class="error-text">{bannerError}</span>
           {#if legacyKeyRefused}
-            <button class="pill accent" onclick={() => { dismissBanner(); navigate("settings", "playback-engine"); }}>
+            <button class="pill accent" onclick={() => { dismissBanner(); requestBannerSoloistSwitch(); navigate("settings", "playback-engine"); }}>
               Switch to Spotify Soloist
             </button>
           {/if}
