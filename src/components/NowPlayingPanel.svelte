@@ -21,6 +21,7 @@
   import { formatTime } from "../lib/time.js";
   import { scrollbar } from "../lib/scrollbar.js";
   import { createCanvasOwner } from "../lib/canvas.js";
+  import { createPanelVideoPlacer, floatVideoLayout, roundPanelPixel as round } from "../lib/panel-video.js";
 
   let { open } = $props();
 
@@ -178,24 +179,23 @@
     haze.video = open && hazeSource === "video" && canvasUrl && shown.loop === canvasUrl ? readyEl : null;
   });
 
-  // Cap Canvas upscale at CANVAS_LIMIT device pixels per video pixel; dissolve floating edges into haze.
-  const CANVAS_LIMIT = 1.2;
-  const EDGE_FADE = 96;
+  const placeLoop = createPanelVideoPlacer();
 
   let stageEl = $state(null);
   let detailsCanvas = $state(null);
   let detailsVisible = $state(false);
   let edgeEls = $state([null, null, null, null]);
   let floatLayout = $state.raw(null);
-  let panelMetrics = { left: 0, top: 0, width: 0, height: 0 };
+  let panelMetrics = $state.raw(null);
+  let panelCssHeight = -1;
   let lastVideoFit = null;
   let hazeBackdrop = null;
 
   const DISSOLVE_STOPS = [
     [0, 0], [0.15, 0.06], [0.3, 0.22], [0.5, 0.5], [0.7, 0.78], [0.85, 0.94], [1, 1],
   ];
-  let edgeMaskCanvases = [null, null, null, null];
-  let edgeMaskCache = { layout: null, dpr: 0, specs: null };
+  const edgeMaskCanvases = [null, null, null, null];
+  let edgeMaskCache = null;
   let detailsScratch = null;
   let detailsOffsetTop = 0;
 
@@ -230,12 +230,15 @@
   // Paint 4 static (1 - α_x * α_y) ambient haze overlay strips so <video> stays unmasked.
   function paintEdgeStrips() {
     const layout = floatLayout;
-    if (!layout) return;
-    const dpr = frame.dpr;
-    const scale = Math.min(dpr, 1.5);
-    const { box, x0, x1, y0, y1, floatX, floatY, dx, dy } = layout;
+    const box = panelMetrics;
+    if (!layout || !box) {
+      edgeMaskCache = null;
+      return;
+    }
+    const scale = Math.min(frame.dpr, 1.5);
+    const { width, height, x0, x1, y0, y1, floatX, floatY, dx, dy } = layout;
 
-    if (edgeMaskCache.layout !== layout || edgeMaskCache.dpr !== dpr) {
+    if (edgeMaskCache?.layout !== layout || edgeMaskCache.scale !== scale) {
       const vw = Math.max(0, x1 - x0);
       const midTop = floatY ? y0 + dy : y0;
       const midH = Math.max(0, (floatY ? y1 - dy : y1) - midTop);
@@ -246,9 +249,9 @@
 
       const specs = [
         floatY && { x: x0, y: topStart, w: vw, h: Math.max(0, y0 + dy - topStart), horiz: true, start: true, pad: y0 - topStart },
-        floatY && { x: x0, y: botStart, w: vw, h: Math.max(0, Math.min(box.height, y1 + 1) - botStart), horiz: true, start: false },
+        floatY && { x: x0, y: botStart, w: vw, h: Math.max(0, Math.min(height, y1 + 1) - botStart), horiz: true, start: false },
         floatX && { x: leftStart, y: midTop, w: Math.max(0, x0 + dx - leftStart), h: midH, horiz: false, start: true, pad: x0 - leftStart },
-        floatX && { x: rightStart, y: midTop, w: Math.max(0, Math.min(box.width, x1 + 1) - rightStart), h: midH, horiz: false, start: false },
+        floatX && { x: rightStart, y: midTop, w: Math.max(0, Math.min(width, x1 + 1) - rightStart), h: midH, horiz: false, start: false },
       ];
 
       for (let i = 0; i < 4; i++) {
@@ -285,30 +288,41 @@
           m.fillRect(0, 0, W, H);
         }
       }
-      edgeMaskCache = { layout, dpr, specs };
+      edgeMaskCache = { layout, scale, specs };
     }
 
-    const { specs } = edgeMaskCache;
+    const cache = edgeMaskCache;
+    const { specs } = cache;
+    const vw = window.innerWidth || 1;
+    const vh = window.innerHeight || 1;
+    // A publication can reuse the same source canvas, so key blits by the backdrop, not its canvas.
+    const repaint = cache.backdrop !== hazeBackdrop || cache.box !== box || cache.vw !== vw || cache.vh !== vh;
+    cache.backdrop = hazeBackdrop;
+    cache.box = box;
+    cache.vw = vw;
+    cache.vh = vh;
     for (let i = 0; i < 4; i++) {
       const canvas = edgeEls[i];
       const spec = specs[i];
       if (!canvas) continue;
       if (!spec || spec.w <= 0 || spec.h <= 0) {
-        canvas.hidden = true;
+        if (!canvas.hidden) canvas.hidden = true;
         continue;
       }
       const mask = edgeMaskCanvases[i];
       if (!mask) continue;
-      canvas.hidden = false;
-      Object.assign(canvas.style, {
-        left: `${round(spec.x)}px`,
-        top: `${round(spec.y)}px`,
-        width: `${round(spec.w)}px`,
-        height: `${round(spec.h)}px`,
-      });
       const { W, H } = spec;
-      if (canvas.width !== W) canvas.width = W;
-      if (canvas.height !== H) canvas.height = H;
+      if (spec.canvas !== canvas) {
+        canvas.hidden = false;
+        Object.assign(canvas.style, {
+          left: `${round(spec.x)}px`,
+          top: `${round(spec.y)}px`,
+          width: `${round(spec.w)}px`,
+          height: `${round(spec.h)}px`,
+        });
+        if (canvas.width !== W) canvas.width = W;
+        if (canvas.height !== H) canvas.height = H;
+      } else if (!repaint) continue;
       const ctx = canvas.getContext("2d");
       if (!ctx) continue;
 
@@ -318,6 +332,7 @@
       ctx.globalCompositeOperation = "destination-out";
       ctx.drawImage(mask, 0, 0);
       ctx.globalCompositeOperation = "source-over";
+      spec.canvas = canvas;
     }
   }
 
@@ -334,8 +349,9 @@
   function paintDetailsBlur(video = frontEl) {
     const canvas = detailsCanvas;
     if (!canvas || !videoShown || !open || !detailsVisible) return;
-    const boxW = panelMetrics.width || panelEl?.clientWidth || 0;
-    const boxH = panelMetrics.height || panelEl?.clientHeight || 0;
+    const box = panelMetrics;
+    const boxW = box?.width || panelEl?.clientWidth || 0;
+    const boxH = box?.height || panelEl?.clientHeight || 0;
     if (boxW <= 0 || boxH <= 0) return;
 
     const cw = 96;
@@ -359,7 +375,7 @@
 
     sctx.setTransform(1, 0, 0, 1, 0, 0);
     sctx.filter = "none";
-    drawHazeSlice(sctx, pad, pad, cw, ch, panelMetrics.left, panelMetrics.top, boxW, boxH);
+    drawHazeSlice(sctx, pad, pad, cw, ch, box?.left ?? 0, box?.top ?? 0, boxW, boxH);
     if (video && video.readyState >= 2) {
       const fit = lastVideoFit ?? { sx: 0, sy: 0, w: boxW, h: boxH };
       try {
@@ -384,102 +400,109 @@
     ctx.fillRect(0, 0, cw, ch);
   }
 
-  const round = (v) => Math.round(v * 100) / 100;
-
-  function fitLoop(el, box) {
-    const nw = el.videoWidth;
-    const nh = el.videoHeight;
-    if (!nw || !nh) return null;
-    const scale = Math.min(CANVAS_LIMIT / frame.dpr, Math.max(box.width / nw, box.height / nh));
-    const w = nw * scale;
-    const h = nh * scale;
-    const sx = (box.width - w) / 2;
-    const sy = (box.height - h) / 2;
-    Object.assign(el.style, {
-      left: `${round(sx)}px`,
-      top: `${round(sy)}px`,
-      width: `${round(w)}px`,
-      height: `${round(h)}px`,
-    });
-    return { sx, sy, w, h };
-  }
-
-  function placeCanvas() {
-    if (!open) {
-      haze.anchor = null;
+  // Panel geometry follows the viewport and shell grid, not the current media.
+  function measureCanvas() {
+    const panel = panelEl;
+    if (!open || !panel || !stageEl) {
+      if (!open) haze.anchor = null;
+      panelMetrics = null;
       return;
     }
-    const panel = panelEl;
-    if (!panel || !stageEl) return;
-    const box = panel.getBoundingClientRect();
-    measureDetailsOffset();
-    panelMetrics = { left: box.left, top: box.top, width: box.width, height: box.height };
-    panel.style.setProperty("--np-h", `${round(box.height)}px`);
-    const left = box.left / window.innerWidth;
+    const { left, top, width, height } = panel.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const prev = panelMetrics;
+    const boxChanged = !prev || prev.width !== width || prev.height !== height ||
+      prev.left !== left || prev.top !== top || prev.vw !== vw || prev.vh !== vh;
+    if (boxChanged) {
+      panelMetrics = { left, top, width, height, vw, vh };
+      measureDetailsOffset();
+      const cssHeight = round(height);
+      if (panelCssHeight !== cssHeight) {
+        panelCssHeight = cssHeight;
+        panel.style.setProperty("--np-h", `${cssHeight}px`);
+      }
+    }
+    placeCanvas(boxChanged);
+  }
+
+  function placeCanvas(boxChanged = false) {
+    const box = panelMetrics;
+    if (!open || !stageEl || !box) return;
+    const dpr = frame.dpr;
+    const shownLoop = shown.loop;
     let fit = null;
-    for (const [source, el] of Object.entries(loops)) {
-      const placed = fitLoop(el, box);
-      if (source === shown.loop) fit = placed;
+    for (const source in loops) {
+      const placed = placeLoop(loops[source], box.width, box.height, dpr);
+      if (source === shownLoop) fit = placed;
     }
+    applyCanvasFit(fit, box, boxChanged);
+  }
+
+  function handleCanvasSize({ currentTarget: video }) {
+    const box = panelMetrics;
+    if (!open || !box) return;
+    const fit = placeLoop(video, box.width, box.height, frame.dpr);
+    if (video === frontEl && fit !== lastVideoFit) applyCanvasFit(fit, box);
+  }
+
+  function applyCanvasFit(fit, box, boxChanged = false) {
+    const { left, top, width, height, vw } = box;
+    const previousFit = lastVideoFit;
     lastVideoFit = fit;
-    let visible = null;
-    if (fit) {
-      const { sx, sy, w, h } = fit;
-      const floatX = sx > 0.5;
-      const floatY = sy > 0.5;
-      floatLayout = floatX || floatY ? {
-        box: { left: box.left, top: box.top, width: box.width, height: box.height },
-        x0: floatX ? sx : 0,
-        x1: floatX ? sx + w : box.width,
-        y0: floatY ? sy : 0,
-        y1: floatY ? sy + h : box.height,
-        floatX,
-        floatY,
-        dx: floatX ? Math.min(EDGE_FADE, sx * 3, w * 0.2) : 0,
-        dy: floatY ? Math.min(EDGE_FADE, sy * 3, h * 0.2) : 0,
-      } : null;
-      visible = {
-        x: round(box.left + Math.max(0, sx)),
-        y: round(box.top + Math.max(0, sy)),
-        w: round(Math.min(w, box.width)),
-        h: round(Math.min(h, box.height)),
-      };
-    } else {
-      floatLayout = null;
-    }
-    if (detailsVisible && videoShown) {
-      alignDetailsCanvas();
+    const fitChanged = previousFit !== fit && (
+      previousFit?.w !== fit?.w || previousFit?.h !== fit?.h || previousFit?.sx !== fit?.sx || previousFit?.sy !== fit?.sy
+    );
+    if (boxChanged || fitChanged) floatLayout = floatVideoLayout(width, height, fit, floatLayout);
+    if (detailsVisible && videoShown && (boxChanged || fitChanged)) {
+      if (boxChanged) alignDetailsCanvas();
       paintDetailsBlur();
     }
+
     // Defer haze anchor updates while the panel edge is being dragged (ambient slides instead).
     if (panelState.resizing) return;
+    const anchorLeft = left / vw;
     const last = haze.anchor;
-    const moved =
-      !last ||
-      Math.abs(last.left - left) > 0.0005 ||
-      Boolean(last.video) !== Boolean(visible) ||
-      (visible && ["x", "y", "w", "h"].some((k) => Math.abs(last.video[k] - visible[k]) > 0.25));
-    if (moved) haze.anchor = { left, video: visible };
+    const moved = !last || Math.abs(last.left - anchorLeft) > 0.0005;
+    const lastVideo = last?.video;
+    if (!fit) {
+      if (moved || lastVideo) haze.anchor = { left: anchorLeft, video: null };
+      return;
+    }
+    const x = round(left + Math.max(0, fit.sx));
+    const y = round(top + Math.max(0, fit.sy));
+    const w = round(Math.min(fit.w, width));
+    const h = round(Math.min(fit.h, height));
+    if (moved || !lastVideo ||
+      Math.abs(lastVideo.x - x) > 0.25 || Math.abs(lastVideo.y - y) > 0.25 ||
+      Math.abs(lastVideo.w - w) > 0.25 || Math.abs(lastVideo.h - h) > 0.25) {
+      haze.anchor = { left: anchorLeft, video: { x, y, w, h } };
+    }
   }
 
   $effect(() => {
     const panel = panelEl;
     if (!open || !panel || !stageEl) return;
-    const place = () => untrack(placeCanvas);
-    const observer = new ResizeObserver(place);
+    const measure = () => untrack(measureCanvas);
+    const observer = new ResizeObserver(measure);
     observer.observe(panel);
-    window.addEventListener("resize", place);
+    window.addEventListener("resize", measure);
     return () => {
       observer.disconnect();
-      window.removeEventListener("resize", place);
+      window.removeEventListener("resize", measure);
     };
   });
   $effect(() => {
     open;
+    panelEl;
+    stageEl;
     frame.dpr;
+    panelState.resizing;
+    untrack(measureCanvas);
+  });
+  $effect(() => {
     loops;
     shown.loop;
-    panelState.resizing;
     untrack(placeCanvas);
   });
 
@@ -527,15 +550,16 @@
 
   $effect(() => {
     if (!open || !videoShown) return;
-    return watchHazeBackdrop((next) => {
+    return watchHazeBackdrop((next) => untrack(() => {
       hazeBackdrop = next;
       paintEdgeStrips();
       if (detailsVisible) paintDetailsBlur();
-    });
+    }));
   });
 
   $effect(() => {
     floatLayout;
+    panelMetrics;
     frame.dpr;
     edgeEls[0];
     edgeEls[1];
@@ -644,8 +668,8 @@
           loop
           playsinline
           preload="auto"
-          onloadedmetadata={placeCanvas}
-          onresize={placeCanvas}
+          onloadedmetadata={handleCanvasSize}
+          onresize={handleCanvasSize}
           oncanplay={handleCanvasReady}
           onerror={handleCanvasError}
         ></video>
@@ -677,8 +701,9 @@
       </section>
 
       {#if open}
-      {#key current.id}
         <div class="np-details" bind:this={detailsEl}>
+          <!-- Keep the observed box, but restart the children's entrance animation. -->
+          {#key current.id}
           {#if videoShown && !transparency.reduced}
             <div class="np-details-frost" aria-hidden="true">
               <canvas class="np-details-canvas" bind:this={detailsCanvas}></canvas>
@@ -754,8 +779,8 @@
               </button>
             </section>
           {/if}
+          {/key}
         </div>
-      {/key}
       {/if}
     </div>
   {:else}
