@@ -44,7 +44,7 @@ public static class SpotifineProfilerNative {
 '@
 }
 
-$all = @(Get-CimInstance Win32_Process -Filter "Name='Spotifine.exe' OR Name='PlaybackEngine.exe' OR Name='msedgewebview2.exe'")
+$all = @(Get-CimInstance Win32_Process -Filter "Name='Spotifine.exe' OR Name='PlaybackEngine.exe' OR Name='soloist.exe' OR Name='msedgewebview2.exe'")
 $roots = @($all | Where-Object { $_.Name -eq 'Spotifine.exe' -and ($ProcessId -eq 0 -or $_.ProcessId -eq $ProcessId) })
 if ($roots.Count -ne 1) {
   throw "Expected one running Spotifine process; found $($roots.Count). Start the app, or select it with -ProcessId."

@@ -802,6 +802,54 @@ export function loadDetail(name = route.name, id = route.id) {
 
 export const retryDetail = () => loadDetail(route.name, route.id);
 
+const playlistRefreshRequests = new Set();
+
+function notifyPlaylistRefresh(id, update) {
+  for (const request of playlistRefreshRequests) {
+    if (request.id === id) request.receive(update);
+  }
+}
+
+// A cache miss returns fresh rows directly. On a cache hit, await the refresh
+// result, which may only vouch for the cached rows without sending them again.
+function refreshPlaylist(id, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { resolve(null); return; }
+    let cached, update;
+    const finish = (settle, value) => {
+      clearTimeout(timeout);
+      playlistRefreshRequests.delete(request);
+      signal.removeEventListener("abort", cancel);
+      cached = update = null;
+      settle(value);
+    };
+    const fail = (error) => finish(reject, error);
+    const accept = (page) => finish(resolve, page);
+    const cancel = () => accept(null);
+    const reconcile = () => {
+      if (!cached || !update) return;
+      if (update.page) accept(update.page);
+      else if (update.unavailable) fail(new Error("Spotify could not verify the playlist order."));
+      else if (update.snapshot === cached.snapshot_id) accept({ ...cached, membership_fresh: true });
+    };
+    const request = { id, receive(result) { update = result; reconcile(); } };
+    const timeout = setTimeout(() => fail(new Error("The playlist refresh did not finish.")), 30_000);
+    playlistRefreshRequests.add(request);
+    signal.addEventListener("abort", cancel, { once: true });
+    api.browsePlaylist(id).then((page) => {
+      if (!playlistRefreshRequests.has(request)) return;
+      if (page?.id !== id || !Array.isArray(page.tracks)) {
+        fail(new Error("Spotify did not return the playlist order."));
+      } else if (page.membership_fresh === true) {
+        accept(page);
+      } else {
+        cached = page;
+        reconcile();
+      }
+    }, (error) => { if (playlistRefreshRequests.has(request)) fail(error); });
+  });
+}
+
 /* ---------------- Followed artists ---------------- */
 
 export const followed = $state({ artists: [], loaded: false, loading: false, error: "" });
@@ -2000,6 +2048,7 @@ export const api = {
   browseLikedSongs: (cursor = null) =>
     cursor == null ? browseLikedFirstPage() : dataRead("browse_liked_songs", { cursor }),
   browsePlaylist: (id) => dataRead("browse_playlist", { id }),
+  refreshPlaylist,
   browseRadio: (id) => dataRead("browse_radio", { id }),
   browsePlaylistRecommendations: (id) => dataRead("browse_playlist_recommendations", { id }),
   browseAlbum: (id) => dataRead("browse_album", { id }),
@@ -2097,7 +2146,10 @@ function handlePlaylistRefresh(e) {
   const fresh = e.payload;
   const id = fresh?.id;
   if (!id || route.name !== "playlist" || route.id !== id) return;
-  if (fresh.membership_fresh === true) detail.playlistMembershipUnavailable = false;
+  if (fresh.membership_fresh === true) {
+    detail.playlistMembershipUnavailable = false;
+    if (playlistRefreshRequests.size && Array.isArray(fresh.tracks)) notifyPlaylistRefresh(id, { page: fresh });
+  }
   const open = detail.playlist;
   if (!open) { detail.playlist = fresh; return; }
   detail.playlist = {
@@ -2112,6 +2164,7 @@ function handlePlaylistMembershipVerified({ payload }) {
   const { id, snapshot_id } = payload;
   if (route.name !== "playlist" || route.id !== id || playback.auth_state !== "ready") return;
   verifiedPlaylist = { seq: browseSeq, id, snapshot_id };
+  if (playlistRefreshRequests.size) notifyPlaylistRefresh(id, { snapshot: snapshot_id });
   const open = detail.playlist;
   if (open?.id === id && open.snapshot_id === snapshot_id) {
     detail.playlistMembershipUnavailable = false;
@@ -2123,6 +2176,7 @@ function handlePlaylistMembershipUnavailable({ payload: { id } }) {
   if (route.name !== "playlist" || route.id !== id || playback.auth_state !== "ready") return;
   verifiedPlaylist = null;
   detail.playlistMembershipUnavailable = true;
+  if (playlistRefreshRequests.size) notifyPlaylistRefresh(id, { unavailable: true });
 }
 
 function refreshedRows(current, incoming) {

@@ -24,10 +24,8 @@
 <script>
   import { untrack } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
-  import { listen } from "@tauri-apps/api/event";
   import {
     detail,
-    library,
     api,
     playback,
     isPlayingSource,
@@ -54,7 +52,8 @@
   import SkeletonRows from "../components/SkeletonRows.svelte";
   import { coverTone } from "../lib/covertone.svelte.js";
   import { detailArtSize } from "../lib/layout.js";
-  import { occurrenceKeys, occurrenceIdentity, playlistOccurrenceRanks } from "../lib/occurrence-keys.js";
+  import { occurrenceKeys, playlistOccurrenceRanks } from "../lib/occurrence-keys.js";
+  import { movePlaylistItem, rollbackPlaylistMoves, rebasePlaylistMoves } from "../lib/playlist-reorder.js";
   import HeaderMenu from "../components/HeaderMenu.svelte";
   import PlaylistActions, { playlistRequest } from "../components/PlaylistActions.svelte";
 
@@ -226,44 +225,65 @@
 
   // Optimistic serial playlist reorder with rollback reconciliation.
   let reorderSession = null;
-  let reorderBlocked = $state(false);
-  const move = (list, from, to) => { const [item] = list.splice(from, 1); list.splice(to, 0, item); };
-  function showOrder(rows) {
-    if (reorderSession) reorderSession.rows = rows;
-    detail.playlist = { ...detail.playlist, tracks: rows };
+  let reorderRecovery = $state.raw(null);
+
+  function showOrder(s, rows, page = detail.playlist) {
+    s.rows = rows;
+    detail.playlist = { ...page, tracks: rows };
   }
+
+  function showConfirmedOrder(s) {
+    const page = detail.playlist;
+    if (page.tracks !== s.rows || page.membership_fresh !== false) {
+      detail.playlist = { ...page, tracks: s.rows, membership_fresh: false };
+    }
+  }
+
+  function cancelReorders() {
+    const s = reorderSession;
+    reorderSession = null;
+    s?.refresh?.abort();
+  }
+
   const activeReorder = (s) =>
-    reorderSession === s && route.name === "playlist" && route.id === s.id
+    reorderSession === s && route.name === "playlist" && route.id === s.id && s.epoch === sessionEpoch()
     && detail.playlist?.id === s.id && detail.playlist.rows_complete === true;
 
-  async function fetchReorderRefresh(s) {
-    const generation = ++s.refreshGeneration;
-    let settle;
-    const refreshed = new Promise((resolve) => { settle = resolve; });
-    const unlisten = await listen("playlist", ({ payload }) => {
-      if (!activeReorder(s) || generation !== s.refreshGeneration || payload?.id !== s.id) return;
-      if (s.successes && payload.snapshot_id === s.startSnapshot) return;
-      settle(payload);
-    });
-    s.cancelRefresh = () => settle(null);
-    let timeout;
+  async function recoverReorders(s, queued = []) {
+    const refresh = new AbortController();
+    s.refresh = refresh;
+    reorderRecovery = { error: null };
+    let fresh;
     try {
-      if (!activeReorder(s)) return null;
-      const followed = library.some((entry) => entry.id === s.id);
-      const response = await api.browsePlaylist(s.id);
-      if (!activeReorder(s)) return null;
-      if (!followed) return response;
-      return await Promise.race([
-        refreshed,
-        new Promise((_, reject) => {
-          timeout = setTimeout(() => reject(new Error("The playlist refresh did not finish.")), 30000);
-        }),
-      ]);
+      fresh = await api.refreshPlaylist(s.id, refresh.signal);
+    } catch (error) {
+      if (activeReorder(s)) {
+        showConfirmedOrder(s);
+        reorderRecovery = { error: String(error?.message ?? error) };
+      }
+      return;
     } finally {
-      clearTimeout(timeout);
-      s.cancelRefresh = null;
-      unlisten();
+      s.refresh = null;
     }
+    if (!fresh || !activeReorder(s)) return;
+    detail.playlistMembershipUnavailable = false;
+    if (fresh.rows_complete !== true) {
+      cancelReorders();
+      detail.playlist = fresh;
+    } else {
+      const rebased = rebasePlaylistMoves(fresh.tracks, s.tokens, queued);
+      s.tokens = rebased.tokens;
+      if (rebased.origin) s.origin = rebased.origin;
+      s.pending = rebased.pending;
+      showOrder(s, rebased.rows, fresh);
+      if (rebased.dropped) ui.error = "Playlist changed while reordering; a pending move could not be applied.";
+    }
+    reorderRecovery = null;
+  }
+
+  function retryReorderRefresh() {
+    const s = reorderSession;
+    if (reorderRecovery && reorderRecovery.error !== null && activeReorder(s)) recoverReorders(s);
   }
 
   async function flushReorders(s) {
@@ -274,64 +294,21 @@
         const job = s.pending[0];
         try {
           await api.reorderPlaylistTracks(s.id, job.from, job.to, s.tokens.length);
-          if (!activeReorder(s)) return;
-          s.pending.shift();
-          s.successes++;
-          move(s.confirmedTokens, job.from, job.to);
         } catch (error) {
           if (!activeReorder(s)) return;
-          reorderBlocked = true;
+          const queued = s.pending;
+          const { rows, tokens } = rollbackPlaylistMoves(s.rows, s.tokens, queued);
+          queued.shift(); // Never replay the failed write: it may have landed.
+          s.pending = [];
+          s.tokens = tokens;
+          s.rows = rows;
+          showConfirmedOrder(s);
           ui.error = `Could not reorder playlist: ${String(error?.message ?? error)}`;
-          let fresh;
-          try { fresh = await fetchReorderRefresh(s); }
-          catch (refreshError) {
-            if (activeReorder(s)) {
-              ui.error = `Could not refresh playlist after reorder failed: ${String(refreshError?.message ?? refreshError)}`;
-              s.pending.length = 0;
-            }
-            return;
-          }
-          if (!activeReorder(s)) return;
-          s.pending.shift();
-          if (!fresh || fresh.id !== s.id || !Array.isArray(fresh.tracks)) {
-            ui.error = "Could not refresh playlist after reorder failed.";
-            s.pending.length = 0;
-            return;
-          }
-          if (fresh.rows_complete !== true) {
-            s.pending.length = 0;
-            reorderSession = null;
-            detail.playlist = fresh;
-            reorderBlocked = false;
-            return;
-          }
-          const list = fresh.tracks.slice();
-          const freshTokens = occurrenceKeys(list);
-          if (freshTokens.length === s.confirmedTokens.length
-            && freshTokens.every((t, i) => occurrenceIdentity(t) === occurrenceIdentity(s.confirmedTokens[i]))) {
-            s.tokens = s.confirmedTokens.slice();
-          } else {
-            s.origin = { rows: fresh.tracks, tokens: freshTokens };
-            s.tokens = freshTokens.slice();
-          }
-          s.confirmedTokens = s.tokens.slice();
-          for (const pending of s.pending.splice(0)) {
-            const from = s.tokens.indexOf(pending.token);
-            const neighbor = s.tokens.indexOf(pending.neighbor);
-            if (from < 0 || neighbor < 0) {
-              ui.error = "Playlist changed while reordering; a pending move could not be applied.";
-              continue;
-            }
-            const to = pending.after ? (neighbor < from ? neighbor + 1 : neighbor) : (neighbor < from ? neighbor : neighbor - 1);
-            if (from === to) continue;
-            move(s.tokens, from, to);
-            move(list, from, to);
-            s.pending.push({ ...pending, from, to });
-          }
-          s.rows = list;
-          detail.playlist = { ...fresh, tracks: list };
-          reorderBlocked = false;
+          await recoverReorders(s, queued);
+          continue;
         }
+        if (!activeReorder(s)) return;
+        s.pending.shift();
       }
     } finally {
       s.running = false;
@@ -339,7 +316,7 @@
   }
 
   function reorderTracks(from, to) {
-    if (reorderBlocked || !editable || !ownOrderShown || pl?.rows_complete !== true) return;
+    if (reorderRecovery || !editable || !ownOrderShown || pl?.rows_complete !== true) return;
     const list = detail.playlist?.tracks, id = pl?.id;
     if (!id || route.name !== "playlist" || route.id !== id || !Array.isArray(list)
       || from === to || from < 0 || to < 0 || from >= list.length || to >= list.length) return;
@@ -350,16 +327,15 @@
     if (!reorderSession || reorderSession.id !== id || (!reorderSession.pending.length && reorderSession.rows !== list)) {
       const tokens = occurrenceKeys(list);
       reorderSession = {
-        id, tokens, origin: { rows: list, tokens }, confirmedTokens: tokens.slice(), pending: [], running: false,
-        startSnapshot: pl.snapshot_id, successes: 0, refreshGeneration: 0, cancelRefresh: null,
+        id, epoch: sessionEpoch(), tokens, origin: { rows: list, tokens }, pending: [], running: false, refresh: null,
       };
     }
     const s = reorderSession;
     const rows = list.slice();
-    move(rows, actualFrom, actualTo);
+    movePlaylistItem(rows, actualFrom, actualTo);
     s.tokens = s.tokens.slice();
-    move(s.tokens, actualFrom, actualTo);
-    showOrder(rows);
+    movePlaylistItem(s.tokens, actualFrom, actualTo);
+    showOrder(s, rows);
     s.pending.push({
       from: actualFrom, to: actualTo, token: s.tokens[actualTo],
       after: actualTo > actualFrom,
@@ -375,7 +351,8 @@
     untrack(() => {
       const s = reorderSession;
       if (s && !rowsComplete) {
-        s.pending.length = 0; s.cancelRefresh?.(); reorderSession = null; reorderBlocked = false;
+        cancelReorders();
+        reorderRecovery = null;
         return;
       }
       if (!s?.pending.length || !activeReorder(s) || s.rows === list) return;
@@ -383,7 +360,7 @@
       if (incoming.length !== s.tokens.length || incoming.every((t, i) => t === s.tokens[i])) return;
       const rows = new Map(incoming.map((t, i) => [t, list[i]]));
       if (s.tokens.some((t) => !rows.has(t))) return;
-      showOrder(s.tokens.map((t) => rows.get(t)));
+      showOrder(s, s.tokens.map((t) => rows.get(t)));
     });
   });
 
@@ -407,23 +384,25 @@
   let headerActions = $state(null);
   let cleanupId = $state(null);
   let activeId = null;
+  let activeEpoch = session.accountEpoch;
   let identity = 0;
 
   const isTarget = (id, started = identity) => started === identity && route.name === "playlist" && route.id === id;
 
   $effect.pre(() => {
     const id = route.name === "playlist" ? route.id : null;
-    if (id === activeId) return;
+    const epoch = session.accountEpoch;
+    if (id === activeId && epoch === activeEpoch) return;
     activeId = id;
+    activeEpoch = epoch;
     identity++;
-    reorderSession?.cancelRefresh?.();
-    reorderSession = null;
-    reorderBlocked = false;
+    cancelReorders();
+    reorderRecovery = null;
     Object.assign(rename, { open: false, id: null, draft: "", saving: false, error: "" });
     Object.assign(del, { open: false, id: null, busy: false, error: "" });
     cleanupId = null;
   });
-  $effect(() => () => reorderSession?.cancelRefresh?.());
+  $effect(() => cancelReorders);
   $effect(() => {
     if (cleanupId && (!isTarget(cleanupId) || pl?.id !== cleanupId || !editable)) cleanupId = null;
   });
@@ -776,6 +755,16 @@
     {/if}
     {#snippet belowActions()}
       {#if automaticStartBlocked}<p class="start-blocked" role="alert">{automaticStartBlocked}</p>{/if}
+      {#if editable && reorderRecovery}
+        {#if reorderRecovery.error === null}
+          <p class="start-blocked" role="status">Checking the playlist order…</p>
+        {:else}
+          <p class="start-blocked" role="alert">
+            Could not verify the playlist order: {reorderRecovery.error}
+            <button class="pill" onclick={retryReorderRefresh}>Retry refresh</button>
+          </p>
+        {/if}
+      {/if}
       {#if editable && tracks.length && pl.rows_complete !== true}
         <p class="start-blocked">Reordering is unavailable until every playlist item can be shown, including local files and songs that could not be loaded.</p>
       {/if}
@@ -802,7 +791,7 @@
         onSort={toggleSort}
         {excludedTrackIds}
         onSetExcluded={setTrackExcluded}
-        onReorder={editable && ownOrderShown && !found && pl.rows_complete === true && !reorderBlocked ? reorderTracks : null}
+        onReorder={editable && ownOrderShown && !found && pl.rows_complete === true && !reorderRecovery ? reorderTracks : null}
       />
     </div>
   {:else}

@@ -390,6 +390,103 @@ test("playlist membership verification applies before detail arrives and does no
   });
 });
 
+test("a fresh playlist command result needs no background event, even with an unchanged snapshot", async () => {
+  await withDeferredCommands(async (pending) => {
+    const id = "playlist-refresh-command";
+    state.navigate("playlist", id);
+    const previous = { id, snapshot_id: "same", tracks: [row("a"), row("b")], rows_complete: true, membership_fresh: true };
+    state.detail.playlist = previous;
+    const page = { ...previous, tracks: [previous.tracks[1], previous.tracks[0]] };
+    const controller = new AbortController();
+    try {
+      const reading = state.api.refreshPlaylist(id, controller.signal);
+      pending[0].resolve(page);
+      await expect(reading).resolves.toBe(page);
+    } finally { controller.abort(); }
+  });
+});
+
+test("playlist refresh verifies cached rows by matching snapshot, not by blessing the optimistic order", async () => {
+  await withDeferredCommands(async (pending) => {
+    const id = "playlist-refresh-cache";
+    state.navigate("playlist", id);
+    const cached = { id, snapshot_id: "held", tracks: [row("a"), row("b")], rows_complete: true, membership_fresh: false };
+    state.detail.playlist = { ...cached, tracks: cached.tracks.slice().reverse() };
+
+    const controller = new AbortController();
+    try {
+      let result;
+      const reading = state.api.refreshPlaylist(id, controller.signal);
+      reading.then((page) => { result = page; }, () => {});
+      mock.emit("playlist_membership_verified", { id, snapshot_id: "different" });
+      pending[0].resolve(cached);
+      await settle();
+      expect(result).toBeUndefined();
+
+      mock.emit("playlist_membership_verified", { id, snapshot_id: "held" });
+      expect(await reading).toEqual({ ...cached, membership_fresh: true });
+    } finally { controller.abort(); }
+  });
+});
+
+test("playlist recovery rejects both command failure and an unavailable cached refresh", async () => {
+  await withDeferredCommands(async (pending) => {
+    const id = "playlist-refresh-unavailable";
+    state.navigate("playlist", id);
+    const controller = new AbortController();
+    try {
+      const first = state.api.refreshPlaylist(id, controller.signal).catch((error) => error);
+      const failure = new Error("offline");
+      pending[0].reject(failure);
+      expect(await first).toBe(failure);
+
+      const second = state.api.refreshPlaylist(id, controller.signal).catch((error) => error);
+      pending[1].resolve({ id, snapshot_id: "held", tracks: [row("cached")], rows_complete: true, membership_fresh: false });
+      mock.emit("playlist_membership_unavailable", { id });
+      expect((await second).message).toContain("could not verify");
+    } finally { controller.abort(); }
+  });
+});
+
+test("playlist recovery times out a hung command and a later same-view read can succeed", async () => {
+  await withDeferredCommands(async (pending) => {
+    const id = "playlist-refresh-timeout";
+    state.navigate("playlist", id);
+    const controller = new AbortController();
+    try {
+      let timedOut;
+      withFakeClock(({ tick }) => {
+        timedOut = state.api.refreshPlaylist(id, controller.signal).catch((error) => error);
+        tick();
+      });
+      expect((await timedOut).message).toContain("did not finish");
+
+      const retry = state.api.refreshPlaylist(id, controller.signal);
+      const cached = { id, snapshot_id: "same", tracks: [row("old")], rows_complete: true, membership_fresh: false };
+      const fresh = { ...cached, tracks: [row("new")], membership_fresh: true };
+      pending[0].resolve(cached);
+      mock.emit("playlist", fresh); // Background completion can beat the cached command response.
+      pending[1].resolve(cached);
+      await expect(retry).resolves.toBe(fresh);
+    } finally { controller.abort(); }
+  });
+});
+
+test("cancelling playlist recovery releases it without waiting for the command", async () => {
+  await withDeferredCommands(async (pending) => {
+    const id = "playlist-refresh-away";
+    state.navigate("playlist", id);
+    const controller = new AbortController();
+    const reading = state.api.refreshPlaylist(id, controller.signal);
+    state.navigate("playlist", "different-playlist");
+    controller.abort();
+    await expect(reading).resolves.toBeNull();
+    pending[0].reject(new Error("late failure"));
+    await settle();
+    expect(state.detail.playlist).toBeNull();
+  });
+});
+
 test("stale playlist row replies cannot resend across another choice, an edit, or an account transition", async () => {
   await withDeferredCommands(async (pending) => {
     const list = new state.PlaylistRowQueue([row("one"), row("two")], "playlist:p");

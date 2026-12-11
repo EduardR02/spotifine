@@ -3212,6 +3212,27 @@ impl Engine {
         }
     }
 
+    fn consume_next_cursor_row(&mut self, current: usize, target: usize) -> bool {
+        if matches!(self.queue_kind, QueueKind::OnlyTrack) {
+            return false;
+        }
+        if self.state.shuffle {
+            let Some(offset) = self.next_shuffle_offset() else { return false; };
+            if self.shuffle_pool[offset] != target {
+                return false;
+            }
+            // Only shift excluded rows after this draw; keep their relative order.
+            self.shuffle_pool.remove(offset);
+        } else if self.preview_mode || self.next_sequential_index(current) != Some(target) {
+            // Ordered preview's projection and draws differ on exclusions.
+            // Leave those cursor updates on the canonical fallback.
+            return false;
+        }
+        self.push_history(current);
+        self.state.current_index = Some(target);
+        true
+    }
+
     #[cfg(test)]
     fn set_queue_cursor(&mut self, index: usize, position_ms: u32) -> Result<bool, String> {
         self.set_queue_cursor_mode(index, position_ms, false)
@@ -3240,7 +3261,8 @@ impl Engine {
             self.cached_queue_navigation = None;
         }
         let current = self.state.current_index;
-        if current != Some(index) {
+        let moved = current != Some(index);
+        if moved && !current.is_some_and(|current| self.consume_next_cursor_row(current, index)) {
             let upcoming = if current.is_some() { self.upcoming_indices() } else { Vec::new() };
             if let Some(offset) = upcoming.iter().position(|candidate| *candidate == index) {
                 if self.state.shuffle {
@@ -3286,18 +3308,14 @@ impl Engine {
                 self.state.current_index = Some(index);
                 self.repair_shuffle_pool(Some);
             }
-            if self.state.shuffle
-                && !self.shuffle_pool.iter().any(|&i| self.automatic_track_eligible(i))
-                && self.state.repeat == RepeatMode::Context
-            {
-                self.rebuild_shuffle_pool();
-            }
-            self.order_changed();
-        } else if self.state.shuffle
-            && !self.shuffle_pool.iter().any(|&i| self.automatic_track_eligible(i))
+        }
+        let refill = self.state.shuffle
             && self.state.repeat == RepeatMode::Context
-        {
+            && self.next_shuffle_offset().is_none();
+        if refill {
             self.rebuild_shuffle_pool();
+        }
+        if moved || refill {
             self.order_changed();
         }
         self.finalize_listening(false);
@@ -4179,6 +4197,10 @@ impl Engine {
             }
             return None;
         }
+        self.next_sequential_index(current)
+    }
+
+    fn next_sequential_index(&self, current: usize) -> Option<usize> {
         sequential_automatic_index(
             &self.state.queue,
             current,
@@ -4197,8 +4219,12 @@ impl Engine {
         self.state.current_index.filter(|&index| self.automatic_track_eligible(index))
     }
 
+    fn next_shuffle_offset(&self) -> Option<usize> {
+        self.shuffle_pool.iter().rposition(|&index| self.automatic_track_eligible(index))
+    }
+
     fn draw_shuffle_index(&mut self) -> Option<usize> {
-        let offset = self.shuffle_pool.iter().rposition(|&index| self.automatic_track_eligible(index))?;
+        let offset = self.next_shuffle_offset()?;
         Some(self.shuffle_pool.remove(offset))
     }
 
@@ -4217,19 +4243,9 @@ impl Engine {
             return Some(current);
         }
         if self.state.shuffle {
-            return self.shuffle_pool.iter().rev().copied().find(|index| {
-                self.state
-                    .queue
-                    .get(*index)
-                    .is_some_and(|_| self.automatic_track_eligible(*index))
-            });
+            return self.next_shuffle_offset().map(|offset| self.shuffle_pool[offset]);
         }
-        sequential_automatic_index(
-            &self.state.queue,
-            current,
-            self.state.repeat,
-            &self.track_edits,
-        )
+        self.next_sequential_index(current)
     }
 
     /// Planned upcoming queue indices (excluding current; ignores repeat-one).
@@ -5407,6 +5423,54 @@ mod tests {
         engine.previous().unwrap();
         assert_eq!(engine.state.current_index, Some(order[2]));
         engine.shutdown();
+    }
+
+    #[test]
+    fn shuffled_cursor_next_keeps_excluded_draws_in_their_original_order() {
+        let (mut engine, _) = test_engine();
+        engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
+        engine.track_edits = TrackEditStore::in_memory();
+        engine.state.shuffle = true;
+        engine.state.repeat = RepeatMode::Track;
+        let rows = five_track_state().queue;
+        engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), false, false, None, false).unwrap();
+        let order = engine.queue_metadata(None).unwrap().upcoming;
+        let skipped = [order[0], order[2]].map(|index| engine.state.queue[index].id.clone());
+        for id in &skipped {
+            engine.set_playlist_track_excluded("mix", id, true).unwrap();
+        }
+
+        engine.set_queue_cursor_mode(order[1], 8_000, true).unwrap();
+        assert_eq!((engine.state.current_index, engine.state.position_ms), (Some(order[1]), 8_000));
+        assert_eq!(engine.history, [0]);
+        assert_eq!(engine.queue_metadata(None).unwrap().upcoming, [order[3]]);
+        for id in &skipped {
+            engine.set_playlist_track_excluded("mix", id, false).unwrap();
+        }
+        assert_eq!(engine.queue_metadata(None).unwrap().upcoming, [order[0], order[2], order[3]]);
+    }
+
+    #[test]
+    fn shuffled_cursor_last_draw_refills_from_the_new_current_row() {
+        let (mut engine, _) = test_engine();
+        engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
+        engine.track_edits = TrackEditStore::in_memory();
+        engine.state.shuffle = true;
+        engine.state.repeat = RepeatMode::Context;
+        let rows = two_track_state().queue;
+        let first = rows[0].id.clone();
+        engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), false, false, None, false).unwrap();
+        engine.set_playlist_track_excluded("mix", &first, true).unwrap();
+
+        engine.set_queue_cursor_mode(1, 0, true).unwrap();
+        let metadata = engine.queue_metadata(None).unwrap();
+        assert!(metadata.upcoming.is_empty() && metadata.repeat_current_on_eof);
+        engine.set_queue_cursor_mode(1, 7_000, true).unwrap();
+        assert_eq!(engine.history, [0]);
+        engine.set_playlist_track_excluded("mix", &first, false).unwrap();
+        let metadata = engine.queue_metadata(None).unwrap();
+        assert_eq!(metadata.upcoming, [0]);
+        assert!(!metadata.repeat_current_on_eof);
     }
 
     #[tokio::test(start_paused = true)]
@@ -6728,6 +6792,26 @@ mod tests {
         assert!(!engine.loading_failed);
         assert!(engine.on_audio_signal(AudioSignal::DecodeFailed { revision: engine.audio_revision }));
         assert!(engine.loading_failed && engine.state.playing && engine.retry_current_at.is_some() && engine.audio_unavailable.is_none());
+    }
+
+    #[test]
+    fn ordered_cursor_next_skips_blocked_rows_and_wraps_in_context_repeat() {
+        let mut rows = playlist_queue(&QUEUE_IDS);
+        rows[2].unavailable = true;
+        let store = store_with_exclusions(&[("playlist", QUEUE_IDS[1])]);
+        let mut engine = engine_with_queue(store, rows, 0);
+        engine.state.playing = false;
+        engine.state.repeat = RepeatMode::Track;
+
+        engine.set_queue_cursor(3, 5_000).unwrap();
+        assert_eq!((engine.state.current_index, engine.state.position_ms), (Some(3), 5_000));
+        assert_eq!(engine.history, [0]);
+        assert!(engine.queue_metadata(None).unwrap().upcoming.is_empty());
+
+        engine.set_repeat(RepeatMode::Context).unwrap();
+        engine.set_queue_cursor(0, 0).unwrap();
+        assert_eq!(engine.state.current_index, Some(0));
+        assert_eq!(engine.history, [0, 3]);
     }
 
     #[test]
