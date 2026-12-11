@@ -1,0 +1,76 @@
+name: Retry release runner allocation
+
+on:
+  schedule:
+    # Avoid the top of the hour, when GitHub's scheduler is busiest.
+    - cron: '13,43 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: retry-release-runner-allocation
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Retry a macOS allocation failure without rerunning successful jobs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          release="$api/actions/workflows/release.yml"
+          # Inspect the newest stable tag run, not the newest failed run:
+          # once it succeeds (or a newer release starts), never retry an old one.
+          run=$(gh api "$release/runs?per_page=50" --jq '
+            first(.workflow_runs[] | select(.head_branch | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))) // empty')
+          if [[ -z "$run" ]] || ! jq -e '.status == "completed" and .conclusion == "failure"' <<< "$run" >/dev/null; then
+            echo 'No completed failed stable release to retry.'
+            exit 0
+          fi
+          read -r id attempt tag < <(jq -r '[.id, .run_attempt, .head_branch] | @tsv' <<< "$run")
+          jobs=$(gh api "$api/actions/runs/$id/jobs?per_page=100")
+          failed=$(jq -c '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")]' <<< "$jobs")
+          if ! jq -e 'length > 0 and all(.[]; .conclusion == "cancelled" and (.name | startswith("macos / ")) and (.runner_name // "") == "" and (.steps | length) == 0)' <<< "$failed" >/dev/null; then
+            echo "Release $tag needs investigation, not an automatic runner retry."
+            exit 0
+          fi
+          while read -r job; do
+            annotations=$(gh api "$api/check-runs/$job/annotations")
+            if ! jq -e 'any(.[]; .annotation_level == "failure" and (.message | contains("The job was not acquired by Runner of type hosted")))' <<< "$annotations" >/dev/null; then
+              echo "Job $job lacks a hosted-runner allocation failure annotation."
+              exit 0
+            fi
+          done < <(jq -r '.[].id' <<< "$failed")
+
+          # GitHub allows 50 reruns of one run, within 30 days. Start a fresh
+          # run of the same release tag if those limits would block recovery.
+          if (( attempt >= 51 )) || jq -e 'now - (.created_at | fromdateiso8601) >= 30 * 86400' <<< "$run" >/dev/null; then
+            gh api --method POST "$release/dispatches" -f ref="$tag"
+            echo "Started a new signed run for $tag after reaching GitHub's rerun limit."
+            exit 0
+          fi
+
+          # A partial rerun reuses artifacts from successful jobs. If one
+          # expired, rebuild it too rather than failing later at download.
+          artifacts=$(gh api "$api/actions/runs/$id/artifacts?per_page=100")
+          live=$(jq -c '[.artifacts[] | select(.expired | not) | .name]' <<< "$artifacts")
+          if jq -e --argjson live "$live" '
+            [ .jobs[] | select(.conclusion == "success") | .name
+              | if . == "macos / Build frontend" then "desktop-inputs-macos"
+                elif . == "macos / Build Tauri shell and bundles" then "spotifine-macos"
+                elif . == "windows / Build Tauri shell and bundles" then "spotifine-windows"
+                else empty end ] - $live | length > 0' <<< "$jobs" >/dev/null; then
+            gh run rerun "$id" --repo "$GITHUB_REPOSITORY"
+            echo "Requeued release $tag to regenerate expired artifacts."
+          else
+            gh run rerun "$id" --failed --repo "$GITHUB_REPOSITORY"
+            echo "Requeued failed macOS jobs and their dependents for $tag."
+          fi
