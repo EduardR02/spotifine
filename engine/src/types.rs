@@ -294,6 +294,8 @@ pub struct PlaybackState {
     pub queue_revision: u64,
     pub order_revision: u64,
     pub upcoming: Arc<[usize]>,
+    #[serde(skip)]
+    pub queue_navigation: Option<Arc<crate::QueueNavigation>>,
     pub preload_uri: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_ids: Option<Vec<String>>,
@@ -330,6 +332,7 @@ impl Default for PlaybackState {
             queue_revision: 0,
             order_revision: 0,
             upcoming: Arc::default(),
+            queue_navigation: None,
             preload_uri: String::new(),
             cached_ids: None,
             uncached_ids: None,

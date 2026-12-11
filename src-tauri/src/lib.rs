@@ -162,16 +162,14 @@ fn wait_for_exit_checkpoint(
 }
 
 fn checkpoint_soloist_cursor(app: &tauri::AppHandle) {
-    let Some((index, position_ms)) = app
-        .try_state::<Arc<playback_router::PlaybackRouter>>()
-        .and_then(|router| router.soloist_exit_cursor())
-    else { return; };
-    let Some(host) = app.try_state::<Arc<EngineHost>>() else { return; };
-    let host = Arc::clone(host.inner());
+    let Some(router) = app.try_state::<Arc<playback_router::PlaybackRouter>>() else { return; };
+    if !router.is_soloist_backend() {
+        return;
+    }
+    let router = Arc::clone(router.inner());
+    let app = app.clone();
     if let Err(error) = wait_for_exit_checkpoint(async move {
-        host.set_queue_cursor(index, position_ms, true).await?;
-        host.drain_events().await;
-        Ok(())
+        router.checkpoint_soloist_cursor(&app).await
     }) {
         log::warn(&format!("could not checkpoint the Spotify Soloist cursor: {error}"));
     }

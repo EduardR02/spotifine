@@ -45,7 +45,7 @@ impl CheckpointEntry {
 
 type Bookmarks = VecDeque<CheckpointEntry>;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct PlaylistOrigins {
     pub id: String,
     // The rank at install, not the current rank after a queue move or removal.

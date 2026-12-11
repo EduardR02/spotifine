@@ -227,6 +227,11 @@ impl PersistedSnapshot {
             || t.track_speed != next.track_speed
             || t.episode_speed != next.episode_speed
             || t.current_index != next.current_index
+            || match (&t.queue_navigation, &next.queue_navigation) {
+                (Some(old), Some(new)) => !Arc::ptr_eq(old, new) && old != new,
+                (None, None) => false,
+                _ => true,
+            }
     }
 
     fn position_drifted_from(&self, next: &PlaybackState) -> bool {
@@ -991,6 +996,21 @@ impl EngineHost {
         self.send_command(EngineCommand::PlayOnlyTrack { track, context, start_playing }).await?;
         *self.playlist_install.lock() = None;
         self.clear_preview_restore_pending();
+        Ok(())
+    }
+
+    pub(crate) async fn restore_startup_queue(&self, snapshot: &RestoreSnapshot) -> Result<(), String> {
+        self.send_command(EngineCommand::RestorePlayback {
+            queue: snapshot.queue.to_vec(),
+            index: snapshot.transport.current_index.unwrap_or(0),
+            position_ms: snapshot.transport.position_ms,
+            navigation: snapshot.transport.queue_navigation.clone(),
+        }).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn select_paused_queue_row(&self, index: usize) -> Result<(), String> {
+        self.send_command(EngineCommand::SelectPausedQueueRow { index }).await?;
         Ok(())
     }
 
@@ -1820,6 +1840,7 @@ mod tests {
                 repeat: "context".to_owned(),
                 track_speed: 1.25,
                 episode_speed: 1.5,
+                queue_navigation: None,
             },
             resume_playing: false,
         }
@@ -1888,6 +1909,7 @@ mod tests {
                         repeat: "off".to_owned(),
                         track_speed: 1.0,
                         episode_speed: 1.5,
+                        queue_navigation: None,
                     },
                     resume_playing: false,
                 },

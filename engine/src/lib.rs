@@ -30,7 +30,7 @@ use librespot_core::cache::Cache;
 use tokio::sync::{mpsc, oneshot};
 use waveform::WaveformService;
 
-pub use engine::{EngineCommand, EngineEvent};
+pub use engine::{EngineCommand, EngineEvent, QueueNavigation};
 pub use librespot_core::Session;
 use types::{
     ConnectDevice, HistoryPage, HistoryQuery, LoopRange, QueueMetadata, TimeRange,

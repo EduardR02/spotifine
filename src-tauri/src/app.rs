@@ -93,6 +93,8 @@ pub struct TransportFields {
     pub repeat: String,
     pub track_speed: f32,
     pub episode_speed: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_navigation: Option<Arc<renderer_engine::QueueNavigation>>,
 }
 
 impl TransportFields {
@@ -105,6 +107,7 @@ impl TransportFields {
             repeat: state.repeat.clone(),
             track_speed: state.track_speed,
             episode_speed: state.episode_speed,
+            queue_navigation: state.queue_navigation.clone(),
         }
     }
 
@@ -192,7 +195,7 @@ pub fn empty_queue_identity() -> u64 {
     queue_identity_of(&[])
 }
 
-/// ~180-byte transport sidecar refining `playback_state.json` when queue rows are unchanged.
+/// Transport sidecar refining `playback_state.json` when queue rows are unchanged.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct TransportSnapshot {
     pub version: u32,
@@ -893,7 +896,7 @@ fn save_transport_snapshot_to(
     write_json_atomic(playback_transport_path(dir), transport, durable)
 }
 
-/// Persists the ~180-byte transport sidecar (playhead + scalar settings).
+/// Persists the playhead, transport settings, and remaining occurrence order.
 pub fn save_playback_transport(transport: &TransportSnapshot, durable: bool) -> Result<(), String> {
     save_transport_snapshot_to(&data_dir(), transport, durable)
 }
@@ -1623,6 +1626,7 @@ mod tests {
             repeat: "off".to_owned(),
             track_speed: 1.0,
             episode_speed: 1.0,
+            queue_navigation: None,
         }
     }
 
@@ -2068,6 +2072,7 @@ mod tests {
                 repeat: "context".to_owned(),
                 track_speed: 1.25,
                 episode_speed: 1.5,
+                queue_navigation: None,
             },
         };
         save_playback_snapshot_to(&dir, &snapshot).unwrap();
@@ -2105,6 +2110,7 @@ mod tests {
                 repeat: "off".to_owned(),
                 track_speed: 1.0,
                 episode_speed: 4.0,
+                queue_navigation: None,
             },
         };
         save_playback_snapshot_to(&dir, &snapshot).unwrap();
@@ -2162,6 +2168,9 @@ mod tests {
             repeat: "context".to_owned(),
             track_speed: 1.25,
             episode_speed: 1.5,
+            queue_navigation: Some(serde_json::from_value(serde_json::json!({
+                "kind": "generic", "shuffle_pool": [0], "history": []
+            })).unwrap()),
         };
         let updated = TransportSnapshot {
             version: PLAYBACK_TRANSPORT_VERSION,
@@ -2227,6 +2236,7 @@ mod tests {
                 repeat: "track".to_owned(),
                 track_speed: 1.1,
                 episode_speed: 1.75,
+                queue_navigation: None,
             },
         };
         save_transport_snapshot_to(&empty_dir, &empty_transport, true).unwrap();

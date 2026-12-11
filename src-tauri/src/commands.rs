@@ -2091,18 +2091,7 @@ async fn restore_playback(client: &EngineHost, snapshot: &RestoreSnapshot) -> Re
     client.set_shuffle(t.shuffle).await?;
     client.set_repeat(&t.repeat).await?;
     client.set_playback_speeds(t.track_speed, t.episode_speed).await?;
-    let index = t.current_index.unwrap_or(0);
-    client
-        .restore_queue(
-            &snapshot.queue,
-            index,
-            t.position_ms,
-            "",
-            false,
-            snapshot.resume_playing && t.current_index.is_some(),
-        )
-        .await?;
-    Ok(())
+    client.restore_startup_queue(snapshot).await
 }
 
 /// Follows the engine's authenticated identity (or its absence) and remembers
