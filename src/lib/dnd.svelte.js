@@ -40,10 +40,10 @@ const PRESS_THRESHOLD = 6;
 const EDGE_BAND = 64;
 const MAX_SCROLL_SPEED = 1100;
 const ROW_H = 48; // tracks --row-h
-const PILL_MAX_WIDTH = 260;
+const PILL_MAX_WIDTH = 264;
+const PILL_MULTI_MAX_WIDTH = 296;
 const PILL_ANCHOR_X = 18;
 const PILL_ANCHOR_Y = ROW_H / 2;
-const GHOST_SCALE = 1.028;
 
 let press = null;
 let pointerX = 0;
@@ -251,20 +251,19 @@ function buildGhost(rowEl, count = 1) {
   if (art) pill.appendChild(art.cloneNode(true));
   const title = rowEl.querySelector(".c-title, .lib-name, .lib-folder-name");
   if (title) pill.appendChild(title.cloneNode(true));
-  card.appendChild(pill);
-
   if (count > 1) {
     const badge = document.createElement("span");
     badge.className = "tl-drag-badge tnum";
     badge.textContent = String(count);
-    card.appendChild(badge);
+    pill.appendChild(badge);
   }
+  card.appendChild(pill);
 
   ghostHintEl = null;
   ghostHintSig = "";
   if (press.kind === "library") {
     const hint = document.createElement("div");
-    hint.className = "rail-drag-hint glass-overlay";
+    hint.className = "rail-drag-hint";
     card.appendChild(hint);
     ghostHintEl = hint;
   }
@@ -274,21 +273,23 @@ function buildGhost(rowEl, count = 1) {
   pillEl = card;
 
   wrap.style.width = "max-content";
-  const pillWidth = Math.min(pill.getBoundingClientRect().width, PILL_MAX_WIDTH);
-  wrap.style.width = `${rect.width}px`;
+  const maxWidth = count > 1 ? PILL_MULTI_MAX_WIDTH : PILL_MAX_WIDTH;
+  const pillWidth = Math.ceil(Math.min(pill.getBoundingClientRect().width, maxWidth));
+  wrap.style.width = `${Math.round(rect.width)}px`;
   card.style.marginLeft = "0px";
   card.style.marginTop = "0px";
   void wrap.offsetWidth;
   wrap.style.width = `${pillWidth}px`;
-  card.style.marginLeft = `${(press.grabX - PILL_ANCHOR_X) / GHOST_SCALE}px`;
-  card.style.marginTop = `${(press.grabY - PILL_ANCHOR_Y) / GHOST_SCALE}px`;
+  card.style.marginLeft = `${Math.round(press.grabX - PILL_ANCHOR_X)}px`;
+  card.style.marginTop = `${Math.round(press.grabY - PILL_ANCHOR_Y)}px`;
   return wrap;
 }
 
 function positionGhost() {
   if (!ghostWrap) return;
-  ghostWrap.style.transform =
-    `translate3d(${pointerX - press.grabX}px, ${pointerY - press.grabY}px, 0) scale(${GHOST_SCALE})`;
+  const x = Math.round(pointerX - press.grabX);
+  const y = Math.round(pointerY - press.grabY);
+  ghostWrap.style.transform = `translate3d(${x}px, ${y}px, 0)`;
 }
 
 const bandPenetration = (distance) => { const t = 1 - distance / EDGE_BAND; return t * t; };
@@ -599,8 +600,8 @@ function retireGhost(mode) {
   if (mode === "return" && originRect) {
     const flight = "220ms cubic-bezier(0.2, 0, 0, 1)";
     wrap.style.transition = `transform ${flight}, width ${flight}, opacity 220ms linear`;
-    wrap.style.transform = `translate3d(${originRect.left}px, ${originRect.top}px, 0) scale(1)`;
-    wrap.style.width = `${originRect.width}px`;
+    wrap.style.transform = `translate3d(${Math.round(originRect.left)}px, ${Math.round(originRect.top)}px, 0)`;
+    wrap.style.width = `${Math.round(originRect.width)}px`;
     if (pill) {
       pill.style.transition = `margin-left ${flight}, margin-top ${flight}`;
       pill.style.marginLeft = "0px";

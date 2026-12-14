@@ -891,23 +891,28 @@
   .lib-folder .lib-count { flex: none; }
   .lib-folder.drop-into {
     color: var(--fg);
-    background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 18%, rgba(255, 255, 255, 0.05)), rgba(255, 255, 255, 0.03));
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 56%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.05));
+    box-shadow:
+      inset 0 0 0 1px rgba(255, 255, 255, 0.22),
+      inset 0 1px 0 rgba(255, 255, 255, 0.26);
   }
-  .lib-folder.drop-into .lib-chevron { color: var(--accent); }
+  .lib-folder.drop-into .lib-chevron { color: var(--fg); }
   .lib-folder-badge {
     flex: none;
-    display: inline-flex; align-items: center;
-    height: 18px; padding: 0 7px; border-radius: var(--rf);
-    background: color-mix(in srgb, var(--accent) 22%, rgba(16, 18, 24, 0.72));
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 50%, transparent);
-    color: color-mix(in srgb, var(--accent) 82%, #ffffff);
+    display: inline-flex; align-items: center; justify-content: center;
+    height: 19px; padding: 0 8px; border-radius: var(--rf);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.07));
+    box-shadow:
+      inset 0 0 0 1px rgba(255, 255, 255, 0.24),
+      inset 0 1px 0 rgba(255, 255, 255, 0.30),
+      0 2px 6px -2px rgba(0, 0, 0, 0.4);
+    color: var(--fg);
     font-family: var(--font-small); font-size: 10px; font-weight: var(--w-semi);
     letter-spacing: 0.01em; white-space: nowrap;
   }
   .lib-folder.drag-source { opacity: 0.4; }
   .lib-list.rail-dragging .lib-folder:hover:not(.drop-into) { color: var(--fg-2); background: transparent; }
-  .lib-list.drop-root { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent); border-radius: var(--r2); }
+  .lib-list.drop-root { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.20); border-radius: var(--r2); }
   .rail-insert {
     position: absolute; right: 6px; height: 2px; margin-top: -1px;
     border-radius: var(--rf);

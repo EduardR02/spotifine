@@ -204,10 +204,10 @@
         <button class="pill" bind:this={cancelButton} onclick={cancel}>Cancel</button>
       {:else if loadError}
         <button class="pill" bind:this={cancelButton} onclick={cancel}>Cancel</button>
-        <button class="pill accent" onclick={retryLoad}>Retry</button>
+        <button class="pill glass" onclick={retryLoad}>Retry</button>
       {:else if plan && plan.urisToAdd.length > 0}
         <button class="pill" bind:this={cancelButton} disabled={busy} onclick={cancel}>Cancel</button>
-        <button class="pill accent" bind:this={confirmButton} disabled={busy} onclick={confirmAdd}>
+        <button class="pill glass" bind:this={confirmButton} disabled={busy} onclick={confirmAdd}>
           {#if busy}
             Adding…
           {:else if addedOffset > 0}
@@ -217,7 +217,7 @@
           {/if}
         </button>
       {:else}
-        <button class="pill accent" bind:this={doneButton} onclick={cancel}>Done</button>
+        <button class="pill glass" bind:this={doneButton} onclick={cancel}>Done</button>
       {/if}
     </div>
   </div>
@@ -235,20 +235,28 @@
     content: "";
     position: absolute;
     inset: 0 0 auto;
-    height: 2px;
+    height: 1px;
     z-index: 2;
-    background: linear-gradient(90deg, var(--foam), var(--rose) 66%, transparent);
+    background: linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.36),
+      color-mix(in srgb, var(--rose) 38%, rgba(255, 255, 255, 0.18)) 52%,
+      transparent
+    );
   }
   .merge-pair {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     align-items: center;
     gap: var(--s2);
-    margin-bottom: var(--s4);
-    padding: 6px 8px;
+    margin-bottom: var(--s5);
+    padding: 8px 10px;
     border-radius: var(--r3);
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.02));
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.028));
+    box-shadow:
+      inset 0 0 0 1px rgba(255, 255, 255, 0.11),
+      inset 0 1px 0 rgba(255, 255, 255, 0.16),
+      0 6px 18px -8px rgba(0, 0, 0, 0.45);
   }
   .merge-pl {
     display: flex;
@@ -261,6 +269,7 @@
     height: 28px;
     border-radius: var(--r1);
     flex: none;
+    box-shadow: 0 2px 8px -2px rgba(0, 0, 0, 0.55);
   }
   .merge-pl-name {
     min-width: 0;
@@ -277,11 +286,14 @@
   .merge-arrow {
     display: grid;
     place-items: center;
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     border-radius: var(--rf);
-    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.04));
-    color: var(--accent);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.05));
+    box-shadow:
+      inset 0 0 0 1px rgba(255, 255, 255, 0.18),
+      inset 0 1px 0 rgba(255, 255, 255, 0.24);
+    color: var(--fg-1);
     flex: none;
   }
   .merge-loading {
@@ -305,29 +317,32 @@
   .merge-notes {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    margin: var(--s3) 0 0;
-    padding: var(--s3);
+    gap: 7px;
+    margin: var(--s4) 0 0;
+    padding: 10px 12px;
     list-style: none;
-    border-radius: var(--r2);
-    background: rgba(255, 255, 255, 0.032);
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+    border-radius: var(--r3);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.022));
+    box-shadow:
+      inset 0 0 0 1px rgba(255, 255, 255, 0.09),
+      inset 0 1px 0 rgba(255, 255, 255, 0.12);
   }
   .merge-notes li {
     display: flex;
     align-items: baseline;
     gap: var(--s2);
-    color: var(--fg-2);
+    color: var(--fg-1);
     font-family: var(--font-small);
     font-size: var(--t-12);
-    line-height: 1.4;
+    line-height: 1.45;
   }
   .merge-dot {
     width: 5px;
     height: 5px;
     border-radius: 50%;
     flex: none;
-    background: color-mix(in srgb, var(--accent) 76%, var(--fg-2));
+    background: rgba(255, 255, 255, 0.56);
+    box-shadow: 0 0 6px rgba(255, 255, 255, 0.22);
     transform: translateY(-1px);
   }
 </style>

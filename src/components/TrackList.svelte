@@ -1127,13 +1127,12 @@
     style:max-width="{barPos.maxW}px"
   >
     <span class="sel-bar-count">
-      <span class="sel-bar-dot" aria-hidden="true"></span>
       <span class="tnum">{selectedCount}</span><span class="sel-bar-word"> selected</span>
     </span>
     <span class="sel-bar-sep" aria-hidden="true"></span>
     <div class="sel-bar-actions">
       <button
-        class="sel-bar-btn accent-tint"
+        class="sel-bar-btn"
         title="Play selected songs next"
         aria-label="Play next"
         disabled={batchBusy || playableSelected.length === 0}
@@ -1142,7 +1141,7 @@
         <Icon name="play-next" size={15} /><span>Play next</span>
       </button>
       <button
-        class="sel-bar-btn accent-tint"
+        class="sel-bar-btn"
         title="Add selected songs to queue"
         aria-label="Add to queue"
         disabled={batchBusy || playableSelected.length === 0}
@@ -1152,7 +1151,7 @@
       </button>
       {#if canAddToPlaylist && selectedTrackUris.length > 0}
         <button
-          class="sel-bar-btn accent-tint"
+          class="sel-bar-btn"
           title="Add selected songs to playlist"
           aria-label="Add to playlist"
           aria-haspopup="menu"
