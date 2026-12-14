@@ -9,13 +9,14 @@
      drag; a row that cannot move (a filtered list) passes none. */
   let { playlist, active = false, playing = false, pinned = false, depth = 0, parent = null, onmenu, onpress = null, observeCover } = $props();
   const writable = $derived(isWritablePlaylist(playlist));
+  const canDropHere = $derived(trackDrag.active && trackDrag.canDropPlaylist && writable && trackDrag.sourcePlaylistId !== playlist.id);
   const mergeTarget = $derived(railDrag.active && railDrag.target?.kind === "merge" && railDrag.target.playlistId === playlist.id);
   const needsCover = $derived(!playlist.cover_url && !playlist.cover_urls?.length);
   const activeTone = $derived(active ? coverTone(playlist.cover_url || playlist.cover_urls, playlist.id) : null);
 </script>
 
 <button class="lib-row" class:active class:playing
-  class:no-drop={trackDrag.active && (!writable || trackDrag.sourcePlaylistId === playlist.id)}
+  class:no-drop={trackDrag.active && !canDropHere}
   class:drag-source={railDrag.item?.kind === "playlist" && railDrag.item.id === playlist.id}
   class:drop-merge={mergeTarget}
   data-pid={writable ? playlist.id : undefined}
@@ -34,7 +35,7 @@
   <span class="lib-name">{playlist.name}</span>
   {#if mergeTarget}
     <span class="lib-merge-badge" aria-hidden="true">+ Add songs</span>
-  {:else if trackDrag.active && writable}
+  {:else if canDropHere}
     <span class="lib-drop-hint tnum" aria-hidden="true">
       {#if trackDrag.count > 1}+{trackDrag.count}{:else}<Icon name="plus" size={13} />{/if}
     </span>

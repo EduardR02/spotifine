@@ -365,7 +365,8 @@
 
   function completeMerge(targetId) {
     merging = null;
-    const row = libList?.querySelector?.(`.lib-row[data-pid="${targetId}"]`);
+    const escaped = typeof CSS?.escape === "function" ? CSS.escape(targetId) : targetId;
+    const row = libList?.querySelector?.(`.lib-row[data-pid="${escaped}"]`);
     if (row) pulseRailTarget(row);
   }
 
@@ -514,7 +515,7 @@
   });
 
   $effect(() => { if (mode === "artists" && !followed.loaded) loadFollowedArtists(); });
-  $effect(() => { if (trackDrag.active) mode = "playlists"; });
+  $effect(() => { if (trackDrag.active && trackDrag.canDropPlaylist) mode = "playlists"; });
 
   let scrolledMode = "playlists", scrolledQuery = "";
   let scheduleFades = () => {};

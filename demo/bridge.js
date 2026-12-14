@@ -632,6 +632,7 @@ const commands = {
   personal_api_configure: refuse,
   personal_api_authorize: refuse,
   select_output: refuse,
+  set_freshness_shuffle: refuse,
   set_audio_output_device: refuse,
   set_remember_device_volume: refuse,
   login: refuse,

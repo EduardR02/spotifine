@@ -6,6 +6,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputNotification {
     DefaultChanged,
+    #[cfg_attr(not(windows), allow(dead_code))]
     DeviceTopologyChanged,
 }
 

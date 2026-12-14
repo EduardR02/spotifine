@@ -12,6 +12,7 @@ export const trackDrag = $state({
   tracks: [],
   uri: "",
   count: 0,
+  canDropPlaylist: false,
   sourcePlaylistId: null,
   sourceIndex: -1,
   sourceIndices: [],
@@ -185,12 +186,15 @@ function activate() {
     return;
   }
 
+  const canDropPlaylist = dragTracks.some((t) => !!t?.uri?.startsWith("spotify:track:") && !t.unavailable);
+
   Object.assign(trackDrag, {
     active: true,
     track: ctx.track,
     tracks: dragTracks,
     uri: ctx.track.uri ?? "",
     count: dragTracks.length,
+    canDropPlaylist,
     sourcePlaylistId: ctx.playlistId ?? null,
     sourceIndex: ctx.index,
     sourceIndices: dragIndices,
@@ -510,7 +514,7 @@ function endDrag(commit) {
   }
 
   Object.assign(d, {
-    active: false, track: null, tracks: [], uri: "", count: 0,
+    active: false, track: null, tracks: [], uri: "", count: 0, canDropPlaylist: false,
     sourcePlaylistId: null, sourceIndex: -1, sourceIndices: [], sourceListEl: null, listEl: null, slot: -1,
   });
   if (wasActive) {

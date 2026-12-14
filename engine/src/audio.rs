@@ -90,6 +90,7 @@ pub fn selected_output_device() -> Option<String> {
 }
 
 /// Zero-lock check for OS audio topology callbacks; `false` under System default.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn has_selected_output_device() -> bool {
     PINNED_OUTPUT_ACTIVE.load(Ordering::Acquire)
 }

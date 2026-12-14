@@ -409,7 +409,7 @@ pub fn run() {
 
             // Resolve the initial local OS audio output endpoint off the UI thread
             // only when per-device volume memory is opted in (zero audio probe otherwise).
-            if startup_settings.remember_device_volume {
+            if startup_settings.remember_device_volume && !presentation::active() {
                 let initial_output_app = app.handle().clone();
                 let initial_selected_output = startup_settings.audio_output_device.clone();
                 tauri::async_runtime::spawn_blocking(move || {
