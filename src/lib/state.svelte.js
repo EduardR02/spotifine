@@ -133,6 +133,8 @@ export const appSettings = $state({
   spotify_listening_enabled: true,
   playback_backend: "builtin",
   freshness_shuffle: false,
+  audio_output_device: null,
+  remember_device_volume: false,
 });
 export const settingsState = $state({ loaded: false });
 
@@ -2048,6 +2050,9 @@ export const api = {
   setAudioCacheLimit: (mb) => mutateAppSettings("audio_cache_limit_mb", "set_audio_cache_limit", { mb }),
   setNormalisation: (enabled) => mutateAppSettings("normalisation", "set_normalisation", { enabled: !!enabled }),
   setFreshnessShuffle: (enabled) => mutateAppSettings("freshness_shuffle", "set_freshness_shuffle", { enabled: !!enabled }),
+  listAudioOutputDevices: () => invoke("list_audio_output_devices"),
+  setAudioOutputDevice: (device) => mutateAppSettings("audio_output_device", "set_audio_output_device", { device: device || null }),
+  setRememberDeviceVolume: (enabled) => mutateAppSettings("remember_device_volume", "set_remember_device_volume", { enabled: !!enabled }),
   setSpotifyListeningEnabled: async (enabled) => {
     const result = await mutateAppSettings("spotify_listening_enabled", "set_spotify_listening_enabled", { enabled: !!enabled });
     if (result.apply_error) throw new Error(result.apply_error);

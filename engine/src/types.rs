@@ -118,6 +118,13 @@ pub struct ConnectDevice {
     pub kind: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AudioOutputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
 /// Proof of a playlist-row install so JS clicks reuse rows without resending them.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct QueueReceipt {

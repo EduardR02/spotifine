@@ -9,6 +9,8 @@ use objc2_core_audio::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::OutputNotification;
+
 static DEFAULT_OUTPUT: AudioObjectPropertyAddress = AudioObjectPropertyAddress {
     mSelector: kAudioHardwarePropertyDefaultOutputDevice,
     mScope: kAudioObjectPropertyScopeGlobal,
@@ -23,11 +25,11 @@ pub struct Watcher {
 }
 
 // SAFETY: `DispatchQueue` and `AudioObjectRemovePropertyListenerBlock` are
-// thread-safe, and `block` captures only `UnboundedSender<()>` (`Send + Sync`)
+// thread-safe, and `block` captures only `UnboundedSender<OutputNotification>` (`Send + Sync`)
 // and is never mutated or invoked through `Watcher`.
 unsafe impl Send for Watcher {}
 
-pub fn watch(sender: UnboundedSender<()>) -> Result<Watcher, String> {
+pub fn watch(sender: UnboundedSender<OutputNotification>) -> Result<Watcher, String> {
     // CoreAudio retains its own copy of the block and this serial queue until
     // removal. The block owns the sender, so callbacks never borrow Watcher.
     let queue = DispatchQueue::new("renderer-engine.default-output", None);
@@ -37,7 +39,7 @@ pub fn watch(sender: UnboundedSender<()>) -> Result<Watcher, String> {
             // duration of this callback, including a non-null pointer when empty.
             let changed = unsafe { std::slice::from_raw_parts(addresses.as_ptr(), count as usize) };
             if changed.iter().any(|address| *address == DEFAULT_OUTPUT) {
-                let _ = sender.send(());
+                let _ = sender.send(OutputNotification::DefaultChanged);
             }
         },
     );

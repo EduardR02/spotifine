@@ -184,6 +184,52 @@
     { value: 0, label: "Unlimited" },
   ];
 
+  let audioOutputs = $state([]);
+  let audioOutputsLoaded = $state(false);
+  let audioOutputsLoading = $state(false);
+  let audioOutputsError = $state("");
+  let audioOutputsGeneration = 0;
+
+  async function refreshAudioOutputs() {
+    if (audioOutputsLoading) return;
+    const current = ++audioOutputsGeneration;
+    audioOutputsLoading = true;
+    audioOutputsError = "";
+    try {
+      const list = await api.listAudioOutputDevices();
+      if (current !== audioOutputsGeneration) return;
+      audioOutputs = Array.isArray(list) ? list : [];
+      audioOutputsLoaded = true;
+    } catch (error) {
+      if (current === audioOutputsGeneration) {
+        audioOutputsError = String(error || "Could not list audio outputs.");
+      }
+    } finally {
+      if (current === audioOutputsGeneration) audioOutputsLoading = false;
+    }
+  }
+
+  const currentAudioOutput = $derived(
+    requestedSettings.audioOutput ?? appSettings?.audio_output_device ?? "",
+  );
+
+  const audioOutputOptions = $derived.by(() => {
+    const options = [{ value: "", label: "System default" }];
+    const seen = new Set([""]);
+    for (const device of audioOutputs) {
+      if (!device?.id || seen.has(device.id)) continue;
+      seen.add(device.id);
+      options.push({ value: device.id, label: device.name });
+    }
+    if (currentAudioOutput && !seen.has(currentAudioOutput)) {
+      options.push({
+        value: currentAudioOutput,
+        label: audioOutputsLoaded ? `${currentAudioOutput} (disconnected)` : currentAudioOutput,
+      });
+    }
+    return options;
+  });
+
   const clearCopy = $derived(
     clearTarget === "audio"
       ? { title: "Clear audio cache?", message: "Playback will stop and the current queue will be cleared. Downloaded audio will be fetched again when needed." }
@@ -297,9 +343,13 @@
   ]);
 
   $effect(() => { refreshCacheStats().catch(() => {}); });
+  $effect(() => {
+    refreshAudioOutputs();
+    return () => { audioOutputsGeneration++; };
+  });
 </script>
 
-{#snippet toggleRow({ key, title, description, descId = undefined, checked, fallback, apply })}
+{#snippet toggleRow({ key, title, description, descId = undefined, checked, fallback, apply, disabled = false })}
   <div class="set-row">
     <div>
       <div class="k">{title}</div>
@@ -313,7 +363,7 @@
         aria-label={title}
         aria-describedby={description ? descId : undefined}
         {checked}
-        disabled={!settingsState.loaded || !!settingBusy}
+        disabled={disabled || !settingsState.loaded || !!settingBusy}
         onchange={(event) => updateSetting(key, event.currentTarget.checked, apply, fallback)}
       />
     </div>
@@ -626,6 +676,51 @@
 
     <div class="set-group">
       <h2>Playback &amp; startup</h2>
+      <div class="set-row audio-output-row">
+        <div>
+          <div class="k">Audio output</div>
+          <div class="d">
+            {#if soloistActive}
+              Built-in engine only — Soloist uses your system's default audio output.
+            {:else}
+              Choose a local speaker or headphones, or follow your system default. Falls back to system default if unplugged.
+            {/if}
+          </div>
+          {#if settingErrors.audioOutput || audioOutputsError}
+            <div class="inline-error" role="alert">{settingErrors.audioOutput || audioOutputsError}</div>
+          {/if}
+        </div>
+        <div class="set-ctl audio-output-ctl">
+          <button
+            type="button"
+            class="btn-round audio-refresh"
+            class:spinning={audioOutputsLoading}
+            title="Refresh audio outputs"
+            aria-label="Refresh audio outputs"
+            disabled={soloistActive || audioOutputsLoading}
+            onclick={refreshAudioOutputs}
+          >
+            <Icon name="refresh" size={14} />
+          </button>
+          <Select
+            label="Audio output"
+            options={audioOutputOptions}
+            value={currentAudioOutput}
+            disabled={!settingsState.loaded || !!settingBusy || soloistActive || !!presentation.name}
+            onchange={(next) => updateSetting("audioOutput", next, (val) => api.setAudioOutputDevice(val || null), "Could not switch audio output.")}
+          />
+        </div>
+      </div>
+      {@render toggleRow({
+        key: "rememberDeviceVolume",
+        title: "Remember volume per output",
+        descId: "remember-device-volume-description",
+        description: "Keep a separate Spotifine volume for each local audio device (built-in engine only).",
+        checked: requestedSettings.rememberDeviceVolume ?? appSettings?.remember_device_volume ?? false,
+        fallback: "Could not update per-device volume memory.",
+        apply: (v) => api.setRememberDeviceVolume(v),
+        disabled: soloistActive || !!presentation.name,
+      })}
       {#each PLAYBACK_TOGGLES as spec (spec.key)}
         {@render toggleRow({ ...spec, checked: requestedSettings[spec.key] ?? appSettings?.[spec.field] ?? false })}
       {/each}
@@ -739,7 +834,17 @@
   }
   .soloist-version { margin-left: 2px; font-family: var(--font-mono); font-size: var(--t-11); color: var(--fg-3); font-weight: var(--w-reg); }
   .soloist-note { margin-top: 2px; color: var(--foam); }
+  .audio-output-ctl { gap: var(--s2); min-width: 0; }
+  .audio-output-ctl :global(.sel-btn) { max-width: 260px; }
+  .audio-output-ctl :global(.sel-value) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .audio-output-ctl :global(.sel-list) { max-width: 320px; max-height: 240px; overflow-y: auto; }
+  .audio-output-ctl :global(.sel-list li span) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .audio-refresh { width: 28px; height: 28px; flex: none; }
+  .audio-refresh.spinning :global(.icon) { animation: audio-refresh-spin 0.9s linear infinite; }
+  @keyframes audio-refresh-spin { to { transform: rotate(360deg); } }
   .engine-error-row { grid-template-columns: minmax(0, 1fr); }
-  .compact .personal-app .set-row { grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
-  .compact .personal-app .set-ctl { justify-content: flex-start; flex-wrap: wrap; }
+  .compact .personal-app .set-row,
+  .compact .audio-output-row { grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
+  .compact .personal-app .set-ctl,
+  .compact .audio-output-ctl { justify-content: flex-start; flex-wrap: wrap; }
 </style>

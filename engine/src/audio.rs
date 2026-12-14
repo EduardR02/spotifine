@@ -18,7 +18,7 @@ use librespot_playback::convert::Converter;
 use librespot_playback::decoder::{AudioPacket, AudioPacketPosition};
 use librespot_playback::player::DecoderTransition;
 use librespot_playback::{NUM_CHANNELS, SAMPLE_RATE};
-use crate::types::TrackEdit;
+use crate::types::{AudioOutputDevice, TrackEdit};
 use tokio::sync::mpsc;
 
 use crate::resample::Resampler;
@@ -53,6 +53,160 @@ static CUSTOMIZATION: Mutex<Customization> = Mutex::new(Customization {
     discontinuous: false,
 });
 static AUDIO_SIGNAL_SENDER: Mutex<Option<mpsc::UnboundedSender<AudioSignal>>> = Mutex::new(None);
+/// Optional pinned local OS audio output device name (`None` = System default).
+static SELECTED_OUTPUT_DEVICE: Mutex<Option<String>> = Mutex::new(None);
+/// Fast lock-free flag mirroring `SELECTED_OUTPUT_DEVICE.is_some()` for OS notification callbacks.
+static PINNED_OUTPUT_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Stable name of the OS endpoint most recently opened by `create_stream`.
+static LAST_OPENED_OUTPUT_KEY: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn normalize_output_device(device: Option<String>) -> Option<String> {
+    device.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+/// Updates the pinned local OS output device preference (`None` = System default).
+/// Returns whether the normalized preference changed.
+pub fn set_selected_output_device(device: Option<String>) -> bool {
+    let normalized = normalize_output_device(device);
+    let mut slot = SELECTED_OUTPUT_DEVICE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if *slot == normalized {
+        return false;
+    }
+    PINNED_OUTPUT_ACTIVE.store(normalized.is_some(), Ordering::Release);
+    *slot = normalized;
+    true
+}
+
+pub fn selected_output_device() -> Option<String> {
+    SELECTED_OUTPUT_DEVICE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// Zero-lock check for OS audio topology callbacks; `false` under System default.
+pub fn has_selected_output_device() -> bool {
+    PINNED_OUTPUT_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn last_opened_output_key() -> Option<String> {
+    LAST_OPENED_OUTPUT_KEY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+fn device_name(device: &cpal::Device) -> Option<String> {
+    device
+        .name()
+        .ok()
+        .and_then(|name| normalize_output_device(Some(name)))
+}
+
+fn collect_output_devices(
+    default_name: Option<String>,
+    names: impl IntoIterator<Item = String>,
+) -> Vec<AudioOutputDevice> {
+    let default_name = normalize_output_device(default_name);
+    let mut devices: Vec<AudioOutputDevice> = Vec::new();
+    let mut push = |raw: String, is_default: bool| {
+        let Some(name) = normalize_output_device(Some(raw)) else {
+            return;
+        };
+        if let Some(existing) = devices.iter_mut().find(|d| d.id == name) {
+            existing.is_default |= is_default;
+        } else {
+            devices.push(AudioOutputDevice {
+                id: name.clone(),
+                name,
+                is_default,
+            });
+        }
+    };
+    for raw in names {
+        let is_default = default_name
+            .as_deref()
+            .is_some_and(|def| raw.trim() == def);
+        push(raw, is_default);
+    }
+    if let Some(def) = default_name {
+        push(def, true);
+    }
+    devices.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    devices
+}
+
+fn resolve_output_key_from(
+    selected: Option<&str>,
+    default_name: Option<String>,
+    available: &[String],
+) -> Option<String> {
+    let target = selected
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(target) = target {
+        if available.iter().any(|name| name.trim() == target) {
+            return Some(target.to_owned());
+        }
+    }
+    normalize_output_device(default_name)
+}
+
+/// On-demand enumeration of local OS audio output devices (never opens any stream).
+pub fn list_audio_output_devices() -> Result<Vec<AudioOutputDevice>, String> {
+    let host = cpal::default_host();
+    let default_name = host.default_output_device().and_then(|d| device_name(&d));
+    let iter = host
+        .output_devices()
+        .map_err(|error| format!("could not list audio output devices: {error}"))?;
+    let names = iter.filter_map(|device| device_name(&device));
+    Ok(collect_output_devices(default_name, names))
+}
+
+/// Resolves the currently active OS output endpoint key for `selected` (`None` = System default).
+/// Falls back to the system default endpoint name when a pinned device is unavailable.
+pub fn resolve_active_output_key(selected: Option<&str>) -> Option<String> {
+    let host = cpal::default_host();
+    let default_name = host.default_output_device().and_then(|d| device_name(&d));
+    let target = selected
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(target) = target else {
+        return default_name;
+    };
+    let available: Vec<String> = host
+        .output_devices()
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|device| device_name(&device))
+        .collect();
+    resolve_output_key_from(Some(target), default_name, &available)
+}
+
+fn host_has_output_device(host: &cpal::Host) -> bool {
+    if host.default_output_device().is_some() {
+        return true;
+    }
+    let Some(target) = selected_output_device() else {
+        return false;
+    };
+    host.output_devices()
+        .ok()
+        .into_iter()
+        .flatten()
+        .any(|device| device_name(&device).as_deref() == Some(target.as_str()))
+}
 
 fn live() -> Option<Arc<Live>> {
     LIVE.lock().unwrap_or_else(PoisonError::into_inner).upgrade()
@@ -1558,14 +1712,13 @@ where
         .map_err(|e| OutputError::Other(format!("output device could not be opened: {e}")))
 }
 
-fn create_stream(
-    host: &cpal::Host,
+fn build_stream_on_device(
+    device: &cpal::Device,
     format: AudioFormat,
     ring: &Arc<SampleRing>,
     status: &Arc<OutputStatus>,
     attempt: u64,
 ) -> Result<(OutputStream, cpal::SupportedStreamConfig), OutputError> {
-    let device = host.default_output_device().ok_or(OutputError::NoDeviceAvailable)?;
     let requested = match format {
         AudioFormat::F64 => cpal::SampleFormat::F64,
         AudioFormat::F32 => cpal::SampleFormat::F32,
@@ -1576,10 +1729,10 @@ fn create_stream(
     let default = device
         .default_output_config()
         .map_err(|e| OutputError::Other(format!("output device configuration failed: {e}")))?;
-    let preferred = select_output_config(&device, requested, &default)?;
+    let preferred = select_output_config(device, requested, &default)?;
     let build = |config: &cpal::SupportedStreamConfig| {
         macro_rules! build {
-            ($sample:ty) => { build_stream::<$sample>(&device, config, Arc::clone(ring), Arc::clone(status), attempt) };
+            ($sample:ty) => { build_stream::<$sample>(device, config, Arc::clone(ring), Arc::clone(status), attempt) };
         }
         match config.sample_format() {
             cpal::SampleFormat::I8 => build!(i8),
@@ -1601,6 +1754,46 @@ fn create_stream(
         Err(_) if preferred != default => Ok((OutputStream(build(&default)?), default)),
         Err(error) => Err(error),
     }
+}
+
+fn find_output_device_by_name(host: &cpal::Host, target: &str) -> Option<cpal::Device> {
+    host.output_devices()
+        .ok()?
+        .find(|device| device_name(device).as_deref() == Some(target))
+}
+
+fn create_stream(
+    host: &cpal::Host,
+    format: AudioFormat,
+    ring: &Arc<SampleRing>,
+    status: &Arc<OutputStatus>,
+    attempt: u64,
+) -> Result<(OutputStream, cpal::SupportedStreamConfig), OutputError> {
+    let selected = selected_output_device();
+    if let Some(target) = selected.as_deref() {
+        if let Some(pinned) = find_output_device_by_name(host, target) {
+            match build_stream_on_device(&pinned, format, ring, status, attempt) {
+                Ok(opened) => {
+                    *LAST_OPENED_OUTPUT_KEY
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(target.to_owned());
+                    return Ok(opened);
+                }
+                Err(error) => {
+                    eprintln!("audio output: pinned device {target:?} failed ({error}); falling back to system default");
+                }
+            }
+        } else {
+            eprintln!("audio output: pinned device {target:?} unavailable; falling back to system default");
+        }
+    }
+    let device = host.default_output_device().ok_or(OutputError::NoDeviceAvailable)?;
+    let opened_key = device_name(&device);
+    let opened = build_stream_on_device(&device, format, ring, status, attempt)?;
+    *LAST_OPENED_OUTPUT_KEY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = opened_key;
+    Ok(opened)
 }
 
 /// Runs native opening on a detached worker so a wedged driver cannot block the player thread.
@@ -1631,7 +1824,7 @@ pub type SinkOpener = Arc<dyn Fn(AudioFormat) -> Result<Box<dyn Sink>, OutputErr
 pub fn default_sink_opener() -> SinkOpener {
     Arc::new(|format| {
         let host = cpal::default_host();
-        if host.default_output_device().is_none() {
+        if !host_has_output_device(&host) {
             return Err(OutputError::NoDeviceAvailable);
         }
         Ok(Box::new(open(host, format)))
@@ -1641,7 +1834,7 @@ pub fn default_sink_opener() -> SinkOpener {
 pub type DevicePresence = Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub fn default_device_presence() -> DevicePresence {
-    Arc::new(|| cpal::default_host().default_output_device().is_some())
+    Arc::new(|| host_has_output_device(&cpal::default_host()))
 }
 
 /// Placeholder sink handed to librespot when device setup already failed.
@@ -2985,5 +3178,84 @@ mod tests {
         assert!(!source.render_with_fade(&mut resume, 2, true, false, 1.0));
         assert!((resume[0] - 0.25).abs() < 1e-6);
         assert!((resume[2] - 0.50).abs() < 1e-6);
+    }
+
+    #[test]
+    fn output_device_enumeration_deduplicates_marks_default_and_sorts_stably() {
+        let devices = collect_output_devices(
+            Some("  Speakers (Realtek)  ".to_owned()),
+            vec![
+                "USB DAC".to_owned(),
+                "   ".to_owned(),
+                "Speakers (Realtek)".to_owned(),
+                "AirPods".to_owned(),
+                "USB DAC".to_owned(),
+            ],
+        );
+        assert_eq!(
+            devices,
+            vec![
+                AudioOutputDevice {
+                    id: "Speakers (Realtek)".to_owned(),
+                    name: "Speakers (Realtek)".to_owned(),
+                    is_default: true,
+                },
+                AudioOutputDevice {
+                    id: "AirPods".to_owned(),
+                    name: "AirPods".to_owned(),
+                    is_default: false,
+                },
+                AudioOutputDevice {
+                    id: "USB DAC".to_owned(),
+                    name: "USB DAC".to_owned(),
+                    is_default: false,
+                },
+            ]
+        );
+
+        // Default device not present in the enumerated list is still included.
+        let with_missing_default = collect_output_devices(
+            Some("HDMI Audio".to_owned()),
+            vec!["Speakers".to_owned()],
+        );
+        assert_eq!(with_missing_default.len(), 2);
+        assert_eq!(with_missing_default[0].id, "HDMI Audio");
+        assert!(with_missing_default[0].is_default);
+    }
+
+    #[test]
+    fn output_device_resolution_falls_back_to_system_default_when_pinned_missing() {
+        let available = vec!["Speakers".to_owned(), "Monitor HDMI".to_owned()];
+        // System default mode resolves to the current OS default endpoint.
+        assert_eq!(
+            resolve_output_key_from(None, Some("Speakers".to_owned()), &available),
+            Some("Speakers".to_owned())
+        );
+        // Available pinned device resolves to itself even if another device is OS default.
+        assert_eq!(
+            resolve_output_key_from(Some("Monitor HDMI"), Some("Speakers".to_owned()), &available),
+            Some("Monitor HDMI".to_owned())
+        );
+        // Unplugged/missing pinned device cleanly falls back to the OS default endpoint.
+        assert_eq!(
+            resolve_output_key_from(Some("Headphones"), Some("Speakers".to_owned()), &available),
+            Some("Speakers".to_owned())
+        );
+        // No devices at all yields None without erroring.
+        assert_eq!(resolve_output_key_from(Some("Headphones"), None, &[]), None);
+    }
+
+    #[test]
+    fn selected_output_device_normalizes_whitespace_and_tracks_pinned_flag() {
+        set_selected_output_device(None);
+        assert_eq!(selected_output_device(), None);
+        assert!(!has_selected_output_device());
+        assert!(!set_selected_output_device(Some("   ".to_owned())));
+        assert!(set_selected_output_device(Some("  Headphones  ".to_owned())));
+        assert_eq!(selected_output_device().as_deref(), Some("Headphones"));
+        assert!(has_selected_output_device());
+        assert!(!set_selected_output_device(Some("Headphones".to_owned())));
+        assert!(set_selected_output_device(None));
+        assert!(!has_selected_output_device());
     }
 }

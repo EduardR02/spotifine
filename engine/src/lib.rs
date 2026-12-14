@@ -30,6 +30,7 @@ use librespot_core::cache::Cache;
 use tokio::sync::{mpsc, oneshot};
 use waveform::WaveformService;
 
+pub use audio::{list_audio_output_devices, resolve_active_output_key};
 pub use engine::{EngineCommand, EngineEvent, QueueNavigation};
 pub use history::ExternalHistoryEvent;
 pub use librespot_core::Session;
@@ -51,6 +52,7 @@ pub struct EngineConfig {
     pub normalisation: bool,
     pub spotify_listening_enabled: bool,
     pub freshness_shuffle: bool,
+    pub audio_output_device: Option<String>,
     pub presentation: bool,
 }
 
@@ -375,6 +377,7 @@ async fn run_actor(
 
     let _ = AudioFetchParams::set(audio_fetch_params());
     audio::install_signal_sender(audio_sender);
+    audio::set_selected_output_device(config.audio_output_device.clone());
     librespot_audio::install_cache_event_sender(audio_cache_sender);
     let connect_service = connect::ConnectService::default();
 
@@ -640,9 +643,28 @@ async fn run_actor(
                     }
                 }
             }
-            Some(()) = output_receiver.recv() => {
+            Some(_notification) = output_receiver.recv() => {
                 while output_receiver.try_recv().is_ok() {}
-                if engine.on_default_output_changed() {
+                let selected = audio::selected_output_device();
+                let resolved = tokio::task::spawn_blocking({
+                    let selected = selected.clone();
+                    move || audio::resolve_active_output_key(selected.as_deref())
+                })
+                .await
+                .ok()
+                .flatten();
+                let should_rebuild = match selected.as_deref() {
+                    None => true,
+                    Some(pinned) => match audio::last_opened_output_key().as_deref() {
+                        Some(current) => resolved.as_deref() != Some(current),
+                        None => resolved.as_deref() != Some(pinned),
+                    },
+                };
+                if engine.emit_audio_output_changed(resolved).is_err() {
+                    engine.shutdown();
+                    break;
+                }
+                if should_rebuild && engine.on_default_output_changed() {
                     if engine.emit_state().is_err() {
                         engine.shutdown();
                         break;

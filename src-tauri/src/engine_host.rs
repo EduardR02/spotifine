@@ -38,6 +38,7 @@ pub enum StateLine {
     State(PlaybackState),
     Position(PositionHeartbeat),
     Volume(u8),
+    AudioOutputChanged(Option<String>),
     CachedIds(Vec<String>),
     UncachedIds(Vec<String>),
     CacheMarksReset,
@@ -458,6 +459,7 @@ impl EngineHost {
                 normalisation: settings.normalisation,
                 spotify_listening_enabled: settings.spotify_listening_enabled && !presentation_mode,
                 freshness_shuffle: settings.freshness_shuffle,
+                audio_output_device: settings.audio_output_device.clone(),
                 presentation: presentation_mode,
             },
         )?;
@@ -508,6 +510,9 @@ impl EngineHost {
                         }) => event_host.on_state(state, cached_ids, uncached_ids).await,
                         Some(EngineEvent::Position(heartbeat)) => event_host.on_position(heartbeat),
                         Some(EngineEvent::Volume(volume)) => event_host.on_volume(volume),
+                        Some(EngineEvent::AudioOutputChanged(endpoint)) => {
+                            let _ = event_host.state_tx.send(StateLine::AudioOutputChanged(endpoint));
+                        }
                         None => break,
                     },
                     Some(done) = event_drain_rx.recv() => {
@@ -1206,6 +1211,12 @@ impl EngineHost {
 
     pub async fn set_freshness_shuffle(&self, enabled: bool) -> Result<(), String> {
         self.send_command(EngineCommand::SetFreshnessShuffle { enabled })
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn set_output_device(&self, device: Option<String>) -> Result<(), String> {
+        self.send_command(EngineCommand::SetOutputDevice { device })
             .await
             .map(|_| ())
     }
@@ -1943,6 +1954,7 @@ mod tests {
                 normalisation: false,
                 spotify_listening_enabled: false,
                 freshness_shuffle: false,
+                audio_output_device: None,
                 presentation: true,
             },
         )

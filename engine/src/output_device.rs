@@ -1,7 +1,13 @@
-//! OS notifications for changes to the system's default playback output.
+//! OS notifications for changes to the system's playback outputs.
 //!
 //! The callback does no device enumeration or player work: it only wakes the
 //! engine loop, which replaces the stream through its existing rebuild path.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputNotification {
+    DefaultChanged,
+    DeviceTopologyChanged,
+}
 
 #[cfg(target_os = "macos")]
 #[path = "output_device/macos.rs"]

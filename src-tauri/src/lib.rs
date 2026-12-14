@@ -183,6 +183,9 @@ pub(crate) fn shutdown_for_exit(app: &tauri::AppHandle) {
     if let Some(host) = app.try_state::<Arc<EngineHost>>() {
         host.shutdown_engine();
     }
+    if let Err(error) = app::flush_app_settings() {
+        log::warn(&format!("could not flush settings before exit: {error}"));
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -287,6 +290,9 @@ pub fn run() {
         commands::logout,
         commands::set_normalisation,
         commands::set_freshness_shuffle,
+        commands::list_audio_output_devices,
+        commands::set_audio_output_device,
+        commands::set_remember_device_volume,
         commands::set_spotify_listening_enabled,
         commands::personal_api_status,
         commands::personal_api_configure,
@@ -399,6 +405,23 @@ pub fn run() {
             let mut state = AppState::new(data_dir());
             let startup_account = state.select_last_account_list_only();
             app.manage(Mutex::new(state));
+
+            // Resolve the initial local OS audio output endpoint off the UI thread
+            // for per-device volume tracking without blocking startup.
+            let initial_output_app = app.handle().clone();
+            let initial_selected_output = startup_settings.audio_output_device.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let endpoint = renderer_engine::resolve_active_output_key(
+                    initial_selected_output.as_deref(),
+                );
+                if let Some(endpoint) = endpoint {
+                    let managed = initial_output_app.state::<Mutex<AppState>>();
+                    let mut guard = managed.lock();
+                    if guard.active_audio_endpoint.is_none() {
+                        guard.active_audio_endpoint = Some(endpoint);
+                    }
+                }
+            });
             if let Some((account, expected_generation, dir, gate)) = startup_account {
                 let load_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {

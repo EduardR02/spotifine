@@ -7,17 +7,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::app::{
-    carry_local_fields, clear_cache_directory, compute_cache_stats, data_dir,
-    insert_created_playlist, is_followed_playlist, load_account_library_from_disk,
-    load_app_settings, load_playlist_tracks_entry, now_secs, order_by_last_activity,
-    playlist_detail_from_cache, playlist_qualifies, remove_from_tracks_index, remove_membership,
+    apply_device_volume_switch, carry_local_fields, clear_cache_directory, compute_cache_stats,
+    data_dir, flush_app_settings, insert_created_playlist, is_followed_playlist,
+    load_account_library_from_disk, load_app_settings, load_playlist_tracks_entry,
+    normalize_output_device, now_secs, order_by_last_activity, playlist_detail_from_cache,
+    playlist_qualifies, record_device_volume, remove_from_tracks_index, remove_membership,
     remove_playlist_tracks_files, remember_last_account, save_membership, save_playlist_list,
     save_playlist_list_fast, save_playlist_tracks_entry,
     touch_playlist_activity as stamp_playlist_activity, touch_playlist_played, update_app_settings,
-    update_app_settings_async, upsert_membership, upsert_playlist, upsert_tracks_index,
-    AppSettings, AppState, MembershipEntry, PlaylistListCache, PlaylistRefreshOwner,
-    PlaylistTracksEntry, PlaylistTracksIndexEntry, RefreshCause, CACHE_STATS_TTL_SECS,
-    unmark_cached_rows, LIBRARY_PAGE_SIZE, LIKED_MEMBERSHIP_ID,
+    update_app_settings_async, update_app_settings_deferred, upsert_membership, upsert_playlist,
+    upsert_tracks_index, AppSettings, AppState, MembershipEntry, PlaylistListCache,
+    PlaylistRefreshOwner, PlaylistTracksEntry, PlaylistTracksIndexEntry, RefreshCause,
+    CACHE_STATS_TTL_SECS, unmark_cached_rows, LIBRARY_PAGE_SIZE, LIKED_MEMBERSHIP_ID,
 };
 use crate::engine_host::{EngineHost, PlayedPlaylistRow, PlaylistRowStart, RestoreSnapshot, StateLine};
 use crate::log;
@@ -30,12 +31,12 @@ use crate::presentation;
 use crate::soloist::{SoloistManager, SoloistStatus, SoloistUpdateOutcome};
 use crate::types::{
     default_history_page_size, AlbumDetail, AppState as AppStateSnapshot, Artist,
-    ArtistCataloguePage, ArtistDetail, CacheStats, Canvas, EpisodeDetail, HistoryPage,
-    HistoryQuery, HistorySort, LibraryItem, LibraryNodeDetail, LikedSongsPage, LoopRange,
-    PlaybackEvent, PlaybackState, Playlist, PlaylistDetail, PlaylistRead, PlaylistRecommendations,
-    PlaylistRows, PlaylistUnchanged, PositionHeartbeat, RadioDetail, SearchResult, Show,
-    ShowDetail, SongwriterPlaylist, TimeRange, Track, TrackCredits, TrackEditDefinition,
-    TrackEditStatus, TrackPlaylistRef, UserProfile, METADATA_BATCH_SIZE,
+    ArtistCataloguePage, ArtistDetail, AudioOutputDevice, CacheStats, Canvas, EpisodeDetail,
+    HistoryPage, HistoryQuery, HistorySort, LibraryItem, LibraryNodeDetail, LikedSongsPage,
+    LoopRange, PlaybackEvent, PlaybackState, Playlist, PlaylistDetail, PlaylistRead,
+    PlaylistRecommendations, PlaylistRows, PlaylistUnchanged, PositionHeartbeat, RadioDetail,
+    SearchResult, Show, ShowDetail, SongwriterPlaylist, TimeRange, Track, TrackCredits,
+    TrackEditDefinition, TrackEditStatus, TrackPlaylistRef, UserProfile, METADATA_BATCH_SIZE,
 };
 use parking_lot::Mutex;
 use renderer_engine::{browse, collection, edits, follow};
@@ -1301,6 +1302,143 @@ pub async fn set_freshness_shuffle(
     Ok(settings)
 }
 
+fn current_builtin_volume(state: &Mutex<AppState>, client: &EngineHost) -> u8 {
+    client
+        .current_state()
+        .map(|s| s.volume)
+        .unwrap_or_else(|| state.lock().playback.volume)
+        .min(100)
+}
+
+async fn ensure_active_audio_endpoint(
+    state: &Mutex<AppState>,
+    selected: Option<String>,
+) -> Option<String> {
+    if let Some(existing) = state.lock().active_audio_endpoint.clone() {
+        return Some(existing);
+    }
+    let resolved = tokio::task::spawn_blocking(move || {
+        renderer_engine::resolve_active_output_key(selected.as_deref())
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(ref endpoint) = resolved {
+        let mut guard = state.lock();
+        if guard.active_audio_endpoint.is_none() {
+            guard.active_audio_endpoint = Some(endpoint.clone());
+        }
+    }
+    resolved
+}
+
+fn schedule_device_volume_flush(app: &AppHandle) {
+    {
+        let managed = app.state::<Mutex<AppState>>();
+        let mut guard = managed.lock();
+        if guard.device_volume_flush_scheduled {
+            return;
+        }
+        guard.device_volume_flush_scheduled = true;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        app.state::<Mutex<AppState>>()
+            .lock()
+            .device_volume_flush_scheduled = false;
+        let result = tokio::task::spawn_blocking(flush_app_settings)
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|res| res);
+        if let Err(error) = result {
+            log::warn(&format!("could not persist per-device volume settings: {error}"));
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn list_audio_output_devices() -> Result<Vec<AudioOutputDevice>, String> {
+    tokio::task::spawn_blocking(renderer_engine::list_audio_output_devices)
+        .await
+        .map_err(|error| format!("could not list audio output devices: {error}"))?
+}
+
+#[tauri::command]
+pub async fn set_audio_output_device(
+    state: State<'_, Mutex<AppState>>,
+    client: State<'_, Arc<EngineHost>>,
+    router: State<'_, Arc<PlaybackRouter>>,
+    device: Option<String>,
+) -> Result<AppSettings, String> {
+    let normalized = normalize_output_device(device);
+    let previous_selected = load_app_settings().audio_output_device;
+    let outgoing = ensure_active_audio_endpoint(&state, previous_selected).await;
+    let incoming = tokio::task::spawn_blocking({
+        let normalized = normalized.clone();
+        move || renderer_engine::resolve_active_output_key(normalized.as_deref())
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let builtin_active = !router.owns_playback();
+    let current_vol = current_builtin_volume(&state, &client);
+    let target_volume = Arc::new(Mutex::new(None::<u8>));
+    let target_volume_slot = Arc::clone(&target_volume);
+    let normalized_for_settings = normalized.clone();
+    let incoming_for_settings = incoming.clone();
+    let settings = update_app_settings_async(move |settings| {
+        settings.audio_output_device = normalized_for_settings;
+        if builtin_active {
+            let (_, target) = apply_device_volume_switch(
+                settings.remember_device_volume,
+                &mut settings.device_volumes,
+                outgoing.as_deref(),
+                incoming_for_settings.as_deref(),
+                current_vol,
+            );
+            *target_volume_slot.lock() = target;
+        }
+    })
+    .await?;
+
+    state.lock().active_audio_endpoint = incoming;
+    client.set_output_device(normalized).await?;
+    let remembered_volume = *target_volume.lock();
+    if builtin_active {
+        if let Some(percent) = remembered_volume {
+            if let Err(error) = client.set_volume(percent).await {
+                log::warn(&format!("could not apply remembered device volume: {error}"));
+            }
+        }
+    }
+    Ok(settings)
+}
+
+#[tauri::command]
+pub async fn set_remember_device_volume(
+    state: State<'_, Mutex<AppState>>,
+    client: State<'_, Arc<EngineHost>>,
+    router: State<'_, Arc<PlaybackRouter>>,
+    enabled: bool,
+) -> Result<AppSettings, String> {
+    let seed = if enabled && !router.owns_playback() {
+        let selected = load_app_settings().audio_output_device;
+        let endpoint = ensure_active_audio_endpoint(&state, selected).await;
+        endpoint.map(|ep| (ep, current_builtin_volume(&state, &client)))
+    } else {
+        None
+    };
+    update_app_settings_async(move |settings| {
+        settings.remember_device_volume = enabled;
+        if let Some((endpoint, volume)) = seed {
+            record_device_volume(true, &mut settings.device_volumes, Some(&endpoint), volume);
+        }
+    })
+    .await
+}
+
 #[derive(serde::Serialize)]
 pub struct ListeningPreferenceUpdate {
     settings: AppSettings,
@@ -1889,6 +2027,10 @@ enum LifecycleHook {
         username: String,
     },
     PauseLocalWhileRemote,
+    AudioOutputSwitched {
+        outgoing: Option<String>,
+        incoming: Option<String>,
+    },
 }
 
 /// Consumes in-process engine state events, mirrors them into `AppState`, and
@@ -1917,6 +2059,38 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
                         if app.state::<Arc<PlaybackRouter>>().owns_playback() {
                             if let Err(error) = client.pause().await {
                                 app.state::<Arc<PlaybackRouter>>().report_error(&app, &error);
+                            }
+                        }
+                    }
+                    LifecycleHook::AudioOutputSwitched { outgoing, incoming } => {
+                        if !app.state::<Arc<PlaybackRouter>>().owns_playback()
+                            && !presentation::active()
+                        {
+                            let current_vol = current_builtin_volume(
+                                &app.state::<Mutex<AppState>>(),
+                                &client,
+                            );
+                            let mut target_volume = None;
+                            let changed = update_app_settings_deferred(|settings| {
+                                let (changed, target) = apply_device_volume_switch(
+                                    settings.remember_device_volume,
+                                    &mut settings.device_volumes,
+                                    outgoing.as_deref(),
+                                    incoming.as_deref(),
+                                    current_vol,
+                                );
+                                target_volume = target;
+                                changed
+                            });
+                            if changed {
+                                schedule_device_volume_flush(&app);
+                            }
+                            if let Some(percent) = target_volume {
+                                if let Err(error) = client.set_volume(percent).await {
+                                    log::warn(&format!(
+                                        "could not apply remembered device volume: {error}"
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1979,6 +2153,41 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
                 apply_volume_line(&mut app.state::<Mutex<AppState>>().lock(), volume);
                 if !app.state::<Arc<PlaybackRouter>>().owns_playback() {
                     let _ = app.emit("state", volume_state_payload(volume));
+                    if !presentation::active() {
+                        let endpoint = app
+                            .state::<Mutex<AppState>>()
+                            .lock()
+                            .active_audio_endpoint
+                            .clone();
+                        if endpoint.is_some()
+                            && update_app_settings_deferred(|settings| {
+                                record_device_volume(
+                                    settings.remember_device_volume,
+                                    &mut settings.device_volumes,
+                                    endpoint.as_deref(),
+                                    volume,
+                                )
+                            })
+                        {
+                            schedule_device_volume_flush(&app);
+                        }
+                    }
+                }
+                continue;
+            }
+            Ok(StateLine::AudioOutputChanged(incoming)) => {
+                let outgoing = std::mem::replace(
+                    &mut app.state::<Mutex<AppState>>().lock().active_audio_endpoint,
+                    incoming.clone(),
+                );
+                if outgoing != incoming
+                    && !app.state::<Arc<PlaybackRouter>>().owns_playback()
+                    && !presentation::active()
+                {
+                    let _ = lifecycle_tx.send(LifecycleHook::AudioOutputSwitched {
+                        outgoing,
+                        incoming,
+                    });
                 }
                 continue;
             }

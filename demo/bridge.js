@@ -277,7 +277,14 @@ function startQueue(index, automaticStart) {
 
 /* ---- Commands ------------------------------------------------------- */
 
-const settings = { animated_canvas: true, devices_enabled: false, spotify_listening_enabled: true, freshness_shuffle: false };
+const settings = {
+  animated_canvas: true,
+  devices_enabled: false,
+  spotify_listening_enabled: true,
+  freshness_shuffle: false,
+  audio_output_device: null,
+  remember_device_volume: false,
+};
 
 const refuse = () => Promise.reject(NOT_IN_DEMO);
 
@@ -316,6 +323,7 @@ const commands = {
     devices_authorized: false, authorization_pending: false, error: null,
   }),
   get_cache_stats: () => ({ entries: 0, bytes: 0 }),
+  list_audio_output_devices: () => [{ id: "Default output", name: "Default output", is_default: true }],
   search: () => ({ top: null, tracks: [], albums: [], artists: [], playlists: [], shows: [], episodes: [] }),
 
   /* Playback */
@@ -593,6 +601,8 @@ const commands = {
   personal_api_configure: refuse,
   personal_api_authorize: refuse,
   select_output: refuse,
+  set_audio_output_device: refuse,
+  set_remember_device_volume: refuse,
   login: refuse,
   logout: refuse,
 };

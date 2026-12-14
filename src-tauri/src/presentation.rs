@@ -55,6 +55,8 @@ const REFUSED: &[&str] = &[
     "set_minimize_to_tray",
     "set_spotify_listening_enabled",
     "set_freshness_shuffle",
+    "set_audio_output_device",
+    "set_remember_device_volume",
     "set_devices_enabled",
     "set_playback_backend",
     "soloist_set_api_key",
@@ -305,10 +307,13 @@ pub(crate) mod tests {
     fn writes_are_refused_only_while_presenting() {
         assert!(!refuses("create_playlist"), "an ordinary run refuses nothing");
         let _presenting = Installed::new("Alex", Vec::new());
-        for command in ["create_playlist", "personal_api_set_saved", "logout", "clear_history", "touch_playlist", "set_freshness_shuffle"] {
+        for command in [
+            "create_playlist", "personal_api_set_saved", "logout", "clear_history", "touch_playlist",
+            "set_freshness_shuffle", "set_audio_output_device", "set_remember_device_volume",
+        ] {
             assert!(refuses(command), "{command} is refused");
         }
-        for command in ["play_queue", "browse_playlist", "search", "get_history", "set_volume"] {
+        for command in ["play_queue", "browse_playlist", "search", "get_history", "set_volume", "list_audio_output_devices"] {
             assert!(!refuses(command), "{command} is answered");
         }
     }
@@ -333,6 +338,7 @@ pub(crate) mod tests {
         "show_episode_index", "show_episode_rows", "search_show_episodes", "play_show_episodes", "close_show",
         "browse_episode", "browse_profile", "browse_track_credits", "browse_canvas",
         "browse_followed_artists", "browse_saved_shows", "login", "set_normalisation",
+        "list_audio_output_devices",
         "personal_api_status", "personal_api_contains", "select_output", "get_state",
         "get_presentation", "get_cache_stats", "set_start_minimized", "set_animated_canvas",
         "get_track_playlists", "soloist_status",

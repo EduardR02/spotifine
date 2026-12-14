@@ -1,31 +1,73 @@
 <script>
+  import { untrack } from "svelte";
   import { personalApi, personalDevicesActive } from "../lib/personal.svelte.js";
-  import { api, playback } from "../lib/state.svelte.js";
+  import { api, appSettings, playback, presentation } from "../lib/state.svelte.js";
   import Icon from "./Icon.svelte";
   import Menu from "./Menu.svelte";
 
   // Discovery is demand-only; selected-output sync belongs to the native
-  // playback router and remains active when this menu closes. With devices
-  // turned off in Settings there is no button and nothing here runs.
+  // playback router and remains active when this menu closes.
   let open = $state(false);
   let button = $state(null);
   let devices = $state([]);
+  let localDevices = $state([]);
+  let localLoaded = $state(false);
   let loading = $state(false);
+  let localLoading = $state(false);
   let error = $state("");
   let discoveryError = $state("");
   let transferring = $state("");
+  let switchingLocal = $state("");
   let generation = 0;
+  let localGeneration = 0;
 
   const active = $derived(personalDevicesActive());
   const remote = $derived(playback.output_device_id);
   const remoteName = $derived(playback.output_device_name);
+  const soloistActive = $derived(appSettings.playback_backend === "soloist");
+  const pinnedLocal = $derived(appSettings.audio_output_device || "");
+  const hasLocalChoice = $derived(!soloistActive && (localDevices.length > 1 || !!pinnedLocal));
+  const showButton = $derived(active || !!remote || hasLocalChoice);
+  const localOnly = $derived(!active && !remote);
+  const anyLoading = $derived(loading || localLoading);
+
+  const localRows = $derived.by(() => {
+    const rows = [{ id: "", name: "System default", is_default: false, disconnected: false }];
+    const seen = new Set([""]);
+    for (const d of localDevices) {
+      if (!d?.id || seen.has(d.id)) continue;
+      seen.add(d.id);
+      rows.push({ id: d.id, name: d.name, is_default: !!d.is_default, disconnected: false });
+    }
+    if (pinnedLocal && !seen.has(pinnedLocal)) {
+      rows.push({
+        id: pinnedLocal,
+        name: pinnedLocal,
+        is_default: false,
+        disconnected: localLoaded,
+      });
+    }
+    return rows;
+  });
+
+  // Single lightweight probe when Built-in engine is active so the player bar
+  // stays uncluttered on single-output machines without any background polling.
   $effect(() => {
-    if (active) return;
+    if (soloistActive) {
+      localDevices = [];
+      localLoaded = false;
+      return;
+    }
+    untrack(() => { refreshLocal(); });
+  });
+
+  $effect(() => {
+    if (showButton) return;
     dismiss();
     devices = [];
   });
 
-  async function refresh() {
+  async function refreshConnect() {
     if (!open || loading || !personalDevicesActive()) return;
     const current = generation;
     loading = true;
@@ -43,9 +85,33 @@
     }
   }
 
+  async function refreshLocal() {
+    if (soloistActive || localLoading) return;
+    const current = ++localGeneration;
+    localLoading = true;
+    try {
+      const list = await api.listAudioOutputDevices();
+      if (current !== localGeneration) return;
+      localDevices = Array.isArray(list) ? list : [];
+      localLoaded = true;
+    } catch (reason) {
+      if (current === localGeneration && open && localOnly) {
+        error = String(reason);
+      }
+    } finally {
+      if (current === localGeneration) localLoading = false;
+    }
+  }
+
+  function refreshAll() {
+    error = "";
+    if (active) refreshConnect();
+    if (!soloistActive) refreshLocal();
+  }
+
   function toggle() {
     open = !open;
-    if (open) refresh();
+    if (open) refreshAll();
   }
 
   function dismiss() {
@@ -53,20 +119,36 @@
     generation++;
     loading = false;
     transferring = "";
+    switchingLocal = "";
   }
 
   async function select(device = null) {
-    if ((device && (!device.id || device.is_restricted)) || transferring) return;
+    if ((device && (!device.id || device.is_restricted)) || transferring || switchingLocal) return;
     const current = generation;
     transferring = device?.id ?? "local";
     error = "";
     try {
       await api.selectOutput(device?.id ?? null);
-      if (current === generation && device) await refresh();
+      if (current === generation && device) await refreshConnect();
     } catch (reason) {
       if (current === generation) error = String(reason);
     } finally {
       if (current === generation) transferring = "";
+    }
+  }
+
+  async function selectLocal(deviceId) {
+    const next = deviceId || "";
+    if (soloistActive || !!presentation.name || switchingLocal || transferring || next === pinnedLocal) return;
+    const current = generation;
+    switchingLocal = next || "__default__";
+    error = "";
+    try {
+      await api.setAudioOutputDevice(next || null);
+    } catch (reason) {
+      if (current === generation) error = String(reason);
+    } finally {
+      if (current === generation) switchingLocal = "";
     }
   }
 
@@ -87,6 +169,16 @@
     automobile: ["speaker", "Car"],
   };
   const kind = (type) => KINDS[String(type ?? "").toLowerCase().replace(/[^a-z]/g, "")] ?? ["speaker", ""];
+
+  const buttonTitle = $derived(
+    remote
+      ? `Playing on ${remoteName}`
+      : !soloistActive && pinnedLocal
+        ? `Audio output: ${pinnedLocal}`
+        : active
+          ? "Playing on this computer"
+          : "Audio output: System default",
+  );
 </script>
 
 {#snippet row(device, glyph, label, selected, busy, unusable, title, onclick)}
@@ -96,24 +188,24 @@
     role="menuitemradio"
     aria-checked={selected}
     aria-busy={busy}
-    disabled={unusable || !!transferring}
+    disabled={unusable || !!transferring || !!switchingLocal}
     {title}
     {onclick}
   >
     <Icon name={glyph} size={16} />
     <span class="device-name">{device}</span>
-    <span class="device-kind">{busy ? "Connecting…" : label}</span>
+    <span class="device-kind">{busy ? "Switching…" : label}</span>
     <span class="device-state">{#if selected}<Icon name="check" size={14} />{/if}</span>
   </button>
 {/snippet}
 
-{#if active || remote}
+{#if showButton}
   <button
     class="btn-round device-btn"
     class:on={!!remote}
     bind:this={button}
-    title={remote ? `Playing on ${remoteName}` : "Playing on this computer"}
-    aria-label="Spotify Connect devices"
+    title={buttonTitle}
+    aria-label={localOnly ? "Audio output" : "Devices and audio output"}
     aria-haspopup="menu"
     aria-expanded={open}
     onclick={toggle}
@@ -121,41 +213,85 @@
     <Icon name="devices" size={18} />
   </button>
   {#if open}
-    <Menu anchor={button} side="above" align="end" label="Spotify Connect devices" class="device-menu" onclose={dismiss}>
+    <Menu
+      anchor={button}
+      side="above"
+      align="end"
+      label={localOnly ? "Audio output" : "Devices and audio output"}
+      class="device-menu"
+      onclose={dismiss}
+    >
       {#snippet children()}
         <div class="device-head">
-          <span class="device-title" title="Spotify devices play the original audio: speed and song edits apply only on this computer.">Devices</span>
+          <span
+            class="device-title"
+            title={localOnly
+              ? "Choose which local audio output Spotifine uses (built-in engine)."
+              : "Spotify devices play the original audio: speed and song edits apply only on this computer."}
+          >
+            {localOnly ? "Audio output" : "Devices"}
+          </span>
           <button
             class="btn-round device-refresh"
-            class:spinning={loading}
-            title="Refresh devices"
-            aria-label="Refresh devices"
-            disabled={loading || !active}
-            onclick={refresh}
+            class:spinning={anyLoading}
+            title={localOnly ? "Refresh audio outputs" : "Refresh devices"}
+            aria-label={localOnly ? "Refresh audio outputs" : "Refresh devices"}
+            disabled={anyLoading || (!active && soloistActive)}
+            onclick={refreshAll}
           >
             <Icon name="refresh" size={15} />
           </button>
         </div>
-        {@render row(
-          "This computer", "computer", "", !remote, transferring === "local", false,
-          remote ? "Bring playback back here, paused" : "Spotifine is playing here",
-          () => select(),
-        )}
-        {#if devices.length}
-          <div class="menu-sep" role="separator"></div>
-        {/if}
-        {#each devices as device (device.id ?? device.name)}
-          {@const [glyph, label] = kind(device.type)}
+
+        {#if !localOnly}
           {@render row(
-            device.name, glyph, label, remote === device.id, transferring === device.id,
-            !active || !device.id || device.is_restricted,
-            device.is_restricted ? `${device.name} can't be controlled` : remote === device.id ? `Spotifine is playing on ${device.name}` : `Play on ${device.name}`,
-            () => select(device),
+            "This computer", "computer", "", !remote, transferring === "local", false,
+            remote ? "Bring playback back here, paused" : "Spotifine is playing here",
+            () => select(),
           )}
-        {/each}
-        {#if !devices.length && !error}
-          <p class="device-note">{loading ? "Looking for devices…" : "No other devices found"}</p>
+          {#if devices.length}
+            <div class="menu-sep" role="separator"></div>
+          {/if}
+          {#each devices as device (device.id ?? device.name)}
+            {@const [glyph, label] = kind(device.type)}
+            {@render row(
+              device.name, glyph, label, remote === device.id, transferring === device.id,
+              !active || !device.id || device.is_restricted,
+              device.is_restricted ? `${device.name} can't be controlled` : remote === device.id ? `Spotifine is playing on ${device.name}` : `Play on ${device.name}`,
+              () => select(device),
+            )}
+          {/each}
+          {#if !devices.length && !error}
+            <p class="device-note">{loading ? "Looking for devices…" : "No other devices found"}</p>
+          {/if}
         {/if}
+
+        {#if !remote && hasLocalChoice}
+          {#if !localOnly}
+            <div class="menu-sep" role="separator"></div>
+            <div class="device-subhead">This computer — Output</div>
+          {/if}
+          {#each localRows as output (output.id)}
+            {@const selected = pinnedLocal === output.id}
+            {@const busy = switchingLocal === (output.id || "__default__")}
+            {@const badge = output.disconnected ? "Disconnected" : output.is_default ? "Default" : ""}
+            {@render row(
+              output.name,
+              output.id ? "speaker" : "computer",
+              badge,
+              selected,
+              busy,
+              !!presentation.name,
+              output.disconnected
+                ? `${output.name} is currently disconnected (using system default)`
+                : output.id
+                  ? `Play through ${output.name}`
+                  : "Follow your system's default audio output",
+              () => selectLocal(output.id),
+            )}
+          {/each}
+        {/if}
+
         {#if discoveryError}
           <p class="device-error" role="alert" title={discoveryError}>Local discovery: {discoveryError}</p>
         {/if}
@@ -185,10 +321,14 @@
     display: flex; align-items: center; justify-content: space-between;
     height: 32px; padding: 0 0 0 var(--s3); margin-bottom: 2px;
   }
-  .device-title {
+  .device-title,
+  .device-subhead {
     font-family: var(--font-small); font-size: var(--t-caps); font-weight: var(--w-semi);
     letter-spacing: var(--track-caps); text-transform: uppercase; color: var(--label);
     cursor: default;
+  }
+  .device-subhead {
+    padding: var(--s1) var(--s3) var(--s1);
   }
   .device-refresh { width: 28px; height: 28px; }
   .device-refresh:disabled { opacity: 1; color: var(--fg-3); }

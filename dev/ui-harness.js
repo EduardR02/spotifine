@@ -629,6 +629,15 @@ const settings = {
   audio_cache_limit_mb: 1024, animated_canvas: true, devices_enabled: true,
   launch_at_login: false, start_minimized: false, minimize_to_tray: false, normalisation: false,
   spotify_listening_enabled: true, playback_backend: "builtin", freshness_shuffle: false,
+  audio_output_device: null, remember_device_volume: false, device_volumes: {},
+};
+const localAudioOutputs = [
+  { id: "Speakers (Realtek Audio)", name: "Speakers (Realtek Audio)", is_default: true },
+  { id: "Headphones (USB DAC)", name: "Headphones (USB DAC)", is_default: false },
+];
+const resolveLocalAudioKey = (selected) => {
+  if (selected && localAudioOutputs.some((d) => d.id === selected)) return selected;
+  return localAudioOutputs.find((d) => d.is_default)?.id ?? null;
 };
 const soloistStatus = {
   supported: true, enabled: false, installed: false, version: "",
@@ -850,6 +859,34 @@ const mock = {
       case "set_freshness_shuffle":
         settings[cmd.slice(4)] = Boolean(args.enabled);
         return clone(settings);
+      case "list_audio_output_devices":
+        return clone(localAudioOutputs);
+      case "set_audio_output_device": {
+        const next = typeof args.device === "string" && args.device.trim() ? args.device.trim() : null;
+        const outgoing = resolveLocalAudioKey(settings.audio_output_device);
+        const incoming = resolveLocalAudioKey(next);
+        settings.audio_output_device = next;
+        if (settings.remember_device_volume && settings.playback_backend === "builtin" && !playback.output_device_id && outgoing !== incoming) {
+          if (outgoing) settings.device_volumes[outgoing] = playback.volume;
+          if (incoming) {
+            if (typeof settings.device_volumes[incoming] === "number") {
+              playback.volume = settings.device_volumes[incoming];
+              emit("state", { volume: playback.volume });
+            } else {
+              settings.device_volumes[incoming] = playback.volume;
+            }
+          }
+        }
+        return clone(settings);
+      }
+      case "set_remember_device_volume": {
+        settings.remember_device_volume = Boolean(args.enabled);
+        if (settings.remember_device_volume && settings.playback_backend === "builtin" && !playback.output_device_id) {
+          const activeKey = resolveLocalAudioKey(settings.audio_output_device);
+          if (activeKey) settings.device_volumes[activeKey] = playback.volume;
+        }
+        return clone(settings);
+      }
       case "set_spotify_listening_enabled":
         settings.spotify_listening_enabled = Boolean(args.enabled); return { settings: clone(settings), apply_error: null };
       case "set_devices_enabled":
@@ -980,7 +1017,15 @@ const mock = {
       }
       case "previous": case "play_previous": setCurrent(playback.current_index - 1); playback.playing = true; emitState(); return null;
       case "seek": case "set_position": playback.position_ms = Number(args.positionMs ?? args.position_ms ?? 0); emitState(); return null;
-      case "set_volume": playback.volume = Math.max(0, Math.min(100, Number(args.percent ?? args.volume ?? 0))); emitState(); return null;
+      case "set_volume": {
+        playback.volume = Math.max(0, Math.min(100, Number(args.percent ?? args.volume ?? 0)));
+        if (settings.remember_device_volume && settings.playback_backend === "builtin" && !playback.output_device_id) {
+          const activeKey = resolveLocalAudioKey(settings.audio_output_device);
+          if (activeKey) settings.device_volumes[activeKey] = playback.volume;
+        }
+        emitState();
+        return null;
+      }
       case "set_shuffle": playback.shuffle = Boolean(args.enabled ?? args.shuffle); redrawShuffleBag(); emitState(); return null;
       case "set_repeat": playback.repeat = args.mode ?? args.repeat ?? "off"; emitState(); return null;
       case "set_playback_speed": playback[isEpisode(playback.current_uri) ? "episode_speed" : "track_speed"] = Number(args.speed ?? 1); applyKindSpeed(); emitState(); return null;

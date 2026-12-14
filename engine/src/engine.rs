@@ -42,6 +42,8 @@ pub enum EngineEvent {
     },
     Position(PositionHeartbeat),
     Volume(u8),
+    /// Emitted when an OS audio output change resolves to a new active local endpoint.
+    AudioOutputChanged(Option<String>),
 }
 
 /// Typed playback/session commands handled directly by [`Engine`].
@@ -53,6 +55,7 @@ pub enum EngineCommand {
     SetNormalisation { enabled: bool },
     SetSpotifyListeningEnabled { enabled: bool },
     SetFreshnessShuffle { enabled: bool },
+    SetOutputDevice { device: Option<String> },
     ClearAudioCache,
     PlayQueue {
         queue: Vec<TrackRef>,
@@ -1142,6 +1145,12 @@ impl Engine {
             .map_err(|_| "engine event channel closed".to_owned())
     }
 
+    pub fn emit_audio_output_changed(&self, endpoint: Option<String>) -> Result<(), String> {
+        self.events
+            .send(EngineEvent::AudioOutputChanged(endpoint))
+            .map_err(|_| "engine event channel closed".to_owned())
+    }
+
     /// Persists a pending volume once it has been quiet for [`VOLUME_PERSIST_QUIET`].
     pub fn tick_volume_persist(&mut self) {
         let Some(pending) = self.pending_volume.as_ref() else {
@@ -1578,6 +1587,43 @@ impl Engine {
         };
         self.spawn_player_rebuild(session, sender, Some(enabled));
         true
+    }
+
+    /// Updates the preferred local OS audio output (`None` = System default) and
+    /// hot-swaps the stream if audio is active. Never changes play/pause intent.
+    pub fn set_output_device(
+        &mut self,
+        device: Option<String>,
+        sender: &mpsc::UnboundedSender<AuthSignal>,
+    ) -> bool {
+        if !crate::audio::set_selected_output_device(device) {
+            return false;
+        }
+        if !self.state.ready || self.session.is_none() {
+            return false;
+        }
+        if let Some(unavailable) = self.audio_unavailable.as_mut() {
+            self.audio_probe_backoff = AUDIO_PROBE_BACKOFF_MIN;
+            unavailable.retry_at = Some(Instant::now());
+            self.tick_audio_device(sender);
+            return false;
+        }
+        if self.player.is_some() {
+            // Idle lazy sink has no open stream: next play opens the new device directly.
+            if !self.state.playing && self.drain_stop_at.is_none() {
+                let stream_closed = match crate::audio::live_output_stream_open() {
+                    Some(open) => !open,
+                    None => self.state.current_index.is_none() || self.current_needs_load,
+                };
+                if stream_closed {
+                    return false;
+                }
+            }
+            if let Some(session) = self.session.clone() {
+                self.spawn_player_rebuild(session, sender, None);
+            }
+        }
+        false
     }
 
     pub fn start_authentication(&mut self, sender: mpsc::UnboundedSender<AuthSignal>) {
@@ -2076,6 +2122,9 @@ impl Engine {
         if let EngineCommand::SetNormalisation { enabled } = command {
             return Ok(self.set_normalisation(enabled, auth_sender));
         }
+        if let EngineCommand::SetOutputDevice { device } = command {
+            return Ok(self.set_output_device(device, auth_sender));
+        }
         if let EngineCommand::RestoreQueue {
             only_if_preview,
             preview_lease_id,
@@ -2105,6 +2154,7 @@ impl Engine {
             | EngineCommand::Login
             | EngineCommand::Logout
             | EngineCommand::SetNormalisation { .. }
+            | EngineCommand::SetOutputDevice { .. }
             | EngineCommand::SetSpotifyListeningEnabled { .. }
             | EngineCommand::SetFreshnessShuffle { .. } => unreachable!(),
             EngineCommand::PlayExistingQueueRow {
@@ -10298,5 +10348,71 @@ mod tests {
         assert_eq!(restored.priority_queue, VecDeque::from([4]));
         assert_eq!(restored.priority_rows, HashSet::from([3, 4]));
         assert_eq!(restored.upcoming_indices_with_priority(), (vec![4, 1, 2], 1));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn set_output_device_preserves_play_pause_intent_and_skips_idle_rebuild() {
+        crate::audio::set_selected_output_device(None);
+
+        // 1. Playing engine switches output -> rebuilds and stays playing (never auto-pauses).
+        let device = TestAudioDevice::present();
+        let (mut playing, _) = test_engine_with_audio(PathBuf::new(), device.opener(), device.presence());
+        let probe = SinkProbe::new();
+        let (player, session) = probe_player(&probe);
+        playing.state = playback_state(240_000);
+        playing.state.playing = true;
+        playing.player = Some(player);
+        playing.session = Some(session);
+        playing.update_position(25_000);
+        note_audio(&mut playing);
+        let (auth_tx, mut auth_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (player_tx, mut player_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        playing
+            .process_command(Command::SetOutputDevice { device: Some("Headphones".into()) }, &auth_tx)
+            .await
+            .unwrap();
+        assert!(playing.state.playing, "switching output must never auto-pause");
+        assert_eq!(crate::audio::selected_output_device().as_deref(), Some("Headphones"));
+        let rebuilt = receive_auth_signal(&mut auth_rx).await;
+        assert!(playing.on_auth_signal(rebuilt, player_tx));
+        assert!(playing.state.playing && playing.state.position_ms >= 25_000);
+        assert!(playing.state.error.is_none());
+        receive_load(&mut player_rx).await;
+
+        // 2. Loaded paused engine switches output -> rebuilds lazily and stays paused (never auto-plays).
+        let paused_dev = TestAudioDevice::present();
+        let (mut paused, _) = test_engine_with_audio(PathBuf::new(), paused_dev.opener(), paused_dev.presence());
+        let p_probe = SinkProbe::new();
+        let (p_player, p_session) = probe_player(&p_probe);
+        paused.state = playback_state(240_000);
+        paused.state.playing = false;
+        paused.player = Some(p_player);
+        paused.session = Some(p_session);
+        paused.update_position(18_000);
+        let (p_auth_tx, mut p_auth_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (p_player_tx, _p_player_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        paused
+            .process_command(Command::SetOutputDevice { device: Some("Speakers".into()) }, &p_auth_tx)
+            .await
+            .unwrap();
+        assert!(!paused.state.playing, "switching output while paused must never auto-play");
+        let p_rebuilt = receive_auth_signal(&mut p_auth_rx).await;
+        assert!(paused.on_auth_signal(p_rebuilt, p_player_tx));
+        assert!(!paused.state.playing && paused.state.position_ms == 18_000 && paused.current_needs_load);
+
+        // 3. Idle lazy engine (paused + unloaded) skips rebuild altogether.
+        let (mut idle, _idle_probe, _events) = engine_with_player();
+        idle.state = playback_state(240_000);
+        idle.state.playing = false;
+        idle.current_needs_load = true;
+        let (i_auth_tx, mut i_auth_rx) = tokio::sync::mpsc::unbounded_channel();
+        idle.process_command(Command::SetOutputDevice { device: None }, &i_auth_tx)
+            .await
+            .unwrap();
+        assert!(i_auth_rx.try_recv().is_err(), "idle paused engine must not trigger a rebuild");
+        assert!(!idle.state.playing);
+        assert_eq!(crate::audio::selected_output_device(), None);
     }
 }

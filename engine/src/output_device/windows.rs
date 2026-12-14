@@ -12,22 +12,33 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::core::{PCWSTR, Result as WindowsResult, implement};
 
+use super::OutputNotification;
+
 #[implement(IMMNotificationClient)]
 struct NotificationClient {
-    sender: UnboundedSender<()>,
+    sender: UnboundedSender<OutputNotification>,
 }
 
 #[allow(non_snake_case)]
 impl IMMNotificationClient_Impl for NotificationClient {
     fn OnDeviceStateChanged(&self, _: &PCWSTR, _: u32) -> WindowsResult<()> {
+        if crate::audio::has_selected_output_device() {
+            let _ = self.sender.send(OutputNotification::DeviceTopologyChanged);
+        }
         Ok(())
     }
 
     fn OnDeviceAdded(&self, _: &PCWSTR) -> WindowsResult<()> {
+        if crate::audio::has_selected_output_device() {
+            let _ = self.sender.send(OutputNotification::DeviceTopologyChanged);
+        }
         Ok(())
     }
 
     fn OnDeviceRemoved(&self, _: &PCWSTR) -> WindowsResult<()> {
+        if crate::audio::has_selected_output_device() {
+            let _ = self.sender.send(OutputNotification::DeviceTopologyChanged);
+        }
         Ok(())
     }
 
@@ -38,7 +49,7 @@ impl IMMNotificationClient_Impl for NotificationClient {
         _: &PCWSTR,
     ) -> WindowsResult<()> {
         if flow == eRender && role == eConsole {
-            let _ = self.sender.send(());
+            let _ = self.sender.send(OutputNotification::DefaultChanged);
         }
         Ok(())
     }
@@ -53,7 +64,7 @@ pub struct Watcher {
     thread: Option<JoinHandle<()>>,
 }
 
-pub fn watch(sender: UnboundedSender<()>) -> Result<Watcher, String> {
+pub fn watch(sender: UnboundedSender<OutputNotification>) -> Result<Watcher, String> {
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let (stop_tx, stop_rx) = mpsc::sync_channel(1);
     let thread = thread::Builder::new()
@@ -77,7 +88,11 @@ pub fn watch(sender: UnboundedSender<()>) -> Result<Watcher, String> {
     }
 }
 
-fn run(sender: UnboundedSender<()>, ready: SyncSender<Result<(), String>>, stop: Receiver<()>) {
+fn run(
+    sender: UnboundedSender<OutputNotification>,
+    ready: SyncSender<Result<(), String>>,
+    stop: Receiver<()>,
+) {
     // Registration and release stay on the same dedicated MTA thread; the
     // native callback itself may arrive on any COM thread.
     if let Err(error) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) } {
@@ -132,6 +147,7 @@ mod tests {
 
     #[test]
     fn only_default_console_render_changes_wake_engine() {
+        crate::audio::set_selected_output_device(None);
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let client = NotificationClient { sender };
         let endpoint = PCWSTR::null();
@@ -146,8 +162,16 @@ mod tests {
         assert!(receiver.try_recv().is_err());
 
         client.OnDefaultDeviceChanged(eRender, eConsole, &endpoint).unwrap();
-        assert_eq!(receiver.try_recv(), Ok(()));
+        assert_eq!(receiver.try_recv(), Ok(OutputNotification::DefaultChanged));
         assert!(receiver.try_recv().is_err());
+
+        // When a pinned local device is active, topology changes wake the engine too.
+        crate::audio::set_selected_output_device(Some("Headphones".to_owned()));
+        client.OnDeviceStateChanged(&endpoint, 8).unwrap();
+        assert_eq!(receiver.try_recv(), Ok(OutputNotification::DeviceTopologyChanged));
+        client.OnDeviceRemoved(&endpoint).unwrap();
+        assert_eq!(receiver.try_recv(), Ok(OutputNotification::DeviceTopologyChanged));
+        crate::audio::set_selected_output_device(None);
 
         drop(receiver);
         client.OnDefaultDeviceChanged(eRender, eConsole, &endpoint).unwrap();

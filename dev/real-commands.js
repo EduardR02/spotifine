@@ -63,6 +63,8 @@ export const READ_COMMANDS = new Set([
   "personal_api_devices",
   // Read-only Spotify Soloist lifecycle status.
   "soloist_status",
+  // Read-only local OS audio output enumeration.
+  "list_audio_output_devices",
   // Walks the cache directories, memoised for a minute.
   "get_cache_stats",
 ]);

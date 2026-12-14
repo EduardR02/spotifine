@@ -3,8 +3,9 @@
 //! Playlist and cache files live under the platform's app-owned data directory.
 //! Covers are raw image bytes keyed by `sha1(url)`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +26,9 @@ const TRACKS_CACHE_MAX: usize = 25;
 /// Default audio cache cap. Kept in MB because that is the user-facing unit
 /// and the engine command line accepts the same value without rounding.
 pub const DEFAULT_AUDIO_CACHE_LIMIT_MB: u64 = 1024;
+
+/// Maximum number of per-device remembered Spotifine volume entries kept in settings.
+pub const MAX_DEVICE_VOLUMES: usize = 64;
 
 /// Persistent preferences that affect process startup rather than live
 /// playback state. Zero means an unlimited audio cache.
@@ -54,6 +58,12 @@ pub struct AppSettings {
     pub playback_backend: String,
     /// Prefer songs not played recently near the front of a shuffled queue.
     pub freshness_shuffle: bool,
+    /// Optional pinned local OS audio output device name (`None` = System default).
+    pub audio_output_device: Option<String>,
+    /// Opt-in: keep a separate Spotifine app volume per local audio output device.
+    pub remember_device_volume: bool,
+    /// Remembered Spotifine app volume (0..=100) per local audio output device key.
+    pub device_volumes: BTreeMap<String, u8>,
 }
 
 impl Default for AppSettings {
@@ -70,8 +80,117 @@ impl Default for AppSettings {
             devices_enabled: true,
             playback_backend: "builtin".to_owned(),
             freshness_shuffle: false,
+            audio_output_device: None,
+            remember_device_volume: false,
+            device_volumes: BTreeMap::new(),
         }
     }
+}
+
+pub fn normalize_output_device(device: Option<String>) -> Option<String> {
+    device.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn bound_device_volumes(volumes: &mut BTreeMap<String, u8>, preserve: &[&str]) {
+    while volumes.len() > MAX_DEVICE_VOLUMES {
+        let victim = volumes
+            .keys()
+            .find(|key| !preserve.iter().any(|keep| keep == &key.as_str()))
+            .cloned()
+            .or_else(|| volumes.keys().next().cloned());
+        let Some(victim) = victim else { break; };
+        volumes.remove(&victim);
+    }
+}
+
+fn sanitize_device_volumes(volumes: &mut BTreeMap<String, u8>) {
+    let mut cleaned = BTreeMap::new();
+    for (key, value) in std::mem::take(volumes) {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            cleaned.insert(trimmed.to_owned(), value.min(100));
+        }
+    }
+    bound_device_volumes(&mut cleaned, &[]);
+    *volumes = cleaned;
+}
+
+/// Records `percent` for `endpoint` when `remember` is enabled.
+/// Returns `true` when `volumes` changed.
+pub fn record_device_volume(
+    remember: bool,
+    volumes: &mut BTreeMap<String, u8>,
+    endpoint: Option<&str>,
+    percent: u8,
+) -> bool {
+    if !remember {
+        return false;
+    }
+    let Some(key) = endpoint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let clamped = percent.min(100);
+    if volumes.get(key) == Some(&clamped) {
+        return false;
+    }
+    volumes.insert(key.to_owned(), clamped);
+    bound_device_volumes(volumes, &[key]);
+    true
+}
+
+/// Handles a local output endpoint switch when `remember` is enabled:
+/// 1. Saves `current_volume` for `outgoing` (if known).
+/// 2. Restores the remembered volume for `incoming` (if present), or records
+///    `current_volume` for an unseen `incoming` endpoint without changing volume.
+///
+/// Returns `(volumes_changed, target_volume_to_apply)`.
+pub fn apply_device_volume_switch(
+    remember: bool,
+    volumes: &mut BTreeMap<String, u8>,
+    outgoing: Option<&str>,
+    incoming: Option<&str>,
+    current_volume: u8,
+) -> (bool, Option<u8>) {
+    if !remember {
+        return (false, None);
+    }
+    let outgoing = outgoing.map(str::trim).filter(|s| !s.is_empty());
+    let incoming = incoming.map(str::trim).filter(|s| !s.is_empty());
+    if outgoing == incoming {
+        return (false, None);
+    }
+    let current = current_volume.min(100);
+    let mut changed = false;
+    if let Some(out_key) = outgoing {
+        if volumes.get(out_key) != Some(&current) {
+            volumes.insert(out_key.to_owned(), current);
+            changed = true;
+        }
+    }
+    let target = if let Some(in_key) = incoming {
+        if let Some(&saved) = volumes.get(in_key) {
+            let saved = saved.min(100);
+            (saved != current).then_some(saved)
+        } else {
+            volumes.insert(in_key.to_owned(), current);
+            changed = true;
+            None
+        }
+    } else {
+        None
+    };
+    let mut preserve: Vec<&str> = Vec::with_capacity(2);
+    if let Some(out_key) = outgoing {
+        preserve.push(out_key);
+    }
+    if let Some(in_key) = incoming {
+        preserve.push(in_key);
+    }
+    bound_device_volumes(volumes, &preserve);
+    (changed, target)
 }
 
 /// Version 4 remembers the speed apart for songs and podcast episodes.
@@ -329,6 +448,12 @@ pub struct AppState {
     /// Restoring the window projects that heartbeat to now and sends it once.
     #[serde(skip)]
     pub(crate) withheld_heartbeat_at: Option<Instant>,
+    /// Most recently resolved local OS audio output endpoint key for per-device volume memory.
+    #[serde(skip)]
+    pub(crate) active_audio_endpoint: Option<String>,
+    /// Coalesces live volume slider updates into a single debounced `settings.json` write.
+    #[serde(skip)]
+    pub(crate) device_volume_flush_scheduled: bool,
 }
 
 /// Minimum interval between full Liked Songs walks for one account.
@@ -366,6 +491,8 @@ impl AppState {
             liked_walked_at: None,
             window_minimized: false,
             withheld_heartbeat_at: None,
+            active_audio_endpoint: None,
+            device_volume_flush_scheduled: false,
         }
     }
 
@@ -717,6 +844,8 @@ fn settings_path() -> PathBuf {
     data_dir().join("settings.json")
 }
 
+static SETTINGS_DIRTY: AtomicBool = AtomicBool::new(false);
+
 static SETTINGS: LazyLock<Mutex<AppSettings>> = LazyLock::new(|| {
     let mut settings: AppSettings = std::fs::read(settings_path())
         .ok()
@@ -725,6 +854,8 @@ static SETTINGS: LazyLock<Mutex<AppSettings>> = LazyLock::new(|| {
     if !matches!(settings.audio_cache_limit_mb, 0 | 1024 | 2048 | 4096 | 8192) {
         settings.audio_cache_limit_mb = DEFAULT_AUDIO_CACHE_LIMIT_MB;
     }
+    settings.audio_output_device = normalize_output_device(settings.audio_output_device);
+    sanitize_device_volumes(&mut settings.device_volumes);
     Mutex::new(settings)
 });
 
@@ -781,19 +912,50 @@ pub(crate) fn load_account_library_from_disk(data_dir: &Path, account: &str) -> 
     loaded
 }
 
-pub fn update_app_settings(change: impl FnOnce(&mut AppSettings)) -> Result<AppSettings, String> {
-    let mut guard = SETTINGS.lock();
-    let mut next = guard.clone();
-    change(&mut next);
-    if next == *guard { return Ok(effective(next)); }
+fn write_settings_file(settings: &AppSettings) -> Result<(), String> {
     let path = settings_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("could not create settings directory: {error}"))?;
     }
-    write_json_atomic(path, &next, true)?;
+    write_json_atomic(path, settings, true)
+}
+
+pub fn update_app_settings(change: impl FnOnce(&mut AppSettings)) -> Result<AppSettings, String> {
+    let mut guard = SETTINGS.lock();
+    let mut next = guard.clone();
+    change(&mut next);
+    let dirty = SETTINGS_DIRTY.load(Ordering::Acquire);
+    if next == *guard && !dirty { return Ok(effective(next)); }
+    write_settings_file(&next)?;
+    SETTINGS_DIRTY.store(false, Ordering::Release);
     *guard = next.clone();
     Ok(effective(next))
+}
+
+/// Updates settings in memory and marks them dirty for a coalesced background flush
+/// (used for live volume slider ticks so dragging never spams `fsync`).
+pub fn update_app_settings_deferred(change: impl FnOnce(&mut AppSettings) -> bool) -> bool {
+    let mut guard = SETTINGS.lock();
+    if change(&mut guard) {
+        SETTINGS_DIRTY.store(true, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+/// Persists any deferred in-memory settings changes once cleanly.
+pub fn flush_app_settings() -> Result<(), String> {
+    if !SETTINGS_DIRTY.swap(false, Ordering::AcqRel) {
+        return Ok(());
+    }
+    let snapshot = SETTINGS.lock().clone();
+    if let Err(error) = write_settings_file(&snapshot) {
+        SETTINGS_DIRTY.store(true, Ordering::Release);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Offloads settings persistence (`std::fs` + `sync_all`) onto the blocking pool.
@@ -2943,5 +3105,87 @@ mod tests {
         let json = serde_json::to_string(&enabled).unwrap();
         let decoded: AppSettings = serde_json::from_str(&json).unwrap();
         assert!(decoded.freshness_shuffle);
+    }
+
+    #[test]
+    fn audio_output_and_device_volume_settings_default_and_round_trip() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.audio_output_device, None);
+        assert!(!defaults.remember_device_volume);
+        assert!(defaults.device_volumes.is_empty());
+
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.audio_output_device, None);
+        assert!(!legacy.remember_device_volume);
+        assert!(legacy.device_volumes.is_empty());
+
+        let mut custom = AppSettings {
+            audio_output_device: Some("Headphones (USB)".to_owned()),
+            remember_device_volume: true,
+            ..AppSettings::default()
+        };
+        custom.device_volumes.insert("Headphones (USB)".to_owned(), 42);
+        custom.device_volumes.insert("Speakers".to_owned(), 80);
+
+        let json = serde_json::to_string(&custom).unwrap();
+        let decoded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.audio_output_device.as_deref(), Some("Headphones (USB)"));
+        assert!(decoded.remember_device_volume);
+        assert_eq!(decoded.device_volumes.get("Headphones (USB)"), Some(&42));
+        assert_eq!(decoded.device_volumes.get("Speakers"), Some(&80));
+    }
+
+    #[test]
+    fn device_volume_memory_saves_outgoing_restores_incoming_and_respects_opt_in() {
+        let mut volumes = BTreeMap::new();
+
+        // Opt-in disabled: switches and manual volume writes are completely ignored.
+        assert_eq!(
+            apply_device_volume_switch(false, &mut volumes, Some("Speakers"), Some("Headphones"), 60),
+            (false, None)
+        );
+        assert!(!record_device_volume(false, &mut volumes, Some("Speakers"), 60));
+        assert!(volumes.is_empty());
+
+        // Enabled: switch Speakers (65%) -> unseen Headphones keeps 65% and records both.
+        assert_eq!(
+            apply_device_volume_switch(true, &mut volumes, Some("Speakers"), Some("Headphones"), 65),
+            (true, None)
+        );
+        assert_eq!(volumes.get("Speakers"), Some(&65));
+        assert_eq!(volumes.get("Headphones"), Some(&65));
+
+        // User lowers Headphones volume to 30%.
+        assert!(record_device_volume(true, &mut volumes, Some("Headphones"), 30));
+        assert!(!record_device_volume(true, &mut volumes, Some("Headphones"), 30));
+        assert_eq!(volumes.get("Headphones"), Some(&30));
+
+        // Switch Headphones (30%) -> Speakers restores Speakers' saved 65%.
+        assert_eq!(
+            apply_device_volume_switch(true, &mut volumes, Some("Headphones"), Some("Speakers"), 30),
+            (false, Some(65))
+        );
+
+        // Switch Speakers (72%, changed by user) -> Headphones saves 72% and restores 30%.
+        assert_eq!(
+            apply_device_volume_switch(true, &mut volumes, Some("Speakers"), Some("Headphones"), 72),
+            (true, Some(30))
+        );
+        assert_eq!(volumes.get("Speakers"), Some(&72));
+
+        // Same-endpoint notification is a no-op.
+        assert_eq!(
+            apply_device_volume_switch(true, &mut volumes, Some("Headphones"), Some("Headphones"), 30),
+            (false, None)
+        );
+
+        // Bounds to MAX_DEVICE_VOLUMES while preserving active endpoints.
+        for i in 0..(MAX_DEVICE_VOLUMES + 10) {
+            record_device_volume(true, &mut volumes, Some(&format!("Device {i:03}")), 50);
+        }
+        assert_eq!(volumes.len(), MAX_DEVICE_VOLUMES);
+        assert!(record_device_volume(true, &mut volumes, Some("Active DAC"), 150));
+        assert_eq!(volumes.get("Active DAC"), Some(&100));
+        assert_eq!(volumes.len(), MAX_DEVICE_VOLUMES);
     }
 }
