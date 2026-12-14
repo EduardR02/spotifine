@@ -292,7 +292,7 @@
   <header class="page-head history-head">
     <h1 class="page-title">Listening history</h1>
     <p class="sub">
-      Built-in playback on this computer · Kept locally
+      Playback on this computer · Kept locally
       {#if !showSummary && !error}
         <span class="hi-sub-count" aria-live="polite">
           · {#if !loaded}Loading…{:else if filtering}{countFormatter.format(total)} of {countFormatter.format(recorded)} {recorded === 1 ? "play" : "plays"}{:else}{countFormatter.format(recorded)} {recorded === 1 ? "play" : "plays"}{/if}

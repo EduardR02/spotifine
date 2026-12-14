@@ -294,6 +294,7 @@ pub struct PlaybackState {
     pub queue_revision: u64,
     pub order_revision: u64,
     pub upcoming: Arc<[usize]>,
+    pub priority_count: usize,
     #[serde(skip)]
     pub queue_navigation: Option<Arc<crate::QueueNavigation>>,
     pub preload_uri: String,
@@ -332,6 +333,7 @@ impl Default for PlaybackState {
             queue_revision: 0,
             order_revision: 0,
             upcoming: Arc::default(),
+            priority_count: 0,
             queue_navigation: None,
             preload_uri: String::new(),
             cached_ids: None,
@@ -369,7 +371,7 @@ impl Serialize for PlaybackEvent<'_> {
             ready, auth_state, auth_url, playing, buffering, output_device_id,
             output_device_name, preview, username, position_ms, duration_ms, volume,
             shuffle, repeat, playback_speed, audible_playback_speed, current_index,
-            current_uri, context, queue_revision, order_revision, preload_uri, error
+            current_uri, context, queue_revision, order_revision, priority_count, preload_uri, error
         );
         if self.include_queue {
             map.serialize_entry("queue", &state.queue)?;
@@ -851,6 +853,7 @@ pub struct PlaylistMembership {
 pub struct QueueMetadata {
     pub excluded_track_ids: Vec<String>,
     pub upcoming: Vec<usize>,
+    pub priority_count: usize,
     /// An exhausted shuffled repeat-all queue can replay its sole eligible row.
     pub repeat_current_on_eof: bool,
 }

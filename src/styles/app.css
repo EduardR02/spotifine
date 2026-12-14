@@ -1075,7 +1075,7 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
   transition: background-color var(--d1) var(--ease);
 }
 .tl-row.unavailable { cursor: default; }
-.tl-row.unavailable > :not(.c-more):not(.q-actions) { opacity: 0.42; }
+.tl-row.unavailable > :not(.c-more):not(.c-more-pair):not(.q-actions) { opacity: 0.42; }
 .tl-row.unavailable:hover { background: transparent; }
 .tl-row.unavailable .go:disabled { color: var(--fg-3); cursor: not-allowed; }
 :is(.tl-row, .ep-row).current {
@@ -1135,15 +1135,17 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
 .c-plays { font-family: var(--font-number); font-size: var(--t-12); font-weight: var(--w-med); color: var(--fg-1); text-align: right; }
 
 .c-more { display: grid; place-items: center; }
-.q-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
-.c-more button, .q-actions button {
+.c-more-pair, .q-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
+.c-more button, .c-more-pair button, .q-actions button {
   display: grid; place-items: center; width: 28px; height: 28px; flex: none;
   border-radius: var(--rf); color: var(--fg-2); opacity: 0;
   transition: color var(--d1) var(--ease), opacity var(--d1) var(--ease), background-color var(--d1) var(--ease);
 }
 .tl-row:hover .c-more button, :root[data-kbd-nav] .c-more button:focus-visible,
+.tl-row:hover .c-more-pair button, :root[data-kbd-nav] .c-more-pair button:focus-visible,
 .tl-row:hover .q-actions button, :root[data-kbd-nav] .q-actions button:focus-visible { opacity: 1; }
-.c-more button:hover { color: var(--fg); }
+.c-more button:hover, .c-more-pair button:hover { color: var(--fg); background: var(--hover-2); }
+.c-more-pair button.danger:hover:not(:disabled) { color: var(--danger); }
 .tl-row:hover .q-actions button:disabled { opacity: 0.28; }
 .q-actions button:hover:not(:disabled) { color: var(--fg); background: var(--hover-2); }
 .q-actions button.danger:hover:not(:disabled) { color: var(--danger); }
@@ -1365,6 +1367,13 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
 .menu-item :is(.mark, .chev) { margin-left: auto; flex: none; display: grid; place-items: center; color: var(--fg-3); }
 .menu-item.danger:hover:not(:disabled), :root[data-kbd-nav] .menu-item.danger:focus-visible { background: var(--danger-wash); color: var(--love); }
 .menu-sep { height: 1px; margin: var(--s1) var(--s3); background: rgba(255, 255, 255, 0.08); }
+.menu-split { display: flex; align-items: center; gap: 2px; width: 100%; }
+.menu-split-primary { flex: 1; width: auto; min-width: 0; }
+.menu-split-sep { flex: none; width: 1px; height: 16px; background: rgba(255, 255, 255, 0.10); }
+.menu-split-secondary {
+  flex: none; width: auto; gap: 5px; padding: 0 var(--s2) 0 9px;
+  font-size: var(--t-12); color: var(--fg-2);
+}
 .menu.submenu { width: 220px; min-width: 0; max-width: none; }
 .menu-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
@@ -1736,7 +1745,8 @@ html.dragging-track * { cursor: inherit; }
 html.dragging-track .tl-row:hover:not(.current) { background: transparent; }
 html.dragging-track .tl-row:hover .n { display: inline; }
 html.dragging-track .tl-row:hover .go { display: none; }
-html.dragging-track .tl-row:hover .c-more button { opacity: 0; }
+html.dragging-track .tl-row:hover .c-more button,
+html.dragging-track .tl-row:hover .c-more-pair button { opacity: 0; }
 
 .tl.reordering .tl-row {
   transition: background-color var(--d1) var(--ease), transform var(--d2) var(--ease), opacity var(--d1) var(--ease);
@@ -1753,6 +1763,12 @@ html.dragging-track .tl-row:hover .c-more button { opacity: 0; }
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--rose-ink) 45%, transparent);
 }
 .lib-list.droppable .lib-row[data-pid]:not(.no-drop):hover .lib-name { color: var(--rose-ink); }
+.nav-item.droppable-queue:hover {
+  background: var(--raise-2);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 48%, transparent);
+}
+.nav-item.droppable-queue:hover .nav-count { color: var(--accent); }
 .lib-drop-hint { font-family: var(--font-number); font-size: var(--t-13); font-weight: var(--w-semi); color: var(--rose-ink); }
 .lib-row.no-drop { opacity: 0.45; cursor: not-allowed; }
 .lib-row.no-drop:hover { background: transparent; box-shadow: none; }

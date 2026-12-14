@@ -132,6 +132,7 @@ export const appSettings = $state({
   devices_enabled: true,
   spotify_listening_enabled: true,
   playback_backend: "builtin",
+  freshness_shuffle: false,
 });
 export const settingsState = $state({ loaded: false });
 
@@ -217,6 +218,7 @@ class PlaybackState {
   queue_revision = $state(0);
   order_revision = $state(0);
   upcoming = $state.raw([]);
+  priority_count = $state(0);
   preload_uri = $state("");
   error = $state(null);
 }
@@ -226,7 +228,7 @@ const PLAYBACK_FIELDS = new Set([
   "ready", "auth_state", "auth_url", "playing", "buffering", "output_device_id",
   "output_device_name", "username", "position_ms", "duration_ms", "volume", "shuffle",
   "repeat", "playback_speed", "audible_playback_speed", "current_index", "current_uri",
-  "context", "queue_revision", "order_revision", "preload_uri", "error",
+  "context", "queue_revision", "order_revision", "priority_count", "preload_uri", "error",
 ]);
 
 export function isPlayingSource(context) {
@@ -396,7 +398,7 @@ async function backfillLazyQueue(force = false) {
       const tracks = catalogueTracks(page?.releases);
       if (tracks.length) {
         const context = contextForQueueSource(source);
-        await invoke("add_queue_batch", { tracks: contextTracks(tracks, context), context });
+        await invoke("add_queue_batch", { tracks: contextTracks(tracks, context), context, background: true });
       }
       if (source !== lazyQueue.source) return;
       lazyQueue.retryAfter = 0;
@@ -1970,8 +1972,31 @@ export const api = {
     const source = String(context ?? "").trim();
     return invoke("add_queue_batch", { tracks: contextTracks(tracks, source), context: source });
   },
+  playNext: (track, context = "") => {
+    queueEditGeneration++;
+    const source = String(context ?? "").trim();
+    return invoke("play_next", { track: contextTrack(track, source), context: source });
+  },
+  playNextBatch: (tracks, context = "") => {
+    queueEditGeneration++;
+    const source = String(context ?? "").trim();
+    return invoke("play_next_batch", { tracks: contextTracks(tracks, source), context: source });
+  },
   removeQueue: (index) => { queueEditGeneration++; return invoke("remove_queue", { index }); },
+  removeQueueBatch: (indices) => { queueEditGeneration++; return invoke("remove_queue_batch", { indices }); },
   moveQueue: (from, to) => { queueEditGeneration++; return invoke("move_queue", { from, to }); },
+  moveUpcoming: (from, to, targetPriority = null) => {
+    queueEditGeneration++;
+    return invoke("move_upcoming", {
+      from,
+      to,
+      ...(targetPriority === null ? {} : { targetPriority }),
+    });
+  },
+  clearUpcoming: (priorityOnly = false) => {
+    queueEditGeneration++;
+    return invoke("clear_upcoming", { priorityOnly: !!priorityOnly });
+  },
   getHistory: (offset = 0, limit = 100, query = "", sort = "recent") =>
     dataRead("get_history", { offset, limit, query, sort }),
   clearHistory: () => invoke("clear_history"),
@@ -2022,6 +2047,7 @@ export const api = {
   clearCache: (kind) => invoke("clear_cache", { kind }),
   setAudioCacheLimit: (mb) => mutateAppSettings("audio_cache_limit_mb", "set_audio_cache_limit", { mb }),
   setNormalisation: (enabled) => mutateAppSettings("normalisation", "set_normalisation", { enabled: !!enabled }),
+  setFreshnessShuffle: (enabled) => mutateAppSettings("freshness_shuffle", "set_freshness_shuffle", { enabled: !!enabled }),
   setSpotifyListeningEnabled: async (enabled) => {
     const result = await mutateAppSettings("spotify_listening_enabled", "set_spotify_listening_enabled", { enabled: !!enabled });
     if (result.apply_error) throw new Error(result.apply_error);

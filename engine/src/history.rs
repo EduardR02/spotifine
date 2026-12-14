@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,17 @@ const COMPACT_SLACK: usize = 1_000;
 /// Minimum heard time before a play qualifies (capped at half the track for <10s tracks;
 /// completing a track always qualifies).
 const QUALIFYING_MS: u64 = 5_000;
+/// Lookback window for freshness-aware shuffle recency penalties (30 days).
+pub(crate) const FRESHNESS_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+
+/// Local listening lifecycle events forwarded from an external local playback
+/// backend (Spotify Soloist) into the shared [`ListeningHistory`] archive.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExternalHistoryEvent {
+    StartOrResume(TrackRef),
+    Pause,
+    Finalize { completed: bool },
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -454,6 +465,55 @@ impl ListeningHistory {
             }
         }
         self.persist();
+    }
+
+    /// Test seam: record a finalized play at a specific timestamp without disk I/O.
+    #[cfg(test)]
+    pub(crate) fn insert_played_at(&mut self, track: &TrackRef, started_at: i64) {
+        let mut core = lock_core(&self.core);
+        core.finalized.push_back(ArchivedRow::new(HistoryItem {
+            row: HistoryRow {
+                track_id: track.id.clone(),
+                started_at,
+                ms_played: u64::from(track.duration_ms),
+                completed: true,
+                context: compact_context(&track.context),
+            },
+            track: sanitize_track(track),
+        }));
+        core.invalidate();
+    }
+
+    /// Returns the most recent `started_at` (ms since epoch) for each track played
+    /// within the last 30 days relative to `now_ms`, reading solely from the in-memory
+    /// archive (no disk I/O).
+    pub(crate) fn recent_play_timestamps(&self, now_ms: i64) -> HashMap<String, i64> {
+        let cutoff = now_ms.saturating_sub(FRESHNESS_WINDOW_MS);
+        let core = lock_core(&self.core);
+        if matches!(core.load_state, LoadState::Failed(_)) {
+            return HashMap::new();
+        }
+        let mut recent: HashMap<String, i64> = HashMap::new();
+        if let Some(active) = core.active.as_ref() {
+            let row = &active.row.item.row;
+            if !row.track_id.is_empty() && row.started_at >= cutoff {
+                recent.insert(row.track_id.clone(), row.started_at);
+            }
+        }
+        for entry in core.finalized.iter().rev() {
+            let row = &entry.item.row;
+            if row.started_at < cutoff {
+                continue;
+            }
+            if row.track_id.is_empty() {
+                continue;
+            }
+            recent
+                .entry(row.track_id.clone())
+                .and_modify(|ts| *ts = (*ts).max(row.started_at))
+                .or_insert(row.started_at);
+        }
+        recent
     }
 
     pub fn reader(&self) -> HistoryReader {
@@ -1075,7 +1135,7 @@ fn compact_context(context: &str) -> String {
     context.chars().take(128).collect()
 }
 
-fn now_millis() -> i64 {
+pub(crate) fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
@@ -1502,5 +1562,26 @@ mod tests {
                 .map(|a| a.row.item.row.track_id.clone()),
             Some("third".to_owned())
         );
+    }
+
+    #[test]
+    fn recent_play_timestamps_returns_latest_within_30_days_from_memory() {
+        let dir = TempDir::new();
+        let mut history = open_history(dir.path());
+        let now = 10_000_000_000_i64;
+        let hour = 3_600_000_i64;
+        let day = 24 * hour;
+
+        history.insert_played_at(&track("too-old"), now - 31 * day);
+        history.insert_played_at(&track("repeated"), now - 10 * day);
+        history.insert_played_at(&track("repeated"), now - 2 * hour);
+        history.insert_played_at(&track("borderline"), now - 30 * day);
+        history.start(&track("active-now"));
+
+        let recent = history.recent_play_timestamps(now);
+        assert!(!recent.contains_key("too-old"), "older than 30 days is excluded");
+        assert_eq!(recent.get("repeated"), Some(&(now - 2 * hour)), "latest timestamp wins");
+        assert_eq!(recent.get("borderline"), Some(&(now - 30 * day)), "exact 30-day boundary included");
+        assert!(recent.contains_key("active-now"), "in-progress play is included");
     }
 }

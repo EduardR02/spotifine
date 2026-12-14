@@ -52,6 +52,8 @@ pub struct AppSettings {
     /// Local playback backend: `"builtin"` (in-process librespot) or `"soloist"`
     /// (official Spotify Soloist daemon with lossless playback).
     pub playback_backend: String,
+    /// Prefer songs not played recently near the front of a shuffled queue.
+    pub freshness_shuffle: bool,
 }
 
 impl Default for AppSettings {
@@ -67,6 +69,7 @@ impl Default for AppSettings {
             personal_client_id: String::new(),
             devices_enabled: true,
             playback_backend: "builtin".to_owned(),
+            freshness_shuffle: false,
         }
     }
 }
@@ -2929,5 +2932,16 @@ mod tests {
         assert_eq!(loaded.excluded_track_ids, vec!["t"]);
         assert_eq!(loaded.tracks[0].id, "t");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn freshness_shuffle_defaults_false_and_round_trips() {
+        assert!(!AppSettings::default().freshness_shuffle);
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.freshness_shuffle);
+        let enabled = AppSettings { freshness_shuffle: true, ..AppSettings::default() };
+        let json = serde_json::to_string(&enabled).unwrap();
+        let decoded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(decoded.freshness_shuffle);
     }
 }

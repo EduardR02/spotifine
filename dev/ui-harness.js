@@ -307,6 +307,7 @@ const playback = {
 
 let queueRevision = 1, orderRevision = 1, emittedQueueRevision = 0, emittedOrderRevision = 0;
 let queueIdentity = "", heldOrder = [], playlistInstall = null, shuffleBag = [];
+let priorityQueue = [], priorityRows = new Set(), contextAnchor = null;
 let activePlaylistRun = "", activePlaylistRanks = [], detourContext = "", shuffleSerial = 0;
 const savedPlaylistRuns = new Map();
 const runKey = (context) => `${playback.username}\0${context}`;
@@ -345,6 +346,9 @@ function installQueue(rows, index, startPaused = false, forceShuffle = false) {
   }
   playlistInstall = null;
   detourContext = "";
+  priorityQueue = [];
+  priorityRows = new Set();
+  contextAnchor = null;
   playback.queue = rows;
   queueIdentity = null;
   setCurrent(index);
@@ -421,7 +425,7 @@ function redrawShuffleBag() {
   shuffleBag = [];
   if (!playback.shuffle) return;
   for (let i = 0; i < playback.queue.length; i++) {
-    if (i !== playback.current_index && queueRowEligible(i)) shuffleBag.push(i);
+    if (i !== playback.current_index && !priorityRows.has(i) && queueRowEligible(i)) shuffleBag.push(i);
   }
   for (let i = shuffleBag.length - 1; i > 0; i--) {
     const j = (i * 7 + 3 + shuffleSerial) % (i + 1);
@@ -430,18 +434,81 @@ function redrawShuffleBag() {
 }
 
 function spliceIntoShuffleBag(index) {
-  if (!playback.shuffle || index === playback.current_index || !queueRowEligible(index) || shuffleBag.includes(index)) return;
+  if (!playback.shuffle || index === playback.current_index || priorityRows.has(index) || !queueRowEligible(index) || shuffleBag.includes(index)) return;
   shuffleBag.splice(Math.floor(shuffleBag.length / 2), 0, index);
 }
 
-function upcomingIndices() {
+function upcomingWithPriority() {
   const cur = playback.current_index;
-  if (!(cur >= 0)) return playback.queue.map((_, i) => i).filter(queueRowEligible);
-  if (playback.shuffle) return shuffleBag.filter(queueRowEligible).reverse();
-  const out = [];
-  for (let i = cur + 1; i < playback.queue.length; i++) if (queueRowEligible(i)) out.push(i);
-  if (playback.repeat === "context") for (let i = 0; i <= cur; i++) if (queueRowEligible(i)) out.push(i);
-  return out;
+  const prio = priorityQueue.filter((i) => i !== cur && queueRowEligible(i));
+  const out = [...prio];
+  if (!(cur >= 0)) {
+    for (let i = 0; i < playback.queue.length; i++) if (!priorityRows.has(i) && queueRowEligible(i)) out.push(i);
+    return { upcoming: out, priorityCount: prio.length };
+  }
+  if (playback.shuffle) {
+    for (let k = shuffleBag.length - 1; k >= 0; k--) {
+      const i = shuffleBag[k];
+      if (!priorityRows.has(i) && queueRowEligible(i)) out.push(i);
+    }
+    return { upcoming: out, priorityCount: prio.length };
+  }
+  const start = Math.min(contextAnchor ?? (cur + 1), playback.queue.length);
+  for (let i = start; i < playback.queue.length; i++) if (!priorityRows.has(i) && queueRowEligible(i)) out.push(i);
+  if (playback.repeat === "context") for (let i = 0; i < start; i++) if (!priorityRows.has(i) && queueRowEligible(i)) out.push(i);
+  return { upcoming: out, priorityCount: prio.length };
+}
+
+function upcomingIndices() {
+  return upcomingWithPriority().upcoming;
+}
+
+function remapAfterRemove(removedIndices) {
+  const removed = new Set(removedIndices.filter((i) => i >= 0 && i < playback.queue.length));
+  if (!removed.size) return;
+  const sorted = [...removed].sort((a, b) => a - b);
+  const remap = (i) => {
+    if (removed.has(i)) return -1;
+    let shift = 0;
+    for (const r of sorted) if (r < i) shift++;
+    return i - shift;
+  };
+  playback.queue = playback.queue.filter((_, i) => !removed.has(i));
+  if (activePlaylistRun) activePlaylistRanks = activePlaylistRanks.filter((_, i) => !removed.has(i));
+  priorityQueue = priorityQueue.map(remap).filter((i) => i >= 0);
+  priorityRows = new Set([...priorityRows].map(remap).filter((i) => i >= 0));
+  shuffleBag = shuffleBag.map(remap).filter((i) => i >= 0);
+  if (contextAnchor != null) {
+    let shift = 0;
+    for (const r of sorted) if (r < contextAnchor) shift++;
+    contextAnchor = Math.max(0, Math.min(playback.queue.length, contextAnchor - shift));
+  }
+  if (removed.has(playback.current_index)) {
+    setCurrent(Math.min(playback.current_index, Math.max(0, playback.queue.length - 1)), false);
+  } else if (playback.current_index >= 0) {
+    playback.current_index = remap(playback.current_index);
+  }
+}
+
+function remapIndexMove(i, from, to) {
+  if (i === from) return to;
+  if (from < i && to >= i) return i - 1;
+  if (from > i && to <= i) return i + 1;
+  return i;
+}
+
+function moveQueueRow(from, to) {
+  if (!playback.queue[from] || to < 0 || to >= playback.queue.length || from === to) return;
+  playback.queue.splice(to, 0, playback.queue.splice(from, 1)[0]);
+  if (activePlaylistRun) activePlaylistRanks.splice(to, 0, activePlaylistRanks.splice(from, 1)[0]);
+  if (playback.current_index >= 0) playback.current_index = remapIndexMove(playback.current_index, from, to);
+  priorityQueue = priorityQueue.map((i) => remapIndexMove(i, from, to));
+  priorityRows = new Set([...priorityRows].map((i) => remapIndexMove(i, from, to)));
+  shuffleBag = shuffleBag.map((i) => remapIndexMove(i, from, to));
+  if (contextAnchor != null) {
+    if (from < contextAnchor && to >= contextAnchor) contextAnchor -= 1;
+    else if (from >= contextAnchor && to < contextAnchor) contextAnchor += 1;
+  }
 }
 
 function setCurrent(index, resetPosition = true) {
@@ -464,14 +531,14 @@ function snapshot(rowsRetained = false) {
     const identity = JSON.stringify(playback.queue);
     if (identity !== queueIdentity) { queueIdentity = identity; queueRevision += 1; }
   }
-  const upcoming = upcomingIndices();
+  const { upcoming, priorityCount } = upcomingWithPriority();
   if (upcoming.length !== heldOrder.length || upcoming.some((row, i) => row !== heldOrder[i])) {
     heldOrder = upcoming; orderRevision += 1;
   }
   return {
     ...clone(rowsRetained ? { ...playback, queue: undefined } : playback),
     context: playback.queue[playback.current_index]?.context ?? "",
-    queue_revision: queueRevision, order_revision: orderRevision, upcoming,
+    queue_revision: queueRevision, order_revision: orderRevision, upcoming, priority_count: priorityCount,
   };
 }
 
@@ -561,7 +628,7 @@ function trackCreditsPayload(id) {
 const settings = {
   audio_cache_limit_mb: 1024, animated_canvas: true, devices_enabled: true,
   launch_at_login: false, start_minimized: false, minimize_to_tray: false, normalisation: false,
-  spotify_listening_enabled: true, playback_backend: "builtin",
+  spotify_listening_enabled: true, playback_backend: "builtin", freshness_shuffle: false,
 };
 const soloistStatus = {
   supported: true, enabled: false, installed: false, version: "",
@@ -780,6 +847,7 @@ const mock = {
       case "set_start_minimized":
       case "set_minimize_to_tray":
       case "set_normalisation":
+      case "set_freshness_shuffle":
         settings[cmd.slice(4)] = Boolean(args.enabled);
         return clone(settings);
       case "set_spotify_listening_enabled":
@@ -877,18 +945,32 @@ const mock = {
       }
       case "play": playback.playing = true; playback.preview = false; emitState(); return null;
       case "pause": playback.playing = false; emitState(); return null;
-      case "next": case "play_next": {
-        if (activePlaylistRun || detourContext) {
-          const at = upcomingIndices()[0];
-          if (at !== undefined) jumpPlaylistRow(at);
-          else {
-            if (activePlaylistRun) {
-              savedPlaylistRuns.delete(runKey(activePlaylistRun));
-              activePlaylistRun = "";
+      case "next": {
+        const at = upcomingIndices()[0];
+        if (at !== undefined) {
+          const wasPrio = priorityQueue.includes(at);
+          if (wasPrio) {
+            if (contextAnchor == null && !priorityRows.has(playback.current_index)) {
+              contextAnchor = playback.current_index + 1;
             }
-            playback.playing = false;
+            priorityQueue = priorityQueue.filter((i) => i !== at);
+          } else {
+            contextAnchor = null;
+          }
+          if (activePlaylistRun || detourContext) jumpPlaylistRow(at);
+          else {
+            shuffleBag = shuffleBag.filter((i) => i !== at);
+            setCurrent(at);
+            playback.playing = true;
             emitState();
           }
+        } else if (activePlaylistRun || detourContext) {
+          if (activePlaylistRun) {
+            savedPlaylistRuns.delete(runKey(activePlaylistRun));
+            activePlaylistRun = "";
+          }
+          playback.playing = false;
+          emitState();
         } else {
           setCurrent(playback.current_index + 1);
           playback.playing = true;
@@ -912,34 +994,140 @@ const mock = {
         installQueue(rows, Number(args.index ?? args.startIndex ?? 0), args.startPaused ?? args.start_paused);
         emitState(); return null;
       }
-      case "play_queue_index": setCurrent(Number(args.index ?? args.queueIndex ?? 0)); playback.playing = true; emitState(); return null;
-      case "add_to_queue": case "add_queue": case "add_queue_item":
+      case "play_queue_index": {
+        const idx = Number(args.index ?? args.queueIndex ?? 0);
+        if (priorityRows.has(idx)) {
+          if (contextAnchor == null && !priorityRows.has(playback.current_index)) contextAnchor = playback.current_index + 1;
+          priorityQueue = priorityQueue.filter((i) => i !== idx);
+        } else {
+          contextAnchor = null;
+        }
+        shuffleBag = shuffleBag.filter((i) => i !== idx);
+        setCurrent(idx); playback.playing = true; emitState(); return null;
+      }
+      case "add_to_queue": case "add_queue": case "add_queue_item": {
+        const start = playback.queue.length;
         playback.queue.push(...contextTracks([trackFromQueueItem(args.uri ?? args.trackUri ?? args.track)], args.context ?? ""));
         if (activePlaylistRun) activePlaylistRanks.push(null);
         else detourContext = "";
-        spliceIntoShuffleBag(playback.queue.length - 1); emitState(); return null;
+        priorityRows.add(start);
+        priorityQueue.push(start);
+        emitState(); return null;
+      }
+      case "add_queue_batch": {
+        const items = Array.isArray(args.tracks) ? args.tracks : [];
+        const start = playback.queue.length;
+        playback.queue.push(...contextTracks(items.map(trackFromQueueItem), args.context ?? ""));
+        for (let i = start; i < playback.queue.length; i++) {
+          if (activePlaylistRun) activePlaylistRanks.push(null);
+          if (args.background) spliceIntoShuffleBag(i);
+          else { priorityRows.add(i); priorityQueue.push(i); }
+        }
+        if (!activePlaylistRun) detourContext = "";
+        emitState(); return null;
+      }
+      case "play_next": {
+        const start = playback.queue.length;
+        playback.queue.push(...contextTracks([trackFromQueueItem(args.track ?? args.uri ?? args.trackUri)], args.context ?? ""));
+        if (activePlaylistRun) activePlaylistRanks.push(null);
+        else detourContext = "";
+        priorityRows.add(start);
+        priorityQueue.unshift(start);
+        emitState(); return null;
+      }
+      case "play_next_batch": {
+        const items = Array.isArray(args.tracks) ? args.tracks : [];
+        const start = playback.queue.length;
+        playback.queue.push(...contextTracks(items.map(trackFromQueueItem), args.context ?? ""));
+        for (let i = playback.queue.length - 1; i >= start; i--) {
+          if (activePlaylistRun) activePlaylistRanks.push(null);
+          priorityRows.add(i);
+          priorityQueue.unshift(i);
+        }
+        if (!activePlaylistRun) detourContext = "";
+        emitState(); return null;
+      }
       case "remove_queue": {
         const at = args.index != null ? Number(args.index) : playback.queue.findIndex((t) => t.uri === (args.uri ?? args.trackUri));
-        if (at >= 0 && at < playback.queue.length) {
-          playback.queue.splice(at, 1);
-          if (activePlaylistRun) activePlaylistRanks.splice(at, 1);
-          if (at < playback.current_index) playback.current_index -= 1;
-          else if (at === playback.current_index) setCurrent(Math.min(at, playback.queue.length - 1), false);
-          redrawShuffleBag();
-        }
+        if (at >= 0 && at < playback.queue.length) remapAfterRemove([at]);
+        emitState(); return null;
+      }
+      case "remove_queue_batch": {
+        if (Array.isArray(args.indices)) remapAfterRemove(args.indices.map(Number));
         emitState(); return null;
       }
       case "move_queue": case "reorder_queue": {
         playlistInstall = null;
         const from = Number(args.from ?? args.fromIndex), to = Number(args.to ?? args.toIndex);
-        if (playback.queue[from] && to >= 0 && to < playback.queue.length && from !== to) {
-          playback.queue.splice(to, 0, playback.queue.splice(from, 1)[0]);
-          if (activePlaylistRun) activePlaylistRanks.splice(to, 0, activePlaylistRanks.splice(from, 1)[0]);
+        moveQueueRow(from, to);
+        emitState(); return null;
+      }
+      case "move_upcoming": {
+        playlistInstall = null;
+        const from = Number(args.from), to = Number(args.to);
+        const { upcoming, priorityCount } = upcomingWithPriority();
+        if (from >= 0 && from < upcoming.length && to >= 0 && to < upcoming.length) {
+          const moved = upcoming[from];
+          const fromP = from < priorityCount;
+          const toP = args.targetPriority != null ? Boolean(args.targetPriority) : to < priorityCount;
+          if (fromP && toP) {
+            const pf = priorityQueue.indexOf(moved), pt = priorityQueue.indexOf(upcoming[Math.min(to, priorityCount - 1)]);
+            if (pf >= 0 && pt >= 0) priorityQueue.splice(pt, 0, priorityQueue.splice(pf, 1)[0]);
+          } else if (!fromP && toP) {
+            shuffleBag = shuffleBag.filter((i) => i !== moved);
+            priorityRows.add(moved);
+            if (to < priorityCount) {
+              const pt = priorityQueue.indexOf(upcoming[to]);
+              priorityQueue.splice(pt >= 0 ? pt : priorityQueue.length, 0, moved);
+            } else {
+              priorityQueue.push(moved);
+            }
+          } else if (fromP && !toP) {
+            priorityQueue = priorityQueue.filter((i) => i !== moved);
+            priorityRows.delete(moved);
+            const bg = upcoming.slice(priorityCount);
+            const slot = Math.max(0, to - Math.max(0, priorityCount - 1));
+            if (playback.shuffle) {
+              if (slot === 0 || !bg.length) shuffleBag.push(moved);
+              else if (slot < bg.length) {
+                const sp = shuffleBag.indexOf(bg[slot]);
+                shuffleBag.splice(sp >= 0 ? sp + 1 : 0, 0, moved);
+              } else shuffleBag.unshift(moved);
+            } else if (bg.length) {
+              const dest = slot < bg.length
+                ? (moved < bg[slot] ? bg[slot] - 1 : bg[slot])
+                : (moved < bg[bg.length - 1] ? bg[bg.length - 1] : bg[bg.length - 1] + 1);
+              moveQueueRow(moved, dest);
+            }
+          } else if (playback.shuffle) {
+            const sf = shuffleBag.indexOf(moved), st = shuffleBag.indexOf(upcoming[to]);
+            if (sf >= 0 && st >= 0) shuffleBag.splice(st, 0, shuffleBag.splice(sf, 1)[0]);
+          } else {
+            const target = upcoming[to];
+            const adj = moved < target ? target - 1 : target;
+            moveQueueRow(moved, from < to ? adj + 1 : adj);
+          }
+        }
+        emitState(); return null;
+      }
+      case "clear_upcoming": {
+        playlistInstall = null;
+        if (args.priorityOnly) {
+          remapAfterRemove([...priorityQueue]);
+        } else if (playback.current_index >= 0) {
           const cur = playback.current_index;
-          if (cur === from) playback.current_index = to;
-          else if (from < cur && to >= cur) playback.current_index = cur - 1;
-          else if (from > cur && to <= cur) playback.current_index = cur + 1;
-          redrawShuffleBag();
+          const drop = new Set(priorityQueue);
+          if (playback.shuffle) for (const i of shuffleBag) drop.add(i);
+          else {
+            const start = Math.min(contextAnchor ?? (cur + 1), playback.queue.length);
+            for (let i = start; i < playback.queue.length; i++) drop.add(i);
+            if (playback.repeat === "context") for (let i = 0; i < start; i++) drop.add(i);
+          }
+          drop.delete(cur);
+          remapAfterRemove([...drop]);
+          contextAnchor = null;
+        } else {
+          installQueue([], 0, true);
         }
         emitState(); return null;
       }

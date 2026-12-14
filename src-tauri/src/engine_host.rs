@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use renderer_engine::{EngineCommand, EngineConfig, EngineEvent, EngineHandle, Session};
+use renderer_engine::{EngineCommand, EngineConfig, EngineEvent, EngineHandle, ExternalHistoryEvent, Session};
 use tokio::sync::{broadcast, mpsc as tokio_mpsc, oneshot, watch};
 
 use crate::app::{
@@ -457,6 +457,7 @@ impl EngineHost {
                 audio_cache_limit_bytes,
                 normalisation: settings.normalisation,
                 spotify_listening_enabled: settings.spotify_listening_enabled && !presentation_mode,
+                freshness_shuffle: settings.freshness_shuffle,
                 presentation: presentation_mode,
             },
         )?;
@@ -1112,9 +1113,30 @@ impl EngineHost {
         .map(|_| ())
     }
 
-    pub async fn add_queue_batch(&self, tracks: &[Track], context: &str) -> Result<(), String> {
+    pub async fn add_queue_batch(&self, tracks: &[Track], context: &str, background: bool) -> Result<(), String> {
         *self.playlist_install.lock() = None;
         self.send_command(EngineCommand::AddQueueBatch {
+            tracks: tracks.to_vec(),
+            context: context.to_owned(),
+            background,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn play_next(&self, track: &Track, context: &str) -> Result<(), String> {
+        *self.playlist_install.lock() = None;
+        self.send_command(EngineCommand::PlayNext {
+            track: track.clone(),
+            context: context.to_owned(),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn play_next_batch(&self, tracks: &[Track], context: &str) -> Result<(), String> {
+        *self.playlist_install.lock() = None;
+        self.send_command(EngineCommand::PlayNextBatch {
             tracks: tracks.to_vec(),
             context: context.to_owned(),
         })
@@ -1129,9 +1151,39 @@ impl EngineHost {
             .map(|_| ())
     }
 
+    pub async fn remove_queue_batch(&self, indices: Vec<usize>) -> Result<(), String> {
+        *self.playlist_install.lock() = None;
+        self.send_command(EngineCommand::RemoveQueueBatch { indices })
+            .await
+            .map(|_| ())
+    }
+
     pub async fn move_queue(&self, from: usize, to: usize) -> Result<(), String> {
         *self.playlist_install.lock() = None;
         self.send_command(EngineCommand::MoveQueue { from, to })
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn move_upcoming(
+        &self,
+        from: usize,
+        to: usize,
+        target_priority: Option<bool>,
+    ) -> Result<(), String> {
+        *self.playlist_install.lock() = None;
+        self.send_command(EngineCommand::MoveUpcoming {
+            from,
+            to,
+            target_priority,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn clear_upcoming(&self, priority_only: bool) -> Result<(), String> {
+        *self.playlist_install.lock() = None;
+        self.send_command(EngineCommand::ClearUpcoming { priority_only })
             .await
             .map(|_| ())
     }
@@ -1150,6 +1202,16 @@ impl EngineHost {
         self.send_command(EngineCommand::SetSpotifyListeningEnabled { enabled })
             .await
             .map(|_| ())
+    }
+
+    pub async fn set_freshness_shuffle(&self, enabled: bool) -> Result<(), String> {
+        self.send_command(EngineCommand::SetFreshnessShuffle { enabled })
+            .await
+            .map(|_| ())
+    }
+
+    pub fn record_external_history(&self, event: ExternalHistoryEvent) {
+        self.handle.record_external_history(event);
     }
 
     pub async fn logout(&self) -> Result<(), String> {
@@ -1880,6 +1942,7 @@ mod tests {
                 audio_cache_limit_bytes: Some(1024 * 1024),
                 normalisation: false,
                 spotify_listening_enabled: false,
+                freshness_shuffle: false,
                 presentation: true,
             },
         )

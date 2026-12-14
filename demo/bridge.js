@@ -90,6 +90,9 @@ const engine = {
   preload: "",
   /** The shuffled play order of the rows after the current one. */
   bag: [],
+  priority: [],
+  priorityRows: new Set(),
+  anchor: null,
   queueRevision: 1,
   orderRevision: 1,
   sentQueue: 0,
@@ -117,7 +120,7 @@ function eligible(index) {
 }
 
 function reshuffle() {
-  const rest = engine.queue.map((_, i) => i).filter((i) => i !== engine.index);
+  const rest = engine.queue.map((_, i) => i).filter((i) => i !== engine.index && !engine.priorityRows.has(i));
   for (let i = rest.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [rest[i], rest[j]] = [rest[j], rest[i]];
@@ -126,17 +129,26 @@ function reshuffle() {
 }
 
 /** The rows automatic playback will reach, in order, the current one excluded. */
+function upcomingWithPriority() {
+  const prio = engine.priority.filter((i) => i !== engine.index && eligible(i));
+  const out = [...prio];
+  if (engine.shuffle) {
+    for (const i of engine.bag) if (!engine.priorityRows.has(i) && eligible(i)) out.push(i);
+    return { order: out, priorityCount: prio.length };
+  }
+  const start = Math.min(engine.anchor ?? (engine.index + 1), engine.queue.length);
+  for (let i = start; i < engine.queue.length; i++) if (!engine.priorityRows.has(i) && eligible(i)) out.push(i);
+  if (engine.repeat === "context") for (let i = 0; i < start; i++) if (!engine.priorityRows.has(i) && eligible(i)) out.push(i);
+  return { order: out, priorityCount: prio.length };
+}
+
 function upcoming() {
-  if (engine.shuffle) return engine.bag.filter(eligible);
-  const out = [];
-  for (let i = engine.index + 1; i < engine.queue.length; i++) if (eligible(i)) out.push(i);
-  if (engine.repeat === "context") for (let i = 0; i < engine.index; i++) if (eligible(i)) out.push(i);
-  return out;
+  return upcomingWithPriority().order;
 }
 
 function snapshot() {
-  const order = upcoming();
-  const orderKey = order.join(",");
+  const { order, priorityCount } = upcomingWithPriority();
+  const orderKey = `${priorityCount}:${order.join(",")}`;
   if (orderKey !== engine.lastOrder) {
     engine.lastOrder = orderKey;
     engine.orderRevision += 1;
@@ -167,6 +179,7 @@ function snapshot() {
     queue: engine.queue,
     queue_revision: engine.queueRevision,
     upcoming: order,
+    priority_count: priorityCount,
     order_revision: engine.orderRevision,
   };
 }
@@ -208,6 +221,12 @@ function schedule() {
 }
 
 function load(index) {
+  if (engine.priorityRows.has(index)) {
+    if (engine.anchor == null && !engine.priorityRows.has(engine.index)) engine.anchor = engine.index + 1;
+    engine.priority = engine.priority.filter((i) => i !== index);
+  } else {
+    engine.anchor = null;
+  }
   engine.index = index;
   engine.preload = "";
   setPosition(0);
@@ -258,7 +277,7 @@ function startQueue(index, automaticStart) {
 
 /* ---- Commands ------------------------------------------------------- */
 
-const settings = { animated_canvas: true, devices_enabled: false, spotify_listening_enabled: true };
+const settings = { animated_canvas: true, devices_enabled: false, spotify_listening_enabled: true, freshness_shuffle: false };
 
 const refuse = () => Promise.reject(NOT_IN_DEMO);
 
@@ -345,6 +364,9 @@ const commands = {
   },
   play_queue: ({ queue, index, context, automaticStart }) => {
     engine.queue = (queue ?? []).map((row) => ({ ...row, context: row.context || context || "" }));
+    engine.priority = [];
+    engine.priorityRows = new Set();
+    engine.anchor = null;
     queueChanged();
     startQueue(index, automaticStart);
     return null;
@@ -369,21 +391,70 @@ const commands = {
     return null;
   },
   add_queue: ({ track, context }) => {
+    const idx = engine.queue.length;
     engine.queue = [...engine.queue, { ...track, context: track.context || context || "" }];
-    if (engine.shuffle) engine.bag.splice(Math.floor(Math.random() * (engine.bag.length + 1)), 0, engine.queue.length - 1);
+    engine.priorityRows.add(idx);
+    engine.priority.push(idx);
     queueChanged();
     emitState();
     return null;
   },
-  add_queue_batch: ({ tracks, context }) => {
-    for (const track of tracks ?? []) commands.add_queue({ track, context });
+  add_queue_batch: ({ tracks, context, background }) => {
+    const start = engine.queue.length;
+    engine.queue = [...engine.queue, ...(tracks ?? []).map((track) => ({ ...track, context: track.context || context || "" }))];
+    for (let i = start; i < engine.queue.length; i++) {
+      if (background) {
+        if (engine.shuffle) engine.bag.splice(Math.floor(Math.random() * (engine.bag.length + 1)), 0, i);
+      } else {
+        engine.priorityRows.add(i);
+        engine.priority.push(i);
+      }
+    }
+    queueChanged();
+    emitState();
     return null;
   },
-  remove_queue: ({ index }) => {
-    if (index === engine.index || !engine.queue[index]) return null;
-    engine.queue = engine.queue.filter((_, i) => i !== index);
-    if (index < engine.index) engine.index -= 1;
-    engine.bag = engine.bag.filter((i) => i !== index).map((i) => (i > index ? i - 1 : i));
+  play_next: ({ track, context }) => {
+    const idx = engine.queue.length;
+    engine.queue = [...engine.queue, { ...track, context: track.context || context || "" }];
+    engine.priorityRows.add(idx);
+    engine.priority.unshift(idx);
+    queueChanged();
+    emitState();
+    return null;
+  },
+  play_next_batch: ({ tracks, context }) => {
+    const start = engine.queue.length;
+    engine.queue = [...engine.queue, ...(tracks ?? []).map((track) => ({ ...track, context: track.context || context || "" }))];
+    for (let i = engine.queue.length - 1; i >= start; i--) {
+      engine.priorityRows.add(i);
+      engine.priority.unshift(i);
+    }
+    queueChanged();
+    emitState();
+    return null;
+  },
+  remove_queue: ({ index }) => commands.remove_queue_batch({ indices: [index] }),
+  remove_queue_batch: ({ indices }) => {
+    const drop = new Set((indices ?? []).filter((i) => i !== engine.index && engine.queue[i]));
+    if (!drop.size) return null;
+    const sorted = [...drop].sort((a, b) => a - b);
+    const remap = (i) => {
+      if (drop.has(i)) return -1;
+      let shift = 0;
+      for (const r of sorted) if (r < i) shift++;
+      return i - shift;
+    };
+    engine.queue = engine.queue.filter((_, i) => !drop.has(i));
+    engine.index = remap(engine.index);
+    engine.bag = engine.bag.map(remap).filter((i) => i >= 0);
+    engine.priority = engine.priority.map(remap).filter((i) => i >= 0);
+    engine.priorityRows = new Set([...engine.priorityRows].map(remap).filter((i) => i >= 0));
+    if (engine.anchor != null) {
+      let shift = 0;
+      for (const r of sorted) if (r < engine.anchor) shift++;
+      engine.anchor = Math.max(0, Math.min(engine.queue.length, engine.anchor - shift));
+    }
     queueChanged();
     emitState();
     return null;
@@ -391,12 +462,76 @@ const commands = {
   move_queue: ({ from, to }) => {
     const rows = [...engine.queue];
     if (!rows[from] || to < 0 || to >= rows.length) return null;
-    const playing = rows[engine.index];
+    const remap = (i) => (i === from ? to : from < i && to >= i ? i - 1 : from > i && to <= i ? i + 1 : i);
     const [row] = rows.splice(from, 1);
     rows.splice(to, 0, row);
     engine.queue = rows;
-    engine.index = rows.indexOf(playing);
+    engine.index = remap(engine.index);
+    engine.bag = engine.bag.map(remap);
+    engine.priority = engine.priority.map(remap);
+    engine.priorityRows = new Set([...engine.priorityRows].map(remap));
+    if (engine.anchor != null) {
+      if (from < engine.anchor && to >= engine.anchor) engine.anchor -= 1;
+      else if (from >= engine.anchor && to < engine.anchor) engine.anchor += 1;
+    }
     queueChanged();
+    emitState();
+    return null;
+  },
+  move_upcoming: ({ from, to, targetPriority }) => {
+    const { order, priorityCount } = upcomingWithPriority();
+    if (from < 0 || from >= order.length || to < 0 || to >= order.length) return null;
+    const moved = order[from];
+    const fromP = from < priorityCount;
+    const toP = targetPriority != null ? Boolean(targetPriority) : to < priorityCount;
+    if (fromP && toP) {
+      const pf = engine.priority.indexOf(moved), pt = engine.priority.indexOf(order[Math.min(to, priorityCount - 1)]);
+      if (pf >= 0 && pt >= 0) engine.priority.splice(pt, 0, engine.priority.splice(pf, 1)[0]);
+      emitState();
+    } else if (!fromP && toP) {
+      engine.bag = engine.bag.filter((i) => i !== moved);
+      engine.priorityRows.add(moved);
+      if (to < priorityCount) engine.priority.splice(engine.priority.indexOf(order[to]), 0, moved);
+      else engine.priority.push(moved);
+      emitState();
+    } else if (fromP && !toP) {
+      engine.priority = engine.priority.filter((i) => i !== moved);
+      engine.priorityRows.delete(moved);
+      const bg = order.slice(priorityCount);
+      const slot = Math.max(0, to - Math.max(0, priorityCount - 1));
+      if (engine.shuffle) {
+        const at = slot < bg.length ? engine.bag.indexOf(bg[slot]) : engine.bag.length;
+        engine.bag.splice(at >= 0 ? at : engine.bag.length, 0, moved);
+        emitState();
+      } else if (bg.length) {
+        const dest = slot < bg.length
+          ? (moved < bg[slot] ? bg[slot] - 1 : bg[slot])
+          : (moved < bg[bg.length - 1] ? bg[bg.length - 1] : bg[bg.length - 1] + 1);
+        commands.move_queue({ from: moved, to: dest });
+      } else emitState();
+    } else if (engine.shuffle) {
+      const sf = engine.bag.indexOf(moved), st = engine.bag.indexOf(order[to]);
+      if (sf >= 0 && st >= 0) engine.bag.splice(st, 0, engine.bag.splice(sf, 1)[0]);
+      emitState();
+    } else {
+      const target = order[to];
+      const adj = moved < target ? target - 1 : target;
+      commands.move_queue({ from: moved, to: from < to ? adj + 1 : adj });
+    }
+    return null;
+  },
+  clear_upcoming: ({ priorityOnly }) => {
+    if (priorityOnly) return commands.remove_queue_batch({ indices: [...engine.priority] });
+    const drop = new Set(engine.priority);
+    if (engine.shuffle) for (const i of engine.bag) drop.add(i);
+    else {
+      const start = Math.min(engine.anchor ?? (engine.index + 1), engine.queue.length);
+      for (let i = start; i < engine.queue.length; i++) drop.add(i);
+      if (engine.repeat === "context") for (let i = 0; i < start; i++) drop.add(i);
+    }
+    drop.delete(engine.index);
+    commands.remove_queue_batch({ indices: [...drop] });
+    engine.anchor = null;
     emitState();
     return null;
   },

@@ -37,12 +37,18 @@ const LOCAL_MOCK = new Set([
   "playlist_queue_status",
   "resume_playlist_queue",
   "play_only_track",
+  "play_next",
+  "play_next_batch",
   "remove_queue",
+  "remove_queue_batch",
   "move_queue",
+  "move_upcoming",
+  "clear_upcoming",
   "clear_queue",
   "set_animated_canvas",
   "set_devices_enabled",
   "set_spotify_listening_enabled",
+  "set_freshness_shuffle",
   "enable_account_canvas",
   "login",
   "logout",
@@ -161,14 +167,6 @@ export async function createRealMode(h) {
     return playIndex(playback.current_index + 1);
   }
 
-  function append(tracks, context = "") {
-    for (const track of tracks) {
-      playback.queue.push({ ...clone(track), context: track.context || context });
-      h.spliceIntoShuffleBag(playback.queue.length - 1);
-    }
-    emitState();
-  }
-
   /* ------------------------------------------------------------ invoke */
 
   async function forward(cmd, args) {
@@ -223,14 +221,11 @@ export async function createRealMode(h) {
         return null;
       }
       case "add_queue":
-        append([args.track].filter(Boolean), args.context);
-        return null;
+        return mock.invoke(cmd, args);
       case "add_queue_batch":
-        append(Array.isArray(args.tracks) ? args.tracks : [], args.context);
-        return null;
+        return mock.invoke(cmd, args);
       case "next":
-        next();
-        return null;
+        return mock.invoke(cmd, args);
     }
     if (READ_COMMANDS.has(cmd)) return forward(cmd, args);
     if (LOCAL_MOCK.has(cmd)) return mock.invoke(cmd, args);

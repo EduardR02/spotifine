@@ -101,6 +101,21 @@
       .filter((item) => item.closest('[role="menu"]') === el);
   }
 
+  function rowGroups(list) {
+    const groups = [];
+    let currentSplit = null;
+    for (const item of list) {
+      const split = item.closest(".menu-split");
+      if (split && split === currentSplit) {
+        groups[groups.length - 1].push(item);
+      } else {
+        currentSplit = split;
+        groups.push([item]);
+      }
+    }
+    return groups;
+  }
+
   $effect(() => {
     const node = el;
     if (!node) return;
@@ -142,18 +157,36 @@
       close();
       return;
     }
-    if (event.defaultPrevented || !["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    if (event.defaultPrevented) return;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      const split = document.activeElement?.closest?.(".menu-split");
+      if (!split || split.closest('[role="menu"]') !== el) return;
+      const siblings = [...split.querySelectorAll('[role^="menuitem"]:not(:disabled)')];
+      if (siblings.length < 2) return;
+      const idx = siblings.indexOf(document.activeElement);
+      if (idx < 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const next = event.key === "ArrowRight"
+        ? (idx + 1) % siblings.length
+        : (idx - 1 + siblings.length) % siblings.length;
+      siblings[next]?.focus();
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
     event.stopPropagation();
     const list = items();
     if (!list.length) return;
-    const current = list.indexOf(document.activeElement);
-    const next =
-      event.key === "Home" ? 0
-      : event.key === "End" ? list.length - 1
-      : event.key === "ArrowDown" ? (current + 1) % list.length
-      : (current - 1 + list.length) % list.length;
-    list[next]?.focus();
+    if (event.key === "Home") { list[0]?.focus(); return; }
+    if (event.key === "End") { list[list.length - 1]?.focus(); return; }
+    const groups = rowGroups(list);
+    const active = document.activeElement;
+    const rowIdx = groups.findIndex((row) => row.includes(active));
+    const nextRow = event.key === "ArrowDown"
+      ? (rowIdx + 1) % groups.length
+      : (rowIdx <= 0 ? groups.length - 1 : rowIdx - 1);
+    groups[nextRow]?.[0]?.focus();
   }
 </script>
 

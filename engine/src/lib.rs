@@ -31,6 +31,7 @@ use tokio::sync::{mpsc, oneshot};
 use waveform::WaveformService;
 
 pub use engine::{EngineCommand, EngineEvent, QueueNavigation};
+pub use history::ExternalHistoryEvent;
 pub use librespot_core::Session;
 use types::{
     ConnectDevice, HistoryPage, HistoryQuery, LoopRange, QueueMetadata, TimeRange,
@@ -49,6 +50,7 @@ pub struct EngineConfig {
     pub audio_cache_limit_bytes: Option<u64>,
     pub normalisation: bool,
     pub spotify_listening_enabled: bool,
+    pub freshness_shuffle: bool,
     pub presentation: bool,
 }
 
@@ -119,6 +121,7 @@ enum ActorRequest {
     ClearHistory {
         reply: oneshot::Sender<Result<bool, String>>,
     },
+    RecordExternalHistory(ExternalHistoryEvent),
     GetTrackWaveform {
         track_id: String,
         reply: oneshot::Sender<Result<Vec<u8>, String>>,
@@ -265,6 +268,12 @@ impl EngineHandle {
             .await?
     }
 
+    /// Forwards a local external-backend listening event (Soloist) onto the
+    /// engine actor's FIFO queue without blocking the caller.
+    pub fn record_external_history(&self, event: ExternalHistoryEvent) {
+        let _ = self.requests.send(ActorRequest::RecordExternalHistory(event));
+    }
+
     pub async fn get_track_waveform_sfwf(&self, track_id: String) -> Result<Vec<u8>, String> {
         self.call(|reply| ActorRequest::GetTrackWaveform { track_id, reply })
             .await?
@@ -385,6 +394,7 @@ async fn run_actor(
         config.presentation,
     );
     engine.set_spotify_listening_enabled(config.spotify_listening_enabled && !config.presentation);
+    engine.set_freshness_shuffle(config.freshness_shuffle);
     engine.set_cache_sender(cache_sender);
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -499,6 +509,9 @@ async fn run_actor(
                     }
                     ActorRequest::ClearHistory { reply } => {
                         let _ = reply.send(engine.clear_history());
+                    }
+                    ActorRequest::RecordExternalHistory(event) => {
+                        engine.record_external_history(event);
                     }
                     ActorRequest::GetTrackWaveform { track_id, reply } => {
                         match engine.browse_session_clone() {

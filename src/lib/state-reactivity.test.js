@@ -1223,3 +1223,44 @@ test("a saved listening preference stays visible on uncertain live apply, before
     state.appSettings.spotify_listening_enabled = initial;
   }
 });
+
+test("two-tier queue priority_count is reactive and queue API commands pass exact payloads", async () => {
+  const rows = [row("q-cur"), row("q-p0"), row("q-bg0")];
+  state.applyPlayback({
+    queue: rows,
+    queue_revision: 950,
+    upcoming: [1, 2],
+    priority_count: 1,
+    order_revision: 950,
+    current_index: 0,
+  });
+  const priorityCount = watch(() => state.playback.priority_count);
+  try {
+    expect(priorityCount.seen.at(-1)).toBe(1);
+    state.applyPlayback({ upcoming: [2], priority_count: 0, order_revision: 951 });
+    $.flush();
+    expect(priorityCount.seen.at(-1)).toBe(0);
+  } finally {
+    priorityCount.stop();
+  }
+
+  await withDeferredCommands(async (pending) => {
+    const t0 = row("pn-0"), t1 = row("pn-1");
+    const c1 = state.api.playNext(t0, "search");
+    const c2 = state.api.playNextBatch([t0, t1], "album:a");
+    const c3 = state.api.moveUpcoming(2, 0, true);
+    const c4 = state.api.removeQueueBatch([1, 3]);
+    const c5 = state.api.clearUpcoming(true);
+    const c6 = state.api.clearUpcoming(false);
+    expect(pending.map((p) => [p.command, p.args])).toEqual([
+      ["play_next", { track: t0, context: "search" }],
+      ["play_next_batch", { tracks: [t0, t1], context: "album:a" }],
+      ["move_upcoming", { from: 2, to: 0, targetPriority: true }],
+      ["remove_queue_batch", { indices: [1, 3] }],
+      ["clear_upcoming", { priorityOnly: true }],
+      ["clear_upcoming", { priorityOnly: false }],
+    ]);
+    for (const p of pending) p.resolve();
+    await Promise.all([c1, c2, c3, c4, c5, c6]);
+  });
+});

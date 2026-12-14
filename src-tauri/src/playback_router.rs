@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use renderer_engine::ExternalHistoryEvent;
 use reqwest::Method;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -69,7 +70,10 @@ const DEVICES_OFF: &str = "Spotify devices are turned off in Settings";
 pub enum Action {
     Play, Pause, Toggle, Next, Previous, Seek(u32), Volume(u8), Shuffle(bool), Repeat(String), Speed(f32),
     /// Rows, start index, context, automatic start, start paused.
-    Queue(Vec<Track>, usize, String, bool, bool), Index(usize), Add(Track, String), AddBatch(Vec<Track>, String), Remove(usize), Move(usize, usize),
+    Queue(Vec<Track>, usize, String, bool, bool), Index(usize), Add(Track, String), AddBatch(Vec<Track>, String, bool),
+    PlayNext(Track, String), PlayNextBatch(Vec<Track>, String),
+    Remove(usize), RemoveBatch(Vec<usize>), Move(usize, usize), MoveUpcoming(usize, usize, Option<bool>),
+    ClearUpcoming(bool),
     Preview(Track, Vec<TimeRange>, Option<LoopRange>, u32, u64),
     RestorePreview(u64),
     ResumePlaylistQueue(String, Option<Vec<(String, Option<i64>)>>),
@@ -83,9 +87,14 @@ pub(crate) enum EngineOp<'a> {
     Cursor { index: usize, position_ms: u32, preserve_playlist: bool },
     SelectPausedRow(usize),
     Add(&'a Track, &'a str),
-    AddBatch(&'a [Track], &'a str),
+    AddBatch(&'a [Track], &'a str, bool),
+    PlayNext(&'a Track, &'a str),
+    PlayNextBatch(&'a [Track], &'a str),
     Remove(usize),
+    RemoveBatch(&'a [usize]),
     Move(usize, usize),
+    MoveUpcoming(usize, usize, Option<bool>),
+    ClearUpcoming(bool),
     Shuffle(bool),
     Repeat(&'a str),
     PlayOnlyTrack(&'a Track, &'a str),
@@ -98,6 +107,7 @@ pub(crate) struct EngineView {
     state: Option<PlaybackState>,
     /// The engine's order after its own current row.
     upcoming: Vec<usize>,
+    priority_count: usize,
     repeat_current_on_eof: bool,
 }
 
@@ -128,6 +138,7 @@ pub(crate) trait Host: Sync {
     fn soloist_send(&self, session_id: u64, cmd: SoloistCommand) -> impl Future<Output = Result<(), String>> + Send;
     fn soloist_set_initial_volume(&self, percent: u8);
     fn set_engine_volume(&self, percent: u8) -> impl Future<Output = Result<(), String>> + Send;
+    fn record_soloist_history(&self, event: ExternalHistoryEvent);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,22 +230,41 @@ struct Remote {
     refresh: bool,
 }
 
-#[derive(Clone, Copy)]
-enum Remap { Keep, Remove(usize), Move(usize, usize) }
+#[derive(Clone)]
+enum Remap { Keep, Remove(usize), RemoveMany(Vec<usize>), Move(usize, usize), FromEngine }
 
 impl Remap {
-    /// Where engine row `row` sits after the edit; `None` once it is gone.
-    fn apply(self, row: usize) -> Option<usize> {
+    fn remove_many(indices: &[usize]) -> Self {
+        let mut sorted = indices.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        Self::RemoveMany(sorted)
+    }
+
+    fn removes(&self, row: usize) -> bool {
         match self {
-            Remap::Keep => Some(row),
-            Remap::Remove(removed) => match row.cmp(&removed) {
+            Remap::Remove(removed) => *removed == row,
+            Remap::RemoveMany(removed) => removed.binary_search(&row).is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Where engine row `row` sits after the edit; `None` once it is gone.
+    fn apply(&self, row: usize) -> Option<usize> {
+        match self {
+            Remap::Keep | Remap::FromEngine => Some(row),
+            Remap::Remove(removed) => match row.cmp(removed) {
                 std::cmp::Ordering::Less => Some(row),
                 std::cmp::Ordering::Equal => None,
                 std::cmp::Ordering::Greater => Some(row - 1),
             },
-            Remap::Move(from, to) => Some(if row == from { to }
-                else if from < row && row <= to { row - 1 }
-                else if to <= row && row < from { row + 1 }
+            Remap::RemoveMany(removed) => match removed.binary_search(&row) {
+                Ok(_) => None,
+                Err(before) => Some(row - before),
+            },
+            Remap::Move(from, to) => Some(if row == *from { *to }
+                else if *from < row && row <= *to { row - 1 }
+                else if *to <= row && row < *from { row + 1 }
                 else { row }),
         }
     }
@@ -351,6 +381,7 @@ impl Remote {
             self.state.repeat = engine.repeat;
         }
         self.plan = view.upcoming;
+        self.state.priority_count = view.priority_count;
     }
 
     fn set_order(&mut self, order: Vec<usize>) {
@@ -361,7 +392,16 @@ impl Remote {
     }
 
     fn order_from(&self, current: Option<usize>, cut: usize) -> Option<Vec<usize>> {
-        order_from(self.anchor, &self.plan, self.state.shuffle, &self.state.repeat, current, cut, &self.consumed)
+        order_from(
+            self.anchor,
+            &self.plan,
+            self.state.priority_count,
+            self.state.shuffle,
+            &self.state.repeat,
+            current,
+            cut,
+            &self.consumed,
+        )
     }
 
     /// Shuffle with repeat has drawn every row of this lap: a new lap is a new
@@ -393,6 +433,7 @@ impl Remote {
         }
         self.show_row((offset == 1).then_some(0));
         self.state.context.clear();
+        self.state.priority_count = 0;
         self.set_order((offset..self.state.queue.len()).collect());
         if let Some(duration) = player.and_then(|player| player.item.as_ref()).and_then(|item| item["duration_ms"].as_u64()) {
             self.state.duration_ms = duration.min(u64::from(u32::MAX)) as u32;
@@ -495,14 +536,14 @@ impl PlaybackRouter {
         }
     }
 
-    /// Fence the exit playhead against an in-flight handoff or queue edit.
+    /// Fence the exit playhead and active listening history against an in-flight handoff or queue edit.
     pub(crate) async fn checkpoint_soloist_cursor(&self, app: &AppHandle) -> Result<(), String> {
         if self.is_remote() {
             return Ok(());
         }
         let _operation = self.core.operation.lock().await;
         if self.is_soloist_backend() && !self.is_remote() {
-            self.core.save_soloist_cursor(&self.app_host(app)).await?;
+            self.core.checkpoint_soloist_for_exit(&self.app_host(app)).await?;
         }
         Ok(())
     }
@@ -575,6 +616,13 @@ struct SoloistStart {
     seek_ms: Option<u32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SoloistHistory {
+    Idle,
+    Playing(String),
+    Paused(String),
+}
+
 /// Local playback state when the user selects Spotify Soloist as their local
 /// playback backend. The paused Rust engine remains the canonical queue,
 /// shuffle, exclusion, and checkpoint owner.
@@ -590,6 +638,8 @@ struct SoloistLocal {
     prequeued: Option<(Option<usize>, String)>,
     /// Played row history in this session so Previous works under shuffle.
     history: Vec<usize>,
+    /// Tracks the active play forwarded to the shared local listening history.
+    history_play: SoloistHistory,
     /// A play request is not active until the daemon identifies the item and starts it.
     start: Option<SoloistStart>,
     /// Backoff deadline after a failed prequeue.
@@ -625,6 +675,7 @@ impl SoloistLocal {
             last_loaded_uri: None,
             prequeued: None,
             history,
+            history_play: SoloistHistory::Idle,
             start: None,
             tick_backoff_until: None,
             boundary_at: None,
@@ -678,8 +729,42 @@ impl SoloistLocal {
         self.anchored = Instant::now();
     }
 
-    fn reset_session(&mut self) -> bool {
+    fn history_start_or_resume(&mut self) -> Option<ExternalHistoryEvent> {
+        let mut track = self.state.current_index.and_then(|row| self.state.queue.get(row))?.clone();
+        if track.id.is_empty() {
+            return None;
+        }
+        if track.duration_ms == 0 && self.state.duration_ms > 0 {
+            track.duration_ms = self.state.duration_ms;
+        }
+        if matches!(&self.history_play, SoloistHistory::Playing(id) if id == &track.id) {
+            return None;
+        }
+        self.history_play = SoloistHistory::Playing(track.id.clone());
+        Some(ExternalHistoryEvent::StartOrResume(track))
+    }
+
+    fn history_pause(&mut self) -> Option<ExternalHistoryEvent> {
+        match &self.history_play {
+            SoloistHistory::Playing(id) => {
+                self.history_play = SoloistHistory::Paused(id.clone());
+                Some(ExternalHistoryEvent::Pause)
+            }
+            _ => None,
+        }
+    }
+
+    fn history_finalize(&mut self, completed: bool) -> Option<ExternalHistoryEvent> {
+        if self.history_play == SoloistHistory::Idle {
+            return None;
+        }
+        self.history_play = SoloistHistory::Idle;
+        Some(ExternalHistoryEvent::Finalize { completed })
+    }
+
+    fn reset_session(&mut self) -> (bool, Option<ExternalHistoryEvent>) {
         let changed = self.state.playing || self.state.buffering || self.loaded_row.is_some();
+        let history_ev = self.history_finalize(false);
         self.rebase();
         self.state.playing = false;
         self.state.buffering = false;
@@ -691,7 +776,7 @@ impl SoloistLocal {
         self.boundary_at = None;
         self.synced_session = false;
         self.synced_repeat = None;
-        changed
+        (changed, history_ev)
     }
 
     fn soloist_repeat(&self) -> &'static str {
@@ -713,6 +798,7 @@ impl SoloistLocal {
 
     fn adopt_view(&mut self, view: EngineView, remap: Remap) {
         if let Some(engine_state) = view.state {
+            let prev_queue_rev = self.state.queue_revision;
             self.state.ready = engine_state.ready;
             self.state.auth_state = engine_state.auth_state;
             self.state.auth_url = engine_state.auth_url;
@@ -722,7 +808,20 @@ impl SoloistLocal {
             self.state.queue = engine_state.queue;
             self.state.queue_revision = engine_state.queue_revision;
             self.state.order_revision = engine_state.order_revision;
-            if self.loaded_row.is_none() {
+            let rows_changed = engine_state.queue_revision != prev_queue_rev;
+            if matches!(remap, Remap::FromEngine) {
+                let had_loaded = self.loaded_row.is_some();
+                self.show_row(engine_state.current_index);
+                self.loaded_row = if had_loaded { engine_state.current_index } else { None };
+                if rows_changed {
+                    if let Some((row, _)) = &mut self.prequeued {
+                        *row = None;
+                    }
+                    if let Some(plan) = engine_state.queue_navigation.as_ref() {
+                        self.history = plan.previous_rows().collect();
+                    }
+                }
+            } else if self.loaded_row.is_none() {
                 self.show_row(engine_state.current_index);
                 self.state.position_ms = engine_state.position_ms;
                 self.anchored = Instant::now();
@@ -735,23 +834,26 @@ impl SoloistLocal {
                     self.loaded_row = None;
                 }
             }
-            if let Some((row, uri)) = &mut self.prequeued {
-                *row = row.and_then(|row| remap.apply(row))
-                    .filter(|&row| self.state.queue.get(row).is_some_and(|t| t.uri == *uri));
-            }
-            if !matches!(remap, Remap::Keep) {
-                self.history.retain_mut(|row| {
-                    let Some(mapped) = remap.apply(*row) else { return false; };
-                    *row = mapped;
-                    true
-                });
+            if !matches!(remap, Remap::FromEngine) {
+                if let Some((row, uri)) = &mut self.prequeued {
+                    *row = row.and_then(|row| remap.apply(row))
+                        .filter(|&row| self.state.queue.get(row).is_some_and(|t| t.uri == *uri));
+                }
+                if !matches!(remap, Remap::Keep) {
+                    self.history.retain_mut(|row| {
+                        let Some(mapped) = remap.apply(*row) else { return false; };
+                        *row = mapped;
+                        true
+                    });
+                }
             }
         }
-        self.adopt_order(view.upcoming, view.repeat_current_on_eof);
+        self.adopt_order(view.upcoming, view.priority_count, view.repeat_current_on_eof);
     }
 
-    fn adopt_order(&mut self, upcoming: Vec<usize>, repeat_current_on_eof: bool) {
+    fn adopt_order(&mut self, upcoming: Vec<usize>, priority_count: usize, repeat_current_on_eof: bool) {
         self.state.upcoming = upcoming.into();
+        self.state.priority_count = priority_count;
         self.repeat_current_on_eof = repeat_current_on_eof;
     }
 
@@ -933,7 +1035,14 @@ impl Core {
         // All callers hold `operation`, including the event watcher.
         if self.soloist_session.load(Ordering::Relaxed) != current {
             self.soloist_session.store(current, Ordering::Relaxed);
-            let changed = self.soloist.lock().as_mut().is_some_and(SoloistLocal::reset_session);
+            let (changed, history_ev) = self
+                .soloist
+                .lock()
+                .as_mut()
+                .map_or((false, None), SoloistLocal::reset_session);
+            if let Some(ev) = history_ev {
+                host.record_soloist_history(ev);
+            }
             if changed {
                 self.publish_soloist_transport(host);
             }
@@ -951,12 +1060,13 @@ impl Core {
         if !self.soloist_backend.load(Ordering::Relaxed) || self.remote.lock().is_some() {
             return;
         }
-        let should_publish = {
+        let (should_publish, history_ev) = {
             let mut guard = self.soloist.lock();
             if !self.soloist_backend.load(Ordering::Relaxed) {
                 return;
             }
-            if guard.is_none() {
+            let mut history_ev = None;
+            let should_publish = if guard.is_none() {
                 host.soloist_set_initial_volume(engine_state.volume);
                 *guard = Some(SoloistLocal::from_engine(engine_state.clone()));
                 true
@@ -991,14 +1101,19 @@ impl Core {
                     || engine_state.queue.is_empty())
                     && !soloist.state.queue.is_empty()
                 {
+                    history_ev = soloist.history_finalize(false);
                     *soloist = SoloistLocal::from_engine(engine_state.clone());
                     changed = true;
                 }
                 changed
             } else {
                 false
-            }
+            };
+            (should_publish, history_ev)
         };
+        if let Some(ev) = history_ev {
+            host.record_soloist_history(ev);
+        }
         if should_publish {
             self.publish_soloist(host);
         }
@@ -1042,7 +1157,7 @@ impl Core {
                 let base = if needs_pause { host.local_state() } else { view.state.unwrap_or(local) };
                 host.soloist_set_initial_volume(base.volume);
                 let mut soloist = SoloistLocal::from_engine(base);
-                soloist.adopt_order(view.upcoming, view.repeat_current_on_eof);
+                soloist.adopt_order(view.upcoming, view.priority_count, view.repeat_current_on_eof);
                 soloist
             });
             {
@@ -1063,18 +1178,22 @@ impl Core {
         let resume = {
             let mut guard = self.soloist.lock();
             self.soloist_backend.store(false, Ordering::Relaxed);
-            guard.take().map(|soloist| {
+            guard.take().map(|mut soloist| {
                 let needs_pause = soloist.loaded_row.is_some() || soloist.state.playing;
-                (needs_pause, soloist.state.current_index, soloist.position())
+                let history_ev = soloist.history_finalize(false);
+                (needs_pause, soloist.state.current_index, soloist.position(), history_ev)
             })
         };
-        if let Some((true, _, _)) = resume {
+        if let Some((_, _, _, Some(ev))) = &resume {
+            host.record_soloist_history(ev.clone());
+        }
+        if let Some((true, _, _, _)) = resume {
             let _ = self.soloist_send(host, SoloistCommand::Pause).await;
         }
         self.remote_generation.fetch_add(1, Ordering::Relaxed);
         self.changed.notify_one();
         if !remote {
-            if let Some((_, Some(index), position_ms)) = resume {
+            if let Some((_, Some(index), position_ms, _)) = resume {
                 let _ = host.save_soloist_cursor(index, position_ms).await;
             }
             host.publish_local();
@@ -1237,12 +1356,16 @@ impl Core {
                 let was_playing = soloist.state.playing;
                 let needs_pause = soloist.loaded_row.is_some() || was_playing;
                 let index = soloist.state.current_index;
+                let pause_ev = soloist.history_pause();
                 soloist.state.playing = false;
                 soloist.state.buffering = false;
-                (soloist.state.clone(), was_playing, needs_pause, index, pos)
+                (soloist.state.clone(), was_playing, needs_pause, index, pos, pause_ev)
             })
         };
-        let (mut state, was_playing) = if let Some((st, was_playing, needs_pause, index, pos)) = soloist_snapshot {
+        let (mut state, was_playing) = if let Some((st, was_playing, needs_pause, index, pos, pause_ev)) = soloist_snapshot {
+            if let Some(ev) = pause_ev {
+                host.record_soloist_history(ev);
+            }
             if needs_pause {
                 let _ = self.soloist_send(host, SoloistCommand::Pause).await;
             }
@@ -1260,7 +1383,11 @@ impl Core {
         };
         host.spotify(Method::PUT, "me/player".into(), Some(json!({ "device_ids": [device_id], "play": false }))).await?;
         let view = host.engine(None).await?;
-        self.soloist.lock().take();
+        if let Some(mut soloist) = self.soloist.lock().take() {
+            if let Some(ev) = soloist.history_finalize(false) {
+                host.record_soloist_history(ev);
+            }
+        }
         state.output_device_id = device_id;
         state.output_device_name = device.name;
         state.volume = device.volume_percent.unwrap_or(state.volume);
@@ -1312,13 +1439,13 @@ impl Core {
         if soloist_active {
             let view = restored.as_mut().ok().and_then(Option::take);
             let (base, order) = match view {
-                Some(EngineView { state, upcoming, repeat_current_on_eof }) =>
-                    (state, Some((upcoming, repeat_current_on_eof))),
+                Some(EngineView { state, upcoming, priority_count, repeat_current_on_eof }) =>
+                    (state, Some((upcoming, priority_count, repeat_current_on_eof))),
                 None => (None, None),
             };
             let mut soloist = SoloistLocal::from_engine(base.unwrap_or_else(|| host.local_state()));
-            if let Some((upcoming, repeat_current_on_eof)) = order {
-                soloist.adopt_order(upcoming, repeat_current_on_eof);
+            if let Some((upcoming, priority_count, repeat_current_on_eof)) = order {
+                soloist.adopt_order(upcoming, priority_count, repeat_current_on_eof);
             }
             *self.soloist.lock() = Some(soloist);
             self.publish_soloist(host);
@@ -1339,12 +1466,16 @@ impl Core {
             if needs_pause {
                 let _ = self.soloist_send(host, SoloistCommand::Pause).await;
             }
-            if let Some(soloist) = self.soloist.lock().as_mut() {
+            let history_ev = self.soloist.lock().as_mut().and_then(|soloist| {
                 soloist.state.playing = false;
                 soloist.state.buffering = false;
                 soloist.loaded_row = None;
                 soloist.prequeued = None;
                 soloist.start = None;
+                soloist.history_finalize(false)
+            });
+            if let Some(ev) = history_ev {
+                host.record_soloist_history(ev);
             }
             self.publish_soloist(host);
         }
@@ -1365,7 +1496,7 @@ impl Core {
         if kind == Some(Kind::Foreign) {
             let foreign_tracks = match &action {
                 Action::Add(track, _) => Some(std::slice::from_ref(track)),
-                Action::AddBatch(tracks, _) => Some(tracks.as_slice()),
+                Action::AddBatch(tracks, _, _) => Some(tracks.as_slice()),
                 _ => None,
             };
             if let Some(tracks) = foreign_tracks {
@@ -1498,13 +1629,23 @@ impl Core {
             Action::Queue(queue, index, context, automatic, paused) => self.play_queue(host, queue, index, context, automatic, paused).await,
             Action::Index(index) if foreign => self.play_foreign_row(host, index).await,
             Action::Index(index) => self.jump(host, index).await,
-            Action::Add(_, _) | Action::AddBatch(_, _) if foreign => unreachable!("foreign queue additions run unlocked in Core::run"),
+            Action::Add(_, _) | Action::AddBatch(_, _, _) if foreign => unreachable!("foreign queue additions run unlocked in Core::run"),
             Action::Add(track, context) => self.edit(host, kind, EngineOp::Add(&track, &context)).await,
-            Action::AddBatch(tracks, _) if tracks.is_empty() => Ok(()),
-            Action::AddBatch(tracks, context) => self.edit(host, kind, EngineOp::AddBatch(&tracks, &context)).await,
-            Action::Remove(_) | Action::Move(..) if foreign => Err(FOREIGN_QUEUE.into()),
+            Action::AddBatch(tracks, _, _) if tracks.is_empty() => Ok(()),
+            Action::AddBatch(tracks, context, background) => self.edit(host, kind, EngineOp::AddBatch(&tracks, &context, background)).await,
+            Action::PlayNext(_, _) | Action::PlayNextBatch(_, _) if foreign => Err(FOREIGN_QUEUE.into()),
+            Action::PlayNext(track, context) => self.edit(host, kind, EngineOp::PlayNext(&track, &context)).await,
+            Action::PlayNextBatch(tracks, _) if tracks.is_empty() => Ok(()),
+            Action::PlayNextBatch(tracks, context) => self.edit(host, kind, EngineOp::PlayNextBatch(&tracks, &context)).await,
+            Action::Remove(_) | Action::RemoveBatch(_) | Action::Move(..) | Action::MoveUpcoming(..) | Action::ClearUpcoming(_) if foreign => Err(FOREIGN_QUEUE.into()),
             Action::Remove(index) => self.edit(host, kind, EngineOp::Remove(index)).await,
+            Action::RemoveBatch(indices) if indices.is_empty() => Ok(()),
+            Action::RemoveBatch(indices) => self.edit(host, kind, EngineOp::RemoveBatch(&indices)).await,
             Action::Move(from, to) => self.edit(host, kind, EngineOp::Move(from, to)).await,
+            Action::MoveUpcoming(from, to, target_priority) => {
+                self.edit(host, kind, EngineOp::MoveUpcoming(from, to, target_priority)).await
+            }
+            Action::ClearUpcoming(priority_only) => self.edit(host, kind, EngineOp::ClearUpcoming(priority_only)).await,
         }
     }
 
@@ -1923,22 +2064,58 @@ impl Core {
     /// Applies a queue edit to the engine and carries the device through it:
     /// Spotify hears a new window only when what it holds no longer matches.
     async fn edit<H: Host>(&self, host: &H, kind: Kind, op: EngineOp<'_>) -> Result<(), String> {
-        let remap = match op { EngineOp::Remove(row) => Remap::Remove(row), EngineOp::Move(from, to) => Remap::Move(from, to), _ => Remap::Keep };
+        let remap = match &op {
+            EngineOp::Remove(row) => Remap::Remove(*row),
+            EngineOp::RemoveBatch(indices) => Remap::remove_many(indices),
+            EngineOp::Move(from, to) => Remap::Move(*from, *to),
+            EngineOp::MoveUpcoming(..) | EngineOp::ClearUpcoming(_) => Remap::FromEngine,
+            _ => Remap::Keep,
+        };
+        let needs_pre_anchor = matches!(
+            op,
+            EngineOp::PlayNext(..)
+                | EngineOp::PlayNextBatch(..)
+                | EngineOp::Add(..)
+                | EngineOp::AddBatch(..)
+                | EngineOp::MoveUpcoming(..)
+                | EngineOp::RemoveBatch(..)
+                | EngineOp::ClearUpcoming(_)
+        );
+        if kind == Kind::Owned && needs_pre_anchor {
+            let sync_cursor = {
+                let guard = self.remote.lock();
+                let remote = guard.as_ref().ok_or(RELEASED)?;
+                remote
+                    .state
+                    .current_index
+                    .filter(|&cur| remote.anchor != Some(cur))
+                    .map(|cur| (cur, remote.position()))
+            };
+            if let Some((cur, position_ms)) = sync_cursor {
+                self.reanchor(host, cur, position_ms).await?;
+            }
+        }
         // Toggling shuffle replaces the bag of draws; repeat keeps it.
         let new_draw = matches!(op, EngineOp::Shuffle(_));
         let shuffling_on = matches!(op, EngineOp::Shuffle(true));
-        let (before, repeat_before) = {
+        let (before, repeat_before, prev_engine_rev) = {
             let guard = self.remote.lock();
             let remote = guard.as_ref().ok_or(RELEASED)?;
-            (remote.state.current_index, remote.spotify_repeat())
+            (remote.state.current_index, remote.spotify_repeat(), remote.engine_revision)
         };
         let view = host.engine(Some(op)).await?;
         let (current, removed, anchor, position_ms, repeat_after) = {
             let mut guard = self.remote.lock();
             let remote = guard.as_mut().ok_or(RELEASED)?;
             remote.adopt_engine(view);
+            let rows_changed = remote.engine_revision != prev_engine_rev;
             if let Some(mut intent) = remote.start_intent.take() {
-                if let Some(current) = remap.apply(intent.current) {
+                if matches!(remap, Remap::FromEngine) {
+                    if let Some(current) = remote.anchor {
+                        intent.current = current;
+                        remote.start_intent = Some(intent);
+                    }
+                } else if let Some(current) = remap.apply(intent.current) {
                     intent.current = current;
                     remote.start_intent = Some(intent);
                 } else if let Some(current) = remote.anchor {
@@ -1950,20 +2127,35 @@ impl Core {
             if kind == Kind::Prepared {
                 // Nothing plays there yet: the view is the engine's own. Its
                 // replacement for a removed current row starts from 0.
-                if matches!(remap, Remap::Remove(row) if before == Some(row)) { remote.state.position_ms = 0; }
+                if before.is_some_and(|row| remap.removes(row)) { remote.state.position_ms = 0; }
                 remote.show_row(remote.anchor);
                 remote.set_order(remote.plan.clone());
                 drop(guard);
                 self.publish(host);
                 return Ok(());
             }
-            let current = before.and_then(|row| remap.apply(row));
-            remote.consumed = if new_draw { HashSet::new() } else { remote.consumed.iter().filter_map(|row| remap.apply(*row)).collect() };
+            let current = if matches!(remap, Remap::FromEngine) {
+                remote.anchor
+            } else {
+                before.and_then(|row| remap.apply(row))
+            };
+            remote.consumed = if new_draw || matches!(remap, Remap::FromEngine) {
+                HashSet::new()
+            } else {
+                remote.consumed.iter().filter_map(|row| remap.apply(*row)).collect()
+            };
             if let Mode::Owned(window) = &mut remote.mode {
-                for row in &mut window.rows { *row = row.and_then(|row| remap.apply(row)); }
+                if matches!(remap, Remap::FromEngine) {
+                    if rows_changed {
+                        window.rows.fill(None);
+                    }
+                    window.stale = true;
+                } else {
+                    for row in &mut window.rows { *row = row.and_then(|row| remap.apply(row)); }
+                }
             }
             remote.show_row(current);
-            let removed = match remap { Remap::Remove(row) if current.is_none() && before.is_some() => Some(row), _ => None };
+            let removed = before.filter(|&row| current.is_none() && remap.removes(row));
             remote.repeat_dirty |= remote.spotify_repeat() != repeat_before;
             (current, removed, remote.anchor, remote.position(), remote.spotify_repeat())
         };
@@ -2494,10 +2686,24 @@ impl Core {
                 Ok(())
             }
             Action::Add(track, context) => self.soloist_edit(host, EngineOp::Add(&track, &context), Remap::Keep).await,
-            Action::AddBatch(tracks, _) if tracks.is_empty() => Ok(()),
-            Action::AddBatch(tracks, context) => self.soloist_edit(host, EngineOp::AddBatch(&tracks, &context), Remap::Keep).await,
+            Action::AddBatch(tracks, _, _) if tracks.is_empty() => Ok(()),
+            Action::AddBatch(tracks, context, background) => self.soloist_edit(host, EngineOp::AddBatch(&tracks, &context, background), Remap::Keep).await,
+            Action::PlayNext(track, context) => self.soloist_edit(host, EngineOp::PlayNext(&track, &context), Remap::Keep).await,
+            Action::PlayNextBatch(tracks, _) if tracks.is_empty() => Ok(()),
+            Action::PlayNextBatch(tracks, context) => self.soloist_edit(host, EngineOp::PlayNextBatch(&tracks, &context), Remap::Keep).await,
             Action::Remove(index) => self.soloist_edit(host, EngineOp::Remove(index), Remap::Remove(index)).await,
+            Action::RemoveBatch(indices) if indices.is_empty() => Ok(()),
+            Action::RemoveBatch(indices) => {
+                let remap = Remap::remove_many(&indices);
+                self.soloist_edit(host, EngineOp::RemoveBatch(&indices), remap).await
+            }
             Action::Move(from, to) => self.soloist_edit(host, EngineOp::Move(from, to), Remap::Move(from, to)).await,
+            Action::MoveUpcoming(from, to, target_priority) => {
+                self.soloist_edit(host, EngineOp::MoveUpcoming(from, to, target_priority), Remap::FromEngine).await
+            }
+            Action::ClearUpcoming(priority_only) => {
+                self.soloist_edit(host, EngineOp::ClearUpcoming(priority_only), Remap::FromEngine).await
+            }
             Action::PlayOnlyTrack(track, context) => {
                 validate_remote_track(&track)?;
                 host.soloist_logged_in()?;
@@ -2575,15 +2781,28 @@ impl Core {
         Ok(())
     }
 
+    async fn checkpoint_soloist_for_exit<H: Host>(&self, host: &H) -> Result<(), String> {
+        let history_ev = self
+            .soloist
+            .lock()
+            .as_mut()
+            .and_then(|soloist| soloist.history_finalize(false));
+        if let Some(ev) = history_ev {
+            host.record_soloist_history(ev);
+        }
+        self.save_soloist_cursor(host).await
+    }
+
     async fn soloist_install_view<H: Host>(
         &self,
         host: &H,
         view: EngineView,
         start_playing: bool,
     ) -> Result<(), String> {
-        let (target_row, position_ms, was_active) = {
+        let (target_row, position_ms, was_active, history_ev) = {
             let mut guard = self.soloist.lock();
             let soloist = guard.as_mut().ok_or(RELEASED)?;
+            let history_ev = soloist.history_finalize(false);
             let was_active = soloist.loaded_row.is_some() || soloist.state.playing;
             soloist.loaded_row = None;
             soloist.prequeued = None;
@@ -2595,8 +2814,11 @@ impl Core {
             soloist.boundary_at = None;
             soloist.tick_backoff_until = None;
             soloist.adopt_view(view, Remap::Keep);
-            (soloist.state.current_index, soloist.state.position_ms, was_active)
+            (soloist.state.current_index, soloist.state.position_ms, was_active, history_ev)
         };
+        if let Some(ev) = history_ev {
+            host.record_soloist_history(ev);
+        }
         let Some(row) = target_row else {
             if was_active {
                 let _ = self.soloist_send(host, SoloistCommand::Pause).await;
@@ -2649,9 +2871,10 @@ impl Core {
         let op = if select { EngineOp::SelectPausedRow(row) }
             else { EngineOp::Cursor { index: row, position_ms, preserve_playlist: true } };
         let view = host.engine(Some(op)).await?;
-        {
+        let history_ev = {
             let mut guard = self.soloist.lock();
             let soloist = guard.as_mut().ok_or(RELEASED)?;
+            let history_ev = soloist.history_finalize(false);
             soloist.loaded_row = None;
             soloist.start = None;
             soloist.prequeued = None;
@@ -2662,6 +2885,10 @@ impl Core {
             soloist.state.position_ms = position_ms;
             soloist.anchored = Instant::now();
             soloist.state.error.clear();
+            history_ev
+        };
+        if let Some(ev) = history_ev {
+            host.record_soloist_history(ev);
         }
         let send_res: Result<(), String> = async {
             if sync_session {
@@ -2723,11 +2950,15 @@ impl Core {
         if can_resume {
             host.soloist_logged_in()?;
             self.soloist_send(host, SoloistCommand::Play).await?;
-            if let Some(soloist) = self.soloist.lock().as_mut() {
+            let history_ev = self.soloist.lock().as_mut().and_then(|soloist| {
                 soloist.rebase();
                 soloist.state.playing = true;
                 soloist.state.buffering = false;
                 soloist.state.error.clear();
+                soloist.history_start_or_resume()
+            });
+            if let Some(ev) = history_ev {
+                host.record_soloist_history(ev);
             }
             self.publish_soloist_transport(host);
             return Ok(());
@@ -2736,12 +2967,13 @@ impl Core {
     }
 
     async fn soloist_pause<H: Host>(&self, host: &H) -> Result<(), String> {
-        let (needs_pause, cursor) = {
+        let (needs_pause, cursor, history_ev) = {
             let mut guard = self.soloist.lock();
             let soloist = guard.as_mut().ok_or(RELEASED)?;
             soloist.rebase();
             let pos = soloist.state.position_ms;
             let needs_pause = soloist.loaded_row.is_some() || soloist.state.playing;
+            let history_ev = soloist.history_pause();
             soloist.state.playing = false;
             soloist.state.buffering = false;
             soloist.boundary_at = None;
@@ -2749,8 +2981,11 @@ impl Core {
                 soloist.loaded_row = None;
                 soloist.last_loaded_uri = None;
             }
-            (needs_pause, soloist.state.current_index.map(|index| (index, pos)))
+            (needs_pause, soloist.state.current_index.map(|index| (index, pos)), history_ev)
         };
+        if let Some(ev) = history_ev {
+            host.record_soloist_history(ev);
+        }
         if needs_pause {
             let _ = self.soloist_send(host, SoloistCommand::Pause).await;
         }
@@ -2833,11 +3068,22 @@ impl Core {
     }
 
     async fn soloist_natural_end<H: Host>(&self, host: &H) -> Result<(), String> {
-        let replay = self.soloist.lock().as_ref().and_then(|soloist| {
-            soloist.state.current_index.filter(|_| {
-                soloist.state.repeat == "track" || soloist.repeat_current_on_eof
-            })
-        });
+        let (replay, history_ev) = {
+            let mut guard = self.soloist.lock();
+            match guard.as_mut() {
+                Some(soloist) => {
+                    let history_ev = soloist.history_finalize(true);
+                    let replay = soloist.state.current_index.filter(|_| {
+                        soloist.state.repeat == "track" || soloist.repeat_current_on_eof
+                    });
+                    (replay, history_ev)
+                }
+                None => (None, None),
+            }
+        };
+        if let Some(ev) = history_ev {
+            host.record_soloist_history(ev);
+        }
         if let Some(row) = replay {
             self.soloist_start_row(host, row, 0, false).await
         } else {
@@ -2901,17 +3147,24 @@ impl Core {
         if needs_pause || was_loaded {
             let _ = self.soloist_send(host, SoloistCommand::Pause).await;
         }
-        let cursor = self.soloist.lock().as_mut().and_then(|soloist| {
-            soloist.state.playing = false;
-            soloist.state.buffering = false;
-            soloist.state.position_ms = if exhausted { soloist.state.duration_ms } else { 0 };
-            soloist.anchored = Instant::now();
-            soloist.loaded_row = None;
-            soloist.prequeued = None;
-            soloist.start = None;
-            soloist.boundary_at = None;
-            soloist.state.current_index.map(|index| (index, soloist.state.position_ms))
-        });
+        let (cursor, history_ev) = match self.soloist.lock().as_mut() {
+            Some(soloist) => {
+                let history_ev = soloist.history_finalize(false);
+                soloist.state.playing = false;
+                soloist.state.buffering = false;
+                soloist.state.position_ms = if exhausted { soloist.state.duration_ms } else { 0 };
+                soloist.anchored = Instant::now();
+                soloist.loaded_row = None;
+                soloist.prequeued = None;
+                soloist.start = None;
+                soloist.boundary_at = None;
+                (soloist.state.current_index.map(|index| (index, soloist.state.position_ms)), history_ev)
+            }
+            None => (None, None),
+        };
+        if let Some(ev) = history_ev {
+            host.record_soloist_history(ev);
+        }
         self.publish_soloist_transport(host);
         if let Some((index, position)) = cursor {
             host.save_soloist_cursor(index, position).await?;
@@ -2925,8 +3178,7 @@ impl Core {
         let (removed_current, was_playing, was_loaded) = {
             let guard = self.soloist.lock();
             let soloist = guard.as_ref().ok_or(RELEASED)?;
-            let removed_current = matches!((soloist.state.current_index, remap),
-                (Some(current), Remap::Remove(removed)) if current == removed);
+            let removed_current = soloist.state.current_index.is_some_and(|current| remap.removes(current));
             (removed_current, soloist.state.playing, soloist.loaded_row.is_some())
         };
         let view = host.engine(Some(op)).await?;
@@ -3016,14 +3268,19 @@ impl Core {
 
     async fn stop_soloist_with_error<H: Host>(&self, host: &H, error: &str) {
         let _ = self.soloist_send(host, SoloistCommand::Pause).await;
-        if let Some(soloist) = self.soloist.lock().as_mut() {
-            soloist.reset_session();
+        let history_ev = self
+            .soloist
+            .lock()
+            .as_mut()
+            .and_then(|soloist| soloist.reset_session().1);
+        if let Some(ev) = history_ev {
+            host.record_soloist_history(ev);
         }
         self.report_error(host, error);
     }
 
     fn soloist_idle<H: Host>(&self, host: &H) {
-        let publish = {
+        let (publish, history_ev) = {
             let mut guard = self.soloist.lock();
             let Some(soloist) = guard.as_mut() else { return; };
             if soloist.loaded_row.is_none() || soloist.start.is_some() {
@@ -3033,15 +3290,18 @@ impl Core {
                 // Idle, position reset and track_changed can describe the same
                 // handoff. Give the queued occurrence first chance to claim it.
                 soloist.boundary_at.get_or_insert_with(Instant::now);
-                false
+                (false, soloist.history_pause())
             } else {
                 soloist.rebase();
                 soloist.state.playing = false;
                 soloist.state.buffering = false;
                 soloist.loaded_row = None;
-                true
+                (true, soloist.history_finalize(false))
             }
         };
+        if let Some(ev) = history_ev {
+            host.record_soloist_history(ev);
+        }
         if publish {
             self.publish_soloist_transport(host);
         }
@@ -3058,7 +3318,7 @@ impl Core {
                     self.soloist_idle(host);
                     return;
                 }
-                let (seek_to, publish) = {
+                let (seek_to, publish, history_ev) = {
                     let mut guard = self.soloist.lock();
                     let Some(soloist) = guard.as_mut() else { return; };
                     if soloist.loaded_row.is_none() {
@@ -3075,16 +3335,21 @@ impl Core {
                             }
                             soloist.state.error.clear();
                             let seek = soloist.confirm_start();
-                            (seek, true)
+                            let history_ev = if soloist.start.is_none() && !soloist.state.buffering {
+                                soloist.history_start_or_resume()
+                            } else {
+                                None
+                            };
+                            (seek, true, history_ev)
                         }
                         "paused" => {
                             if soloist.start.is_some() || soloist.boundary_at.is_some() {
-                                (None, false)
+                                (None, false, None)
                             } else {
                                 soloist.rebase();
                                 soloist.state.playing = false;
                                 soloist.state.buffering = false;
-                                (None, true)
+                                (None, true, soloist.history_pause())
                             }
                         }
                         "buffering" => {
@@ -3093,11 +3358,14 @@ impl Core {
                                 start.playing_seen = false;
                             }
                             soloist.state.buffering = true;
-                            (None, true)
+                            (None, true, soloist.history_pause())
                         }
-                        _ => (None, false),
+                        _ => (None, false, None),
                     }
                 };
+                if let Some(ev) = history_ev {
+                    host.record_soloist_history(ev);
+                }
                 if let Some(ms) = seek_to {
                     let _ = self.soloist_send(host, SoloistCommand::Seek(ms)).await;
                 }
@@ -3107,7 +3375,7 @@ impl Core {
                 self.changed.notify_one();
             }
             SoloistEvent::PositionSync { position } => {
-                let pos = {
+                let (pos, history_events) = {
                     let mut guard = self.soloist.lock();
                     let Some(soloist) = guard.as_mut() else { return; };
                     if soloist.loaded_row.is_none() || soloist.start.is_some() {
@@ -3122,15 +3390,31 @@ impl Core {
                     if soloist.boundary_at.is_some() {
                         return;
                     }
-                    if soloist.rewound_at_end(clamped) && soloist.state.repeat != "track" {
-                        soloist.boundary_at.get_or_insert_with(Instant::now);
-                        self.changed.notify_one();
-                        return;
+                    if soloist.rewound_at_end(clamped) {
+                        if soloist.state.repeat != "track" {
+                            soloist.boundary_at.get_or_insert_with(Instant::now);
+                            let pause_ev = soloist.history_pause();
+                            drop(guard);
+                            if let Some(ev) = pause_ev {
+                                host.record_soloist_history(ev);
+                            }
+                            self.changed.notify_one();
+                            return;
+                        }
+                        let finish_ev = soloist.history_finalize(true);
+                        soloist.state.position_ms = clamped;
+                        soloist.anchored = Instant::now();
+                        let start_ev = soloist.history_start_or_resume();
+                        (clamped, [finish_ev, start_ev])
+                    } else {
+                        soloist.state.position_ms = clamped;
+                        soloist.anchored = Instant::now();
+                        (clamped, [None, None])
                     }
-                    soloist.state.position_ms = clamped;
-                    soloist.anchored = Instant::now();
-                    clamped
                 };
+                for ev in history_events.into_iter().flatten() {
+                    host.record_soloist_history(ev);
+                }
                 host.emit("position", pos);
                 host.media_position(pos);
                 self.changed.notify_one();
@@ -3156,7 +3440,27 @@ impl Core {
                 match self.reconcile_soloist_item(host, &item.uri, item.duration_ms, None, true).await {
                     Some(true) => self.publish_soloist(host),
                     Some(false) => {
-                        let seek_to = self.soloist.lock().as_mut().and_then(SoloistLocal::confirm_start);
+                        let (seek_to, history_ev) = {
+                            let mut guard = self.soloist.lock();
+                            match guard.as_mut() {
+                                Some(soloist) => {
+                                    let seek = soloist.confirm_start();
+                                    let history_ev = if soloist.start.is_none()
+                                        && soloist.state.playing
+                                        && !soloist.state.buffering
+                                    {
+                                        soloist.history_start_or_resume()
+                                    } else {
+                                        None
+                                    };
+                                    (seek, history_ev)
+                                }
+                                None => (None, None),
+                            }
+                        };
+                        if let Some(ev) = history_ev {
+                            host.record_soloist_history(ev);
+                        }
                         if let Some(ms) = seek_to {
                             let _ = self.soloist_send(host, SoloistCommand::Seek(ms)).await;
                         }
@@ -3183,7 +3487,7 @@ impl Core {
                     Some(snap.position.position_ms),
                     snap.status == "playing" || snap.status == "buffering",
                 ).await else { return; };
-                let (seek_to, vol_changed) = {
+                let (seek_to, vol_changed, history_ev) = {
                     let mut guard = self.soloist.lock();
                     let Some(soloist) = guard.as_mut() else { return; };
                     if soloist.loaded_row.is_none() {
@@ -3196,7 +3500,7 @@ impl Core {
                         start.playing_seen = playing;
                     }
                     let seek = soloist.confirm_start();
-                    if soloist.start.is_none() {
+                    let history_ev = if soloist.start.is_none() {
                         let pos = seek.unwrap_or_else(|| snap.position.projected_now(playing));
                         soloist.state.position_ms = if soloist.state.duration_ms > 0 {
                             pos.min(soloist.state.duration_ms)
@@ -3204,15 +3508,25 @@ impl Core {
                             pos
                         };
                         soloist.anchored = Instant::now();
-                    }
+                        if playing {
+                            soloist.history_start_or_resume()
+                        } else {
+                            soloist.history_pause()
+                        }
+                    } else {
+                        None
+                    };
                     let vol_changed = if soloist.state.volume != snap.volume {
                         soloist.state.volume = snap.volume;
                         Some(snap.volume)
                     } else {
                         None
                     };
-                    (seek, vol_changed)
+                    (seek, vol_changed, history_ev)
                 };
+                if let Some(ev) = history_ev {
+                    host.record_soloist_history(ev);
+                }
                 if let Some(vol) = vol_changed {
                     host.soloist_set_initial_volume(vol);
                     let _ = host.set_engine_volume(vol).await;
@@ -3247,10 +3561,10 @@ impl Core {
         &self, host: &H, uri: &str, duration_ms: u32, snapshot_position: Option<u32>, playing: bool,
     ) -> Option<bool> {
         enum Outcome {
-            Matched,
-            GaplessAdvance(usize),
+            Matched([Option<ExternalHistoryEvent>; 2]),
+            GaplessAdvance(usize, Option<ExternalHistoryEvent>),
             TakeOverNext,
-            Released,
+            Released(Option<ExternalHistoryEvent>),
         }
         if uri.is_empty() {
             return None;
@@ -3274,7 +3588,8 @@ impl Core {
             if prequeued_match {
                 let (next_row, _) = soloist.prequeued.take().unwrap();
                 if let Some(next_row) = next_row.filter(|&row| soloist.next_row() == Some(row) && soloist.state.repeat != "track") {
-                    Outcome::GaplessAdvance(next_row)
+                    let finish_ev = soloist.history_finalize(true);
+                    Outcome::GaplessAdvance(next_row, finish_ev)
                 } else {
                     Outcome::TakeOverNext
                 }
@@ -3283,8 +3598,22 @@ impl Core {
                     && (soloist.boundary_at.is_some() || (boundary && snapshot_position.is_some()))
                 {
                     soloist.boundary_at.get_or_insert_with(Instant::now);
+                    let pause_ev = soloist.history_pause();
+                    drop(guard);
+                    if let Some(ev) = pause_ev {
+                        host.record_soloist_history(ev);
+                    }
                     self.changed.notify_one();
                     return None;
+                }
+                let mut repeat_events = [None, None];
+                if soloist.state.repeat == "track" && soloist.start.is_none() && boundary {
+                    repeat_events[0] = soloist.history_finalize(true);
+                    soloist.state.position_ms = snapshot_position.unwrap_or(0);
+                    soloist.anchored = Instant::now();
+                    if playing && !soloist.state.buffering {
+                        repeat_events[1] = soloist.history_start_or_resume();
+                    }
                 }
                 if soloist.last_loaded_uri.as_deref() != Some(uri) {
                     soloist.last_loaded_uri = Some(uri.to_owned());
@@ -3295,19 +3624,27 @@ impl Core {
                 if duration_ms > 0 {
                     soloist.state.duration_ms = duration_ms;
                 }
-                Outcome::Matched
+                Outcome::Matched(repeat_events)
             } else if boundary {
                 Outcome::TakeOverNext
             } else {
                 // Another Spotify client took control. Keep our queue staged
                 // without applying that client's transport to it.
-                soloist.reset_session();
-                Outcome::Released
+                let (_, history_ev) = soloist.reset_session();
+                Outcome::Released(history_ev)
             }
         };
         match outcome {
-            Outcome::Matched => Some(false),
-            Outcome::GaplessAdvance(row) => {
+            Outcome::Matched(events) => {
+                for ev in events.into_iter().flatten() {
+                    host.record_soloist_history(ev);
+                }
+                Some(false)
+            }
+            Outcome::GaplessAdvance(row, finish_ev) => {
+                if let Some(ev) = finish_ev {
+                    host.record_soloist_history(ev);
+                }
                 let view = match host.engine(Some(EngineOp::Cursor { index: row, position_ms: 0, preserve_playlist: true })).await {
                     Ok(view) => view,
                     Err(error) => {
@@ -3315,32 +3652,41 @@ impl Core {
                         return None;
                     }
                 };
-                let mut guard = self.soloist.lock();
-                let soloist = guard.as_mut()?;
-                if let Some(prev) = soloist.state.current_index {
-                    soloist.push_history(prev);
+                let start_ev = {
+                    let mut guard = self.soloist.lock();
+                    let soloist = guard.as_mut()?;
+                    if let Some(prev) = soloist.state.current_index {
+                        soloist.push_history(prev);
+                    }
+                    soloist.loaded_row = Some(row);
+                    soloist.adopt_view(view, Remap::Keep);
+                    soloist.show_row(Some(row));
+                    soloist.last_loaded_uri = Some(uri.to_owned());
+                    soloist.start = None;
+                    soloist.tick_backoff_until = None;
+                    soloist.boundary_at = None;
+                    if duration_ms > 0 {
+                        soloist.state.duration_ms = duration_ms;
+                    }
+                    soloist.state.position_ms = 0;
+                    soloist.state.playing = true;
+                    soloist.state.buffering = false;
+                    soloist.anchored = Instant::now();
+                    soloist.history_start_or_resume()
+                };
+                if let Some(ev) = start_ev {
+                    host.record_soloist_history(ev);
                 }
-                soloist.loaded_row = Some(row);
-                soloist.adopt_view(view, Remap::Keep);
-                soloist.show_row(Some(row));
-                soloist.last_loaded_uri = Some(uri.to_owned());
-                soloist.start = None;
-                soloist.tick_backoff_until = None;
-                soloist.boundary_at = None;
-                if duration_ms > 0 {
-                    soloist.state.duration_ms = duration_ms;
-                }
-                soloist.state.position_ms = 0;
-                soloist.state.playing = true;
-                soloist.state.buffering = false;
-                soloist.anchored = Instant::now();
                 Some(true)
             }
             Outcome::TakeOverNext => {
                 self.advance_soloist_after_end(host).await;
                 None
             }
-            Outcome::Released => {
+            Outcome::Released(history_ev) => {
+                if let Some(ev) = history_ev {
+                    host.record_soloist_history(ev);
+                }
                 self.publish_soloist_transport(host);
                 self.changed.notify_one();
                 None
@@ -3456,7 +3802,22 @@ fn reconcile_delay(remote: &Remote, visible: bool) -> Option<Duration> {
 /// `current` is `None` and `cut` is where that row was. `None` when the
 /// engine's order does not reach back that far (sequential, without repeat,
 /// behind the engine's own row): the engine must be re-anchored.
-fn order_from(anchor: Option<usize>, plan: &[usize], shuffle: bool, repeat: &str, current: Option<usize>, cut: usize, consumed: &HashSet<usize>) -> Option<Vec<usize>> {
+fn order_from(
+    anchor: Option<usize>,
+    plan: &[usize],
+    priority_count: usize,
+    shuffle: bool,
+    repeat: &str,
+    current: Option<usize>,
+    cut: usize,
+    consumed: &HashSet<usize>,
+) -> Option<Vec<usize>> {
+    if anchor == current && consumed.iter().all(|row| Some(*row) == current) {
+        return Some(plan.to_vec());
+    }
+    if priority_count > 0 && anchor != current {
+        return None;
+    }
     if shuffle {
         // Shuffle's plan is a bag of draws: the device has spent some of them.
         return Some(anchor.into_iter().chain(plan.iter().copied())
@@ -3561,9 +3922,14 @@ impl Host for AppHost<'_> {
             Some(EngineOp::Cursor { index, position_ms, preserve_playlist }) => self.host.set_queue_cursor(index, position_ms, preserve_playlist).await?,
             Some(EngineOp::SelectPausedRow(index)) => self.host.select_paused_queue_row(index).await?,
             Some(EngineOp::Add(track, context)) => self.host.add_queue(track, context).await?,
-            Some(EngineOp::AddBatch(tracks, context)) => self.host.add_queue_batch(tracks, context).await?,
+            Some(EngineOp::AddBatch(tracks, context, background)) => self.host.add_queue_batch(tracks, context, background).await?,
+            Some(EngineOp::PlayNext(track, context)) => self.host.play_next(track, context).await?,
+            Some(EngineOp::PlayNextBatch(tracks, context)) => self.host.play_next_batch(tracks, context).await?,
             Some(EngineOp::Remove(index)) => self.host.remove_queue(index).await?,
+            Some(EngineOp::RemoveBatch(indices)) => self.host.remove_queue_batch(indices.to_vec()).await?,
             Some(EngineOp::Move(from, to)) => self.host.move_queue(from, to).await?,
+            Some(EngineOp::MoveUpcoming(from, to, target_priority)) => self.host.move_upcoming(from, to, target_priority).await?,
+            Some(EngineOp::ClearUpcoming(priority_only)) => self.host.clear_upcoming(priority_only).await?,
             Some(EngineOp::Shuffle(enabled)) => self.host.set_shuffle(enabled).await?,
             Some(EngineOp::Repeat(mode)) => self.host.set_repeat(mode).await?,
             Some(EngineOp::PlayOnlyTrack(track, context)) => self.host.play_only_track_mode(track.clone(), context.to_owned(), false).await?,
@@ -3580,7 +3946,12 @@ impl Host for AppHost<'_> {
             }
         }
         if state.is_none() { state = self.host.current_state(); }
-        Ok(EngineView { state, upcoming: metadata.upcoming, repeat_current_on_eof: metadata.repeat_current_on_eof })
+        Ok(EngineView {
+            state,
+            upcoming: metadata.upcoming,
+            priority_count: metadata.priority_count,
+            repeat_current_on_eof: metadata.repeat_current_on_eof,
+        })
     }
 
     async fn exclusions(&self, context: &str) -> Result<Vec<String>, String> {
@@ -3614,9 +3985,14 @@ impl Host for AppHost<'_> {
             Action::Queue(queue, index, context, automatic, paused) => self.host.play_queue(queue, index, 0, &context, automatic, paused).await,
             Action::Index(index) => self.host.play_queue_index(index).await,
             Action::Add(track, context) => self.host.add_queue(&track, &context).await,
-            Action::AddBatch(tracks, context) => self.host.add_queue_batch(&tracks, &context).await,
+            Action::AddBatch(tracks, context, background) => self.host.add_queue_batch(&tracks, &context, background).await,
+            Action::PlayNext(track, context) => self.host.play_next(&track, &context).await,
+            Action::PlayNextBatch(tracks, context) => self.host.play_next_batch(&tracks, &context).await,
             Action::Remove(index) => self.host.remove_queue(index).await,
+            Action::RemoveBatch(indices) => self.host.remove_queue_batch(indices).await,
             Action::Move(from, to) => self.host.move_queue(from, to).await,
+            Action::MoveUpcoming(from, to, target_priority) => self.host.move_upcoming(from, to, target_priority).await,
+            Action::ClearUpcoming(priority_only) => self.host.clear_upcoming(priority_only).await,
             Action::Preview(track, cuts, loop_range, ms, lease) => self.host.preview_track_edit(&track, &cuts, loop_range, ms, lease).await,
             Action::RestorePreview(lease) => self.host.restore_preview(lease).await,
             Action::ResumePlaylistQueue(id, members) => self.host.resume_playlist_queue(id, members).await,
@@ -3675,6 +4051,12 @@ impl Host for AppHost<'_> {
 
     async fn set_engine_volume(&self, percent: u8) -> Result<(), String> {
         self.host.set_volume(percent).await
+    }
+
+    fn record_soloist_history(&self, event: ExternalHistoryEvent) {
+        if !crate::presentation::active() {
+            self.host.record_external_history(event);
+        }
     }
 }
 
@@ -3738,7 +4120,7 @@ mod tests {
         }
     }
 
-    /// The engine's queue semantics, sequential only, without audio.
+    /// The engine's queue semantics, sequential + priority tier, without audio.
     struct FakeEngine {
         rows: Vec<Track>,
         current: Option<usize>,
@@ -3751,28 +4133,46 @@ mod tests {
         excluded: HashSet<String>,
         repeat_current_on_eof: bool,
         suspended_playlist: Option<(Vec<Track>, usize, u32)>,
+        priority_queue: VecDeque<usize>,
+        priority_rows: HashSet<usize>,
+        context_anchor: Option<usize>,
     }
 
     impl FakeEngine {
-        fn upcoming(&self) -> Vec<usize> {
+        fn upcoming_with_priority(&self) -> (Vec<usize>, usize) {
             if self.repeat_current_on_eof {
-                return Vec::new();
+                return (Vec::new(), 0);
             }
             let eligible = |row: &usize| !self.rows[*row].unavailable && !self.excluded.contains(&self.rows[*row].id);
-            let Some(current) = self.current else { return (0..self.rows.len()).filter(eligible).collect(); };
-            let mut upcoming: Vec<usize> = (current + 1..self.rows.len()).filter(eligible).collect();
-            if self.repeat == "context" { upcoming.extend((0..=current).filter(eligible)); }
-            upcoming
+            let mut upcoming: Vec<usize> = self
+                .priority_queue
+                .iter()
+                .copied()
+                .filter(|row| Some(*row) != self.current && eligible(row))
+                .collect();
+            let p_count = upcoming.len();
+            let Some(current) = self.current else {
+                upcoming.extend((0..self.rows.len()).filter(|r| !self.priority_rows.contains(r) && eligible(r)));
+                return (upcoming, p_count);
+            };
+            let start = self.context_anchor.unwrap_or(current + 1).min(self.rows.len());
+            upcoming.extend((start..self.rows.len()).filter(|r| !self.priority_rows.contains(r) && eligible(r)));
+            if self.repeat == "context" {
+                upcoming.extend((0..start).filter(|r| !self.priority_rows.contains(r) && eligible(r)));
+            }
+            (upcoming, p_count)
         }
         fn state(&self) -> PlaybackState {
+            let (upcoming, priority_count) = self.upcoming_with_priority();
             PlaybackState { queue: self.rows.as_slice().into(), current_index: self.current, queue_revision: self.revision, repeat: self.repeat.clone(),
-                upcoming: self.upcoming().into(), playing: self.playing, position_ms: self.position_ms, auth_state: "ready".into(), ready: true,
+                upcoming: upcoming.into(), priority_count, playing: self.playing, position_ms: self.position_ms, auth_state: "ready".into(), ready: true,
                 current_uri: self.current.map(|row| self.rows[row].uri.clone()).unwrap_or_default(),
                 context: self.current.map(|row| self.rows[row].context.clone()).unwrap_or_default(),
                 duration_ms: 100_000, volume: self.volume, ..PlaybackState::default() }
         }
         fn view(&self) -> EngineView {
-            EngineView { state: Some(self.state()), upcoming: self.upcoming(),
+            let (upcoming, priority_count) = self.upcoming_with_priority();
+            EngineView { state: Some(self.state()), upcoming, priority_count,
                 repeat_current_on_eof: self.repeat_current_on_eof }
         }
         fn apply(&mut self, op: Option<EngineOp<'_>>) -> EngineView {
@@ -3780,6 +4180,16 @@ mod tests {
             match op {
                 EngineOp::Cursor { index, position_ms, .. } => {
                     self.ops.push(format!("cursor {index} {position_ms}"));
+                    if self.priority_rows.contains(&index) {
+                        if self.context_anchor.is_none() {
+                            if let Some(cur) = self.current.filter(|c| !self.priority_rows.contains(c)) {
+                                self.context_anchor = Some(cur + 1);
+                            }
+                        }
+                        self.priority_queue.retain(|&r| r != index);
+                    } else {
+                        self.context_anchor = None;
+                    }
                     self.current = Some(index);
                     self.position_ms = position_ms;
                     return self.view();
@@ -3794,22 +4204,134 @@ mod tests {
                     self.rows = queue.to_vec();
                     self.current = (!queue.is_empty()).then_some(index);
                     self.position_ms = position_ms;
+                    self.priority_queue.clear();
+                    self.priority_rows.clear();
+                    self.context_anchor = None;
                 }
-                EngineOp::Add(track, _) => { self.ops.push(format!("add {}", track.id)); self.rows.push(track.clone()); }
-                EngineOp::AddBatch(tracks, _) => { self.ops.push("add batch".into()); self.rows.extend_from_slice(tracks); }
+                EngineOp::Add(track, _) => {
+                    self.ops.push(format!("add {}", track.id));
+                    let idx = self.rows.len();
+                    self.rows.push(track.clone());
+                    self.priority_rows.insert(idx);
+                    self.priority_queue.push_back(idx);
+                }
+                EngineOp::AddBatch(tracks, _, background) => {
+                    self.ops.push("add batch".into());
+                    let start = self.rows.len();
+                    self.rows.extend_from_slice(tracks);
+                    if !background {
+                        for idx in start..self.rows.len() {
+                            self.priority_rows.insert(idx);
+                            self.priority_queue.push_back(idx);
+                        }
+                    }
+                }
+                EngineOp::PlayNext(track, _) => {
+                    self.ops.push(format!("play_next {}", track.id));
+                    let idx = self.rows.len();
+                    self.rows.push(track.clone());
+                    self.priority_rows.insert(idx);
+                    self.priority_queue.push_front(idx);
+                }
+                EngineOp::PlayNextBatch(tracks, _) => {
+                    self.ops.push("play_next_batch".into());
+                    let start = self.rows.len();
+                    self.rows.extend_from_slice(tracks);
+                    for idx in (start..self.rows.len()).rev() {
+                        self.priority_rows.insert(idx);
+                        self.priority_queue.push_front(idx);
+                    }
+                }
                 EngineOp::Remove(row) => {
                     self.ops.push(format!("remove {row}"));
+                    let remap = Remap::Remove(row);
                     self.rows.remove(row);
-                    self.current = self.current.and_then(|current| match Remap::Remove(row).apply(current) {
+                    self.current = self.current.and_then(|current| match remap.apply(current) {
                         Some(current) => Some(current),
                         None => (!self.rows.is_empty()).then(|| row.min(self.rows.len() - 1)),
                     });
+                    self.priority_queue.retain_mut(|r| match remap.apply(*r) { Some(n) => { *r = n; true } None => false });
+                    self.priority_rows = self.priority_rows.iter().filter_map(|&r| remap.apply(r)).collect();
+                    self.context_anchor = self.context_anchor.map(|a| if row < a { a - 1 } else { a });
+                }
+                EngineOp::RemoveBatch(indices) => {
+                    self.ops.push(format!("remove_batch {}", indices.len()));
+                    let remap = Remap::remove_many(indices);
+                    let mut idx = 0;
+                    self.rows.retain(|_| { let keep = !remap.removes(idx); idx += 1; keep });
+                    self.current = self.current.and_then(|current| match remap.apply(current) {
+                        Some(current) => Some(current),
+                        None => (!self.rows.is_empty()).then_some(0),
+                    });
+                    self.priority_queue.retain_mut(|r| match remap.apply(*r) { Some(n) => { *r = n; true } None => false });
+                    self.priority_rows = self.priority_rows.iter().filter_map(|&r| remap.apply(r)).collect();
                 }
                 EngineOp::Move(from, to) => {
                     self.ops.push(format!("move {from} {to}"));
+                    let remap = Remap::Move(from, to);
                     let track = self.rows.remove(from);
                     self.rows.insert(to, track);
-                    self.current = self.current.map(|current| Remap::Move(from, to).apply(current).unwrap());
+                    self.current = self.current.map(|current| remap.apply(current).unwrap());
+                    for r in &mut self.priority_queue { *r = remap.apply(*r).unwrap(); }
+                    self.priority_rows = self.priority_rows.iter().map(|&r| remap.apply(r).unwrap()).collect();
+                }
+                EngineOp::MoveUpcoming(from, to, target_priority) => {
+                    self.ops.push(format!("move_upcoming {from} {to}"));
+                    let (upcoming, p_count) = self.upcoming_with_priority();
+                    if from < upcoming.len() && to < upcoming.len() {
+                        let moved = upcoming[from];
+                        let from_p = from < p_count;
+                        let to_p = target_priority.unwrap_or(to < p_count);
+                        if from_p && to_p {
+                            let pq_from = self.priority_queue.iter().position(|&r| r == moved).unwrap();
+                            let pq_to = self.priority_queue.iter().position(|&r| r == upcoming[to]).unwrap();
+                            let r = self.priority_queue.remove(pq_from).unwrap();
+                            self.priority_queue.insert(pq_to, r);
+                        } else if !from_p && to_p {
+                            self.priority_rows.insert(moved);
+                            if to < p_count {
+                                let pq_to = self.priority_queue.iter().position(|&r| r == upcoming[to]).unwrap();
+                                self.priority_queue.insert(pq_to, moved);
+                            } else {
+                                self.priority_queue.push_back(moved);
+                            }
+                        } else if !from_p && !to_p {
+                            let target = upcoming[to];
+                            let adj = if moved < target { target - 1 } else { target };
+                            let dest = if from < to { adj + 1 } else { adj };
+                            let remap = Remap::Move(moved, dest);
+                            let track = self.rows.remove(moved);
+                            self.rows.insert(dest, track);
+                            self.current = self.current.map(|c| remap.apply(c).unwrap());
+                            for r in &mut self.priority_queue { *r = remap.apply(*r).unwrap(); }
+                            self.priority_rows = self.priority_rows.iter().map(|&r| remap.apply(r).unwrap()).collect();
+                        }
+                    }
+                }
+                EngineOp::ClearUpcoming(priority_only) => {
+                    self.ops.push(format!("clear_upcoming {priority_only}"));
+                    let to_remove: Vec<usize> = if priority_only {
+                        self.priority_queue.iter().copied().collect()
+                    } else if let Some(cur) = self.current {
+                        let mut set: HashSet<usize> = self.priority_queue.iter().copied().collect();
+                        let start = self.context_anchor.unwrap_or(cur + 1).min(self.rows.len());
+                        set.extend(start..self.rows.len());
+                        set.remove(&cur);
+                        set.into_iter().collect()
+                    } else {
+                        (0..self.rows.len()).collect()
+                    };
+                    if !to_remove.is_empty() {
+                        let remap = Remap::remove_many(&to_remove);
+                        let mut idx = 0;
+                        self.rows.retain(|_| { let keep = !remap.removes(idx); idx += 1; keep });
+                        self.current = self.current.and_then(|c| remap.apply(c));
+                        self.priority_queue.retain_mut(|r| match remap.apply(*r) { Some(n) => { *r = n; true } None => false });
+                        self.priority_rows = self.priority_rows.iter().filter_map(|&r| remap.apply(r)).collect();
+                        if !priority_only {
+                            self.context_anchor = None;
+                        }
+                    }
                 }
                 EngineOp::Shuffle(enabled) => self.ops.push(format!("shuffle {enabled}")),
                 EngineOp::Repeat(mode) => { self.ops.push(format!("repeat {mode}")); self.repeat = mode.into(); }
@@ -3821,6 +4343,9 @@ mod tests {
                     }
                     self.current = Some(0);
                     self.position_ms = 0;
+                    self.priority_queue.clear();
+                    self.priority_rows.clear();
+                    self.context_anchor = None;
                 }
                 EngineOp::ResumePlaylistQueue(id, _) => {
                     self.ops.push(format!("resume {id}"));
@@ -3850,6 +4375,7 @@ mod tests {
         device_read_state: Mutex<Vec<(bool, usize)>>,
         soloist_logged_in: Mutex<Result<(), String>>,
         soloist_commands: Mutex<Vec<SoloistCommand>>,
+        soloist_history: Mutex<Vec<ExternalHistoryEvent>>,
         soloist_session: AtomicU64,
         snapshot_error: Mutex<Option<String>>,
         engine_observer: Mutex<Option<Arc<Core>>>,
@@ -3974,6 +4500,9 @@ mod tests {
             self.engine.lock().volume = percent;
             Ok(())
         }
+        fn record_soloist_history(&self, event: ExternalHistoryEvent) {
+            self.soloist_history.lock().push(event);
+        }
     }
 
     async fn fixture(rows: usize, playing: bool) -> (Core, TestHost) {
@@ -3981,12 +4510,14 @@ mod tests {
         let engine = FakeEngine { rows: (0..rows).map(|row| track(&format!("t{row}"))).collect(),
             current: (rows > 0).then_some(0), repeat: "off".into(), revision: 1, playing, position_ms: 0,
             volume: 50, ops: Vec::new(), excluded: HashSet::new(), repeat_current_on_eof: false,
-            suspended_playlist: None };
+            suspended_playlist: None, priority_queue: VecDeque::new(), priority_rows: HashSet::new(),
+            context_anchor: None };
         let host = TestHost { spotify, engine: Mutex::new(engine),
             local_shown: Mutex::new(0), events: Mutex::new(Vec::new()), discovery: Mutex::new(Ok(Vec::new())),
             discoveries: Mutex::new(0), activation: Mutex::new(Err("Receiver was not discovered; refresh devices".into())),
             activations: Mutex::new(Vec::new()), device_read_state: Mutex::new(Vec::new()),
             soloist_logged_in: Mutex::new(Ok(())), soloist_commands: Mutex::new(Vec::new()),
+            soloist_history: Mutex::new(Vec::new()),
             soloist_session: AtomicU64::new(0), snapshot_error: Mutex::new(None),
             engine_observer: Mutex::new(None) };
         (Core::default(), host)
@@ -4435,7 +4966,7 @@ mod tests {
         });
         core.reconcile(&host).await;
         let play = host.spotify.lock().last_play().unwrap();
-        assert_eq!(uris(&play), ["spotify:track:t0", "spotify:track:t1", "spotify:track:added"]);
+        assert_eq!(uris(&play), ["spotify:track:t0", "spotify:track:added", "spotify:track:t1"]);
         assert!(play["position_ms"].as_u64().unwrap() >= 1000);
         assert_eq!(remote(&core, |remote| remote.kind()), Kind::Owned);
     }
@@ -4736,15 +5267,16 @@ mod tests {
         remote(&core, |remote| remote.anchored -= Duration::from_secs(5));
         core.run(&host, Action::Add(track("added"), String::new())).await.unwrap();
         assert_eq!(host.engine.lock().ops, ["add added"]);
-        let play = host.spotify.lock().last_play().expect("the short window is extended with the addition");
-        assert_eq!(uris(&play), ["spotify:track:t0", "spotify:track:t1", "spotify:track:added"]);
+        let play = host.spotify.lock().last_play().expect("the priority addition updates the window immediately");
+        assert_eq!(uris(&play), ["spotify:track:t0", "spotify:track:added", "spotify:track:t1"]);
         assert!(play["position_ms"].as_u64().unwrap() >= 6000, "resumes where the song was, not from 0");
-        assert_eq!(remote(&core, |remote| remote.state.upcoming.to_vec()), [1, 2]);
+        assert_eq!(remote(&core, |remote| remote.state.upcoming.to_vec()), [2, 1]);
+        assert_eq!(remote(&core, |remote| remote.state.priority_count), 1);
 
-        // A long window already holds enough: the addition waits for its turn.
+        // A long window already holds enough: a background tail append waits for its turn.
         let (core, host) = owned(30).await;
         core.sync(&host).await.unwrap();
-        core.run(&host, Action::Add(track("late"), String::new())).await.unwrap();
+        core.run(&host, Action::AddBatch(vec![track("late")], String::new(), true)).await.unwrap();
         assert!(host.spotify.lock().last_play().is_none());
         assert_eq!(remote(&core, |remote| remote.state.upcoming.last().copied()), Some(30));
     }
@@ -4916,16 +5448,19 @@ mod tests {
     fn the_order_from_the_device_is_read_off_the_engine_order() {
         let none = HashSet::new();
         // Sequential: what follows the device's row.
-        assert_eq!(order_from(Some(0), &[1, 2, 3], false, "off", Some(2), 2, &none), Some(vec![3]));
+        assert_eq!(order_from(Some(0), &[1, 2, 3], 0, false, "off", Some(2), 2, &none), Some(vec![3]));
         // A removed row resumes at its position, the engine's row included.
-        assert_eq!(order_from(Some(2), &[3, 4], false, "off", None, 2, &none), Some(vec![2, 3, 4]));
+        assert_eq!(order_from(Some(2), &[3, 4], 0, false, "off", None, 2, &none), Some(vec![2, 3, 4]));
         // Behind the engine's own row nothing is known.
-        assert_eq!(order_from(Some(2), &[3], false, "off", Some(1), 1, &none), None);
+        assert_eq!(order_from(Some(2), &[3], 0, false, "off", Some(1), 1, &none), None);
         // Repeat walks one lap from after the device's row.
-        assert_eq!(order_from(Some(0), &[1, 2, 3, 0], false, "context", Some(2), 2, &none), Some(vec![3, 0, 1, 2]));
+        assert_eq!(order_from(Some(0), &[1, 2, 3, 0], 0, false, "context", Some(2), 2, &none), Some(vec![3, 0, 1, 2]));
         // Shuffle: the remaining draws, without the ones the device spent.
         let spent = HashSet::from([0, 7]);
-        assert_eq!(order_from(Some(0), &[7, 3, 5, 1], true, "off", Some(3), 3, &spent), Some(vec![5, 1]));
+        assert_eq!(order_from(Some(0), &[7, 3, 5, 1], 0, true, "off", Some(3), 3, &spent), Some(vec![5, 1]));
+        // Priority rows require re-anchoring whenever the device leaves the engine's anchor.
+        assert_eq!(order_from(Some(0), &[4, 5, 1, 2], 2, false, "off", Some(0), 0, &none), Some(vec![4, 5, 1, 2]));
+        assert_eq!(order_from(Some(0), &[4, 5, 1, 2], 2, false, "off", Some(4), 4, &none), None);
     }
 
     #[test]
@@ -5535,5 +6070,251 @@ mod tests {
         let state = core.snapshot().unwrap();
         assert!(state.queue.is_empty() && !state.playing);
         assert_eq!(host.soloist_commands.lock().last(), Some(&SoloistCommand::Pause));
+    }
+
+    #[tokio::test]
+    async fn soloist_records_start_pause_resume_gapless_advance_and_transitions() {
+        let (core, host) = fixture(3, false).await;
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+
+        // Play sends PlayUri (buffering) — must not record before daemon confirms playback.
+        core.run(&host, Action::Play).await.unwrap();
+        assert!(host.soloist_history.lock().is_empty(), "unconfirmed start must not record");
+
+        // Confirm start via PlaybackState(playing) -> StartOrResume(t0).
+        core.handle_soloist_event(&host, soloist_snapshot("t0", 1_000)).await;
+        assert_eq!(
+            host.soloist_history.lock().as_slice(),
+            [ExternalHistoryEvent::StartOrResume(track("t0"))]
+        );
+
+        // Seeking while playing must NOT finalize or duplicate the active play.
+        core.run(&host, Action::Seek(30_000)).await.unwrap();
+        assert_eq!(host.soloist_history.lock().len(), 1);
+
+        // Pause -> Pause, Resume -> StartOrResume(t0), echoed playing -> no duplicate.
+        core.run(&host, Action::Pause).await.unwrap();
+        core.run(&host, Action::Play).await.unwrap();
+        core.handle_soloist_event(&host, SoloistEvent::PlaybackChanged { status: "playing".into() }).await;
+        assert_eq!(
+            host.soloist_history.lock().as_slice(),
+            [
+                ExternalHistoryEvent::StartOrResume(track("t0")),
+                ExternalHistoryEvent::Pause,
+                ExternalHistoryEvent::StartOrResume(track("t0")),
+            ]
+        );
+
+        // Prequeue t1 and gapless advance -> Finalize(completed: true) + StartOrResume(t1).
+        host.soloist_history.lock().clear();
+        core.handle_soloist_event(&host, soloist_position(85_000)).await;
+        core.soloist_tick(&host).await;
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("t1") }).await;
+        assert_eq!(
+            host.soloist_history.lock().as_slice(),
+            [
+                ExternalHistoryEvent::Finalize { completed: true },
+                ExternalHistoryEvent::StartOrResume(track("t1")),
+            ]
+        );
+
+        // Manual Next -> Finalize(completed: false), then confirm t2 -> StartOrResume(t2).
+        host.soloist_history.lock().clear();
+        core.run(&host, Action::Next).await.unwrap();
+        assert_eq!(
+            host.soloist_history.lock().as_slice(),
+            [ExternalHistoryEvent::Finalize { completed: false }]
+        );
+        core.handle_soloist_event(&host, soloist_snapshot("t2", 0)).await;
+        assert_eq!(
+            host.soloist_history.lock().as_slice(),
+            [
+                ExternalHistoryEvent::Finalize { completed: false },
+                ExternalHistoryEvent::StartOrResume(track("t2")),
+            ]
+        );
+
+        // Exit checkpoint finalizes active play once (second call is a no-op).
+        host.soloist_history.lock().clear();
+        core.checkpoint_soloist_for_exit(&host).await.unwrap();
+        core.checkpoint_soloist_for_exit(&host).await.unwrap();
+        assert_eq!(
+            host.soloist_history.lock().as_slice(),
+            [ExternalHistoryEvent::Finalize { completed: false }]
+        );
+    }
+
+    #[tokio::test]
+    async fn soloist_finalizes_history_on_backend_switch_disconnect_and_repeat_one_wrap() {
+        // Switching Soloist -> Built-in finalizes active play once.
+        let (core, host) = fixture(2, false).await;
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+        core.run(&host, Action::Play).await.unwrap();
+        core.handle_soloist_event(&host, soloist_snapshot("t0", 10_000)).await;
+        host.soloist_history.lock().clear();
+        core.set_soloist_backend(&host, false, async { Ok(()) }).await.unwrap();
+        assert_eq!(
+            host.soloist_history.lock().as_slice(),
+            [ExternalHistoryEvent::Finalize { completed: false }]
+        );
+
+        // Disconnect (logout) finalizes active play.
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+        core.run(&host, Action::Play).await.unwrap();
+        core.handle_soloist_event(&host, soloist_snapshot("t0", 10_000)).await;
+        host.soloist_history.lock().clear();
+        core.disconnect(&host).await;
+        assert_eq!(
+            host.soloist_history.lock().as_slice(),
+            [ExternalHistoryEvent::Finalize { completed: false }]
+        );
+
+        // Repeat-one natural wrap emits Finalize(completed: true) + StartOrResume(t0).
+        core.run(&host, Action::Repeat("track".into())).await.unwrap();
+        core.run(&host, Action::Play).await.unwrap();
+        core.handle_soloist_event(&host, soloist_snapshot("t0", 10_000)).await;
+        core.handle_soloist_event(&host, soloist_position(98_000)).await;
+        host.soloist_history.lock().clear();
+        core.handle_soloist_event(&host, soloist_position(500)).await;
+        assert_eq!(
+            host.soloist_history.lock().as_slice(),
+            [
+                ExternalHistoryEvent::Finalize { completed: true },
+                ExternalHistoryEvent::StartOrResume(track("t0")),
+            ]
+        );
+
+        // Switching from Soloist to a remote Connect device pauses then finalizes the active Soloist play.
+        host.soloist_history.lock().clear();
+        core.select(&host, Some("phone".into())).await.unwrap();
+        assert_eq!(
+            host.soloist_history.lock().as_slice(),
+            [
+                ExternalHistoryEvent::Pause,
+                ExternalHistoryEvent::Finalize { completed: false },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_owned_queue_syncs_window_for_play_next_move_upcoming_remove_batch_and_clear() {
+        let (core, host) = fixture(4, false).await;
+        core.select(&host, Some("phone".into())).await.unwrap();
+        core.run(&host, Action::Play).await.unwrap();
+        host.spotify.lock().log.clear();
+
+        // PlayNext pushes p0 to the front of priority tier and immediately updates the Connect window.
+        core.run(&host, Action::PlayNext(track("p0"), "search".into())).await.unwrap();
+        let play_uris = |host: &TestHost| -> Vec<String> {
+            let spotify = host.spotify.lock();
+            let (_, _, body) = spotify.log.iter().rev()
+                .find(|(m, p, _)| m == "PUT" && p.starts_with("me/player/play"))
+                .expect("expected PUT me/player/play");
+            body.as_ref().unwrap()["uris"].as_array().unwrap()
+                .iter().map(|v| v.as_str().unwrap().to_owned()).collect()
+        };
+        assert_eq!(
+            play_uris(&host),
+            vec!["spotify:track:t0", "spotify:track:p0", "spotify:track:t1", "spotify:track:t2", "spotify:track:t3"]
+        );
+        assert_eq!(core.snapshot().unwrap().priority_count, 1);
+
+        // PlayNextBatch prepends [p1, p2] ahead of p0.
+        host.spotify.lock().log.clear();
+        core.run(&host, Action::PlayNextBatch(vec![track("p1"), track("p2")], "search".into())).await.unwrap();
+        assert_eq!(
+            play_uris(&host),
+            vec![
+                "spotify:track:t0",
+                "spotify:track:p1",
+                "spotify:track:p2",
+                "spotify:track:p0",
+                "spotify:track:t1",
+                "spotify:track:t2",
+                "spotify:track:t3",
+            ]
+        );
+        assert_eq!(core.snapshot().unwrap().priority_count, 3);
+
+        // MoveUpcoming reorders p0 (upcoming pos 2) to pos 0 in priority and resends Connect window.
+        host.spotify.lock().log.clear();
+        core.run(&host, Action::MoveUpcoming(2, 0, Some(true))).await.unwrap();
+        assert_eq!(
+            play_uris(&host),
+            vec![
+                "spotify:track:t0",
+                "spotify:track:p0",
+                "spotify:track:p1",
+                "spotify:track:p2",
+                "spotify:track:t1",
+                "spotify:track:t2",
+                "spotify:track:t3",
+            ]
+        );
+
+        // RemoveBatch removes p1 (row 5) and t2 (row 2) atomically.
+        host.spotify.lock().log.clear();
+        core.run(&host, Action::RemoveBatch(vec![5, 2])).await.unwrap();
+        assert_eq!(
+            play_uris(&host),
+            vec![
+                "spotify:track:t0",
+                "spotify:track:p0",
+                "spotify:track:p2",
+                "spotify:track:t1",
+                "spotify:track:t3",
+            ]
+        );
+        assert_eq!(core.snapshot().unwrap().priority_count, 2);
+
+        // ClearUpcoming(priority_only = true) drops p0 and p2 while keeping t1 and t3.
+        host.spotify.lock().log.clear();
+        core.run(&host, Action::ClearUpcoming(true)).await.unwrap();
+        assert_eq!(
+            play_uris(&host),
+            vec!["spotify:track:t0", "spotify:track:t1", "spotify:track:t3"]
+        );
+        assert_eq!(core.snapshot().unwrap().priority_count, 0);
+
+        // ClearUpcoming(priority_only = false) leaves only current t0 playing.
+        host.spotify.lock().log.clear();
+        core.run(&host, Action::ClearUpcoming(false)).await.unwrap();
+        assert_eq!(play_uris(&host), vec!["spotify:track:t0"]);
+        assert!(core.snapshot().unwrap().upcoming.is_empty());
+    }
+
+    #[tokio::test]
+    async fn soloist_two_tier_queue_updates_order_and_supersedes_prequeued_track() {
+        let (core, host) = fixture(3, false).await;
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+        core.run(&host, Action::Play).await.unwrap();
+        core.handle_soloist_event(&host, soloist_snapshot("t0", 85_000)).await;
+        core.soloist_tick(&host).await;
+        assert_eq!(host.soloist_commands.lock().last(), Some(&SoloistCommand::AddToQueue("spotify:track:t1".into())));
+        host.soloist_commands.lock().clear();
+
+        // PlayNext inserts p0 ahead of already-prequeued t1.
+        core.run(&host, Action::PlayNext(track("p0"), "search".into())).await.unwrap();
+        let snap = core.snapshot().unwrap();
+        assert_eq!(snap.priority_count, 1);
+        assert_eq!(snap.queue[snap.upcoming[0]].id, "p0");
+
+        // When the daemon enters stale t1, Soloist immediately takes over and plays p0.
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("t1") }).await;
+        assert_eq!(core.snapshot().unwrap().current_uri, "spotify:track:p0");
+        assert_eq!(host.soloist_commands.lock().as_slice(), [SoloistCommand::PlayUri("spotify:track:p0".into())]);
+
+        // Add priority tracks, reorder via MoveUpcoming, and clear priority via ClearUpcoming(true).
+        core.run(&host, Action::PlayNextBatch(vec![track("p1"), track("p2")], "search".into())).await.unwrap();
+        core.run(&host, Action::MoveUpcoming(1, 0, Some(true))).await.unwrap();
+        let reordered = core.snapshot().unwrap();
+        assert_eq!(reordered.priority_count, 2);
+        assert_eq!(reordered.queue[reordered.upcoming[0]].id, "p2");
+        assert_eq!(reordered.queue[reordered.upcoming[1]].id, "p1");
+
+        core.run(&host, Action::ClearUpcoming(true)).await.unwrap();
+        let cleared = core.snapshot().unwrap();
+        assert_eq!(cleared.priority_count, 0);
+        assert_eq!(cleared.queue[cleared.upcoming[0]].id, "t1");
     }
 }

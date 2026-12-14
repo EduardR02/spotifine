@@ -281,8 +281,29 @@ pub async fn add_queue_batch(
     router: State<'_, Arc<PlaybackRouter>>,
     tracks: Vec<Track>,
     context: String,
+    background: Option<bool>,
 ) -> Result<(), String> {
-    router.run(&app, PlaybackAction::AddBatch(tracks, context)).await
+    router.run(&app, PlaybackAction::AddBatch(tracks, context, background.unwrap_or(false))).await
+}
+
+#[tauri::command]
+pub async fn play_next(
+    app: AppHandle,
+    router: State<'_, Arc<PlaybackRouter>>,
+    track: Track,
+    context: String,
+) -> Result<(), String> {
+    router.run(&app, PlaybackAction::PlayNext(track, context)).await
+}
+
+#[tauri::command]
+pub async fn play_next_batch(
+    app: AppHandle,
+    router: State<'_, Arc<PlaybackRouter>>,
+    tracks: Vec<Track>,
+    context: String,
+) -> Result<(), String> {
+    router.run(&app, PlaybackAction::PlayNextBatch(tracks, context)).await
 }
 
 #[tauri::command]
@@ -295,6 +316,15 @@ pub async fn remove_queue(
 }
 
 #[tauri::command]
+pub async fn remove_queue_batch(
+    app: AppHandle,
+    router: State<'_, Arc<PlaybackRouter>>,
+    indices: Vec<usize>,
+) -> Result<(), String> {
+    router.run(&app, PlaybackAction::RemoveBatch(indices)).await
+}
+
+#[tauri::command]
 pub async fn move_queue(
     app: AppHandle,
     router: State<'_, Arc<PlaybackRouter>>,
@@ -302,6 +332,26 @@ pub async fn move_queue(
     to: usize,
 ) -> Result<(), String> {
     router.run(&app, PlaybackAction::Move(from, to)).await
+}
+
+#[tauri::command]
+pub async fn move_upcoming(
+    app: AppHandle,
+    router: State<'_, Arc<PlaybackRouter>>,
+    from: usize,
+    to: usize,
+    target_priority: Option<bool>,
+) -> Result<(), String> {
+    router.run(&app, PlaybackAction::MoveUpcoming(from, to, target_priority)).await
+}
+
+#[tauri::command]
+pub async fn clear_upcoming(
+    app: AppHandle,
+    router: State<'_, Arc<PlaybackRouter>>,
+    priority_only: Option<bool>,
+) -> Result<(), String> {
+    router.run(&app, PlaybackAction::ClearUpcoming(priority_only.unwrap_or(false))).await
 }
 
 #[tauri::command]
@@ -1238,6 +1288,16 @@ pub async fn set_normalisation(
 ) -> Result<AppSettings, String> {
     let settings = update_app_settings_async(move |settings| settings.normalisation = enabled).await?;
     client.set_normalisation(enabled).await?;
+    Ok(settings)
+}
+
+#[tauri::command]
+pub async fn set_freshness_shuffle(
+    client: State<'_, Arc<EngineHost>>,
+    enabled: bool,
+) -> Result<AppSettings, String> {
+    let settings = update_app_settings_async(move |settings| settings.freshness_shuffle = enabled).await?;
+    client.set_freshness_shuffle(enabled).await?;
     Ok(settings)
 }
 

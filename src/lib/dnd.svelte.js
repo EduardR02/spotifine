@@ -10,6 +10,7 @@ export const trackDrag = $state({
   uri: "",
   sourcePlaylistId: null,
   sourceIndex: -1,
+  sourceListEl: null,
   listEl: null,
   slot: -1,
 });
@@ -62,7 +63,7 @@ export function pressTrack(ctx) {
 function hold(kind, ctx, e) {
   press = {
     kind, active: false, ctx, pointerId: e.pointerId, rowEl: ctx.rowEl,
-    startX: e.clientX, startY: e.clientY, grabX: 0, grabY: 0, dropRow: null, railTarget: undefined,
+    startX: e.clientX, startY: e.clientY, grabX: 0, grabY: 0, dropRow: null, dropQueue: null, railTarget: undefined,
   };
   window.addEventListener("pointermove", onPressMove);
   window.addEventListener("pointerup", onPressUp);
@@ -159,7 +160,7 @@ function activate() {
 
   Object.assign(trackDrag, {
     active: true, track: ctx.track, uri: ctx.track.uri,
-    sourcePlaylistId: ctx.playlistId ?? null, sourceIndex: ctx.index, listEl: null, slot: -1,
+    sourcePlaylistId: ctx.playlistId ?? null, sourceIndex: ctx.index, sourceListEl: ctx.ownerEl ?? null, listEl: null, slot: -1,
   });
 
   scrollers = [];
@@ -227,25 +228,37 @@ function hitTest(x, y, held = press) {
   let zoneEl = null;
   let slot = -1;
   for (const z of zones) {
-    if (!z.el.isConnected || z.el !== held?.ctx.ownerEl) continue;
-    const r = z.el.getBoundingClientRect();
-    if (x < r.left || x > r.right || y < r.top || y >= r.bottom) continue;
+    if (!z.el.isConnected) continue;
+    const sameZone = z.el === held?.ctx.ownerEl;
     const meta = z.meta();
-    if (meta.source !== held.ctx.source) continue;
-    const from = meta.indexOf(held.ctx.occurrence, held.ctx.multiplicity);
-    if (meta.canReorder && meta.length > 0 && from >= 0) {
-      trackDrag.sourceIndex = from;
-      const last = meta.length - 1;
-      const raw = Math.round((y - r.top) / ROW_H);
-      if (raw <= from) slot = Math.max(0, Math.min(last, raw));
-      else if (raw === from + 1) slot = Math.min(last, from + 1);
-      else slot = Math.max(0, Math.min(last, raw - 1));
+    const siblingZone = !sameZone && !!held?.ctx.reorderGroup && meta.reorderGroup === held.ctx.reorderGroup;
+    if (!sameZone && !siblingZone) continue;
+    const r = z.el.getBoundingClientRect();
+    if (x < r.left || x > r.right || y < r.top || y > r.bottom) continue;
+    if (sameZone) {
+      if (meta.source !== held.ctx.source) continue;
+      const from = meta.indexOf(held.ctx.occurrence, held.ctx.multiplicity);
+      if (meta.canReorder && meta.length > 0 && from >= 0) {
+        trackDrag.sourceIndex = from;
+        const last = meta.length - 1;
+        const raw = Math.round((y - r.top) / ROW_H);
+        if (raw <= from) slot = Math.max(0, Math.min(last, raw));
+        else if (raw === from + 1) slot = Math.min(last, from + 1);
+        else slot = Math.max(0, Math.min(last, raw - 1));
+        zoneEl = z.el;
+      }
+      break;
+    } else if (meta.canReorder) {
+      slot = Math.max(0, Math.min(meta.length, Math.round((y - r.top) / ROW_H)));
       zoneEl = z.el;
+      break;
     }
-    break;
   }
-  const dropRow = zoneEl ? null : (document.elementFromPoint(x, y)?.closest?.(".lib-row[data-pid]") ?? null);
-  return { zoneEl, slot, dropRow };
+  const under = zoneEl ? null : document.elementFromPoint(x, y);
+  const canDropPlaylist = !!held?.ctx.track?.uri?.startsWith("spotify:track:");
+  const dropRow = canDropPlaylist ? (under?.closest?.(".lib-row[data-pid]") ?? null) : null;
+  const dropQueue = dropRow ? null : (under?.closest?.("[data-drop-queue]") ?? null);
+  return { zoneEl, slot, dropRow, dropQueue };
 }
 
 function scheduleFrame() {
@@ -281,10 +294,11 @@ function frame(now) {
     const target = railTargetAt(press, pointerX, pointerY);
     if (railDrag.target !== target) railDrag.target = target;
   } else {
-    const { zoneEl, slot, dropRow } = hitTest(pointerX, pointerY);
+    const { zoneEl, slot, dropRow, dropQueue } = hitTest(pointerX, pointerY);
     if (trackDrag.listEl !== zoneEl) trackDrag.listEl = zoneEl;
     if (trackDrag.slot !== slot) trackDrag.slot = slot;
     press.dropRow = dropRow;
+    press.dropQueue = dropQueue;
   }
 
   positionGhost();
@@ -335,6 +349,7 @@ function endDrag(commit) {
     d.listEl = hit.zoneEl;
     d.slot = hit.slot;
     p.dropRow = hit.dropRow;
+    p.dropQueue = hit.dropQueue;
     let matched = null;
     if (d.listEl) for (const z of zones) if (z.el === d.listEl) { matched = z; break; }
     if (matched && matched === source) {
@@ -345,6 +360,14 @@ function endDrag(commit) {
         meta.run(from, to);
         outcome = "reorder";
       }
+    } else if (matched && matched !== source) {
+      const sourceMeta = source.meta();
+      const targetMeta = matched.meta();
+      const from = sourceMeta.indexOf(p.ctx.occurrence, p.ctx.multiplicity);
+      if (sourceMeta.runCross && from >= 0 && d.slot >= 0 && d.slot <= targetMeta.length) {
+        sourceMeta.runCross(from, targetMeta.groupOffset ?? 0, d.slot);
+        outcome = "reorder";
+      }
     } else if (p.dropRow) {
       const pid = p.dropRow.dataset.pid;
       const target = library.find((pl) => pl.id === pid);
@@ -352,10 +375,13 @@ function endDrag(commit) {
         commitToPlaylist(target, d.uri, p.dropRow);
         outcome = "playlist";
       }
+    } else if (p.dropQueue && d.track) {
+      commitToQueue(d.track, p.ctx.queueSource ?? "", p.dropQueue);
+      outcome = "queue";
     }
   }
 
-  Object.assign(d, { active: false, track: null, uri: "", sourcePlaylistId: null, sourceIndex: -1, listEl: null, slot: -1 });
+  Object.assign(d, { active: false, track: null, uri: "", sourcePlaylistId: null, sourceIndex: -1, sourceListEl: null, listEl: null, slot: -1 });
   if (wasActive) {
     document.documentElement.classList.remove("dragging-track");
     retireGhost(outcome === "cancel" ? "return" : "dissolve");
@@ -391,6 +417,25 @@ function commitToPlaylist(target, uri, rowEl) {
     .catch((reason) => {
       ui.error = `Could not add to ${target.name}. ${reason instanceof Error ? reason.message : String(reason ?? "")}`.trim();
     });
+}
+
+function commitToQueue(track, context, targetEl) {
+  api.addQueue(track, context)
+    .then(() => {
+      if (targetEl?.isConnected) pulseAccent(targetEl);
+    })
+    .catch((reason) => {
+      ui.error = `Could not add to queue. ${reason instanceof Error ? reason.message : String(reason ?? "")}`.trim();
+    });
+}
+
+function pulseAccent(el) {
+  try {
+    el.animate(
+      [{ background: "color-mix(in srgb, var(--accent) 22%, transparent)" }, { background: "rgba(255,255,255,0)" }],
+      { duration: 550, easing: "ease-out" },
+    );
+  } catch { /* animations unsupported */ }
 }
 
 function pulse(rowEl) {

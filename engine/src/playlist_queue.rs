@@ -100,6 +100,9 @@ pub(super) struct PlaylistRun {
     pub repeat: RepeatMode,
     pub shuffle_pool: Vec<usize>,
     pub history: VecDeque<usize>,
+    pub priority_queue: VecDeque<usize>,
+    pub priority_rows: Vec<usize>,
+    pub context_anchor: Option<usize>,
 }
 
 
@@ -113,6 +116,9 @@ struct PlaylistStateRef<'a> {
     repeat: RepeatMode,
     shuffle_pool: &'a [usize],
     history: &'a VecDeque<usize>,
+    priority_queue: &'a VecDeque<usize>,
+    priority_rows: &'a [usize],
+    context_anchor: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +131,12 @@ struct PlaylistState {
     repeat: RepeatMode,
     shuffle_pool: Vec<usize>,
     history: VecDeque<usize>,
+    #[serde(default)]
+    priority_queue: VecDeque<usize>,
+    #[serde(default)]
+    priority_rows: Vec<usize>,
+    #[serde(default)]
+    context_anchor: Option<usize>,
 }
 
 pub(super) struct ResolvedRun {
@@ -137,13 +149,17 @@ pub(super) struct ResolvedRun {
     pub repeat: RepeatMode,
     pub shuffle_pool: Vec<usize>,
     pub history: VecDeque<usize>,
+    pub priority_queue: VecDeque<usize>,
+    pub priority_rows: Vec<usize>,
+    pub context_anchor: Option<usize>,
 }
 
 impl PlaylistRun {
     fn valid(&self) -> bool {
         let len = self.rows.len();
         !self.origins.id.is_empty() && len == self.origins.ranks.len() && self.current < len
-            && self.shuffle_pool.iter().chain(&self.history).all(|&index| index < len)
+            && self.shuffle_pool.iter().chain(&self.history).chain(&self.priority_queue).chain(&self.priority_rows).all(|&index| index < len)
+            && self.context_anchor.is_none_or(|anchor| anchor <= len)
     }
 
     pub fn resolve(
@@ -180,6 +196,15 @@ impl PlaylistRun {
         resolve_edits(&mut rows);
         let mut pool: Vec<_> = self.shuffle_pool.iter().copied().filter_map(map)
             .filter(|&index| !rows[index].unavailable).collect();
+        let mut priority_queue: VecDeque<usize> = self.priority_queue.iter().copied().filter_map(map)
+            .filter(|&index| !rows[index].unavailable).collect();
+        let priority_rows: Vec<usize> = self.priority_rows.iter().copied().filter_map(map).collect();
+        let mut context_anchor = self.context_anchor.map(|anchor| {
+            let clamped = anchor.min(self.rows.len());
+            remap.as_ref().map_or(clamped, |remap| {
+                remap[..clamped].iter().filter(|slot| slot.is_some()).count()
+            })
+        });
         let old_loop = self.rows[self.current].effective_edit.as_ref().and_then(|edit| edit.loop_range);
         let mapped_current = map(self.current);
         let retained_current = mapped_current.filter(|&index| preview_restore || eligible(&rows[index]));
@@ -206,13 +231,24 @@ impl PlaylistRun {
         });
         let (current, position) = if let Some(continuation) = continuation {
             continuation
+        } else if let Some(pos) = priority_queue.iter().position(|&index| eligible(&rows[index])) {
+            let next = priority_queue[pos];
+            priority_queue.drain(..=pos);
+            if context_anchor.is_none() && !self.priority_rows.contains(&self.current) {
+                let next_after = self.current + 1;
+                context_anchor = Some(remap.as_ref().map_or(next_after, |remap| {
+                    remap[..next_after.min(remap.len())].iter().filter(|slot| slot.is_some()).count()
+                }));
+            }
+            (next, None)
         } else if self.shuffle {
+            context_anchor = None;
             let mut offset = pool.iter().rposition(|&index| eligible(&rows[index]));
             if offset.is_none() && self.repeat == RepeatMode::Context {
                 // Match a live fresh lap: keep skipped rows, but don't immediately repeat the incumbent.
                 pool.clear();
                 pool.extend((0..rows.len()).filter(|&index| {
-                    Some(index) != mapped_current && !rows[index].unavailable
+                    Some(index) != mapped_current && !rows[index].unavailable && !priority_rows.contains(&index)
                 }));
                 for index in (1..pool.len()).rev() {
                     pool.swap(index, next_random(random_state) as usize % (index + 1));
@@ -226,13 +262,19 @@ impl PlaylistRun {
             };
             (next, None)
         } else {
-            let next = (self.current + 1..self.rows.len())
-                .chain((0..self.current).take(if self.repeat == RepeatMode::Context { self.current } else { 0 }))
-                .filter_map(map)
-                .find(|&index| eligible(&rows[index]))
+            let start = context_anchor.take().unwrap_or_else(|| {
+                let next_after = self.current + 1;
+                remap.as_ref().map_or(next_after, |remap| {
+                    remap[..next_after.min(remap.len())].iter().filter(|slot| slot.is_some()).count()
+                })
+            }).min(rows.len());
+            let next = (start..rows.len())
+                .chain((0..start).take(if self.repeat == RepeatMode::Context { start } else { 0 }))
+                .find(|&index| !priority_rows.contains(&index) && eligible(&rows[index]))
                 .or_else(|| if self.repeat == RepeatMode::Context { retained_current } else { None })?;
             (next, None)
         };
+        priority_queue.retain(|&index| index != current);
         let history = self.history.iter().copied().filter_map(map).collect();
         let (position_ms, loop_pass) = position.unwrap_or_else(|| {
             let row = &rows[current];
@@ -249,6 +291,9 @@ impl PlaylistRun {
             repeat: self.repeat,
             shuffle_pool: pool,
             history,
+            priority_queue,
+            priority_rows,
+            context_anchor,
         })
     }
 }
@@ -516,6 +561,9 @@ fn read_run(root: &Path, id: &str) -> Result<PlaylistRun, String> {
         repeat: state.repeat,
         shuffle_pool: state.shuffle_pool,
         history: state.history,
+        priority_queue: state.priority_queue,
+        priority_rows: state.priority_rows,
+        context_anchor: state.context_anchor,
     };
     if run.origins.id != id || !run.valid() {
         return Err(format!("invalid playlist checkpoint for {id}"));
@@ -559,6 +607,9 @@ fn write_bookmarks(root: &Path, previous: &Bookmarks, latest: &Bookmarks) -> Res
             repeat: run.repeat,
             shuffle_pool: &run.shuffle_pool,
             history: &run.history,
+            priority_queue: &run.priority_queue,
+            priority_rows: &run.priority_rows,
+            context_anchor: run.context_anchor,
         };
         write_json(&state_path(root, &run.origins.id), &state)?;
     }

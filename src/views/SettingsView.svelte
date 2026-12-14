@@ -249,6 +249,14 @@
       apply: (v) => api.setNormalisation(v),
     },
     {
+      key: "freshnessShuffle",
+      field: "freshness_shuffle",
+      title: "Freshness-aware shuffle",
+      description: "Prefer songs you haven't heard recently when shuffling, while keeping playback random. Takes effect on the next shuffle.",
+      fallback: "Could not update freshness-aware shuffle.",
+      apply: (v) => api.setFreshnessShuffle(v),
+    },
+    {
       key: "launchAtLogin",
       field: "launch_at_login",
       title: "Launch at login",

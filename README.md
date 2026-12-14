@@ -127,14 +127,13 @@ Some extra things I added because we control playback here:
 - Cut a section out of a song, or loop an exact range. Set per playlist, edited
   in a waveform view.
 - Playback speed from 0.5× to 4×.
-- Listening history for playback through the built-in engine on this computer,
+- Listening history for playback on this computer (both Built-in and Soloist),
   kept locally. Spotify's listening history is not imported.
 - A mark on songs that are already in the local audio cache.
 
 The built-in engine reports listening activity to Spotify by default. You can
 turn that reporting off in Settings (**Listening history & personalization**)
-without affecting local history. Soloist reports directly to Spotify and does
-not add plays to Spotifine's local history.
+without affecting local history. Soloist reports directly to Spotify.
 
 Canvas, the short looping video some songs have, is an account setting on
 Spotify's side. Spotifine shows it whenever it's on for your account.

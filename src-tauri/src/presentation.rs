@@ -54,6 +54,7 @@ const REFUSED: &[&str] = &[
     "set_launch_at_login",
     "set_minimize_to_tray",
     "set_spotify_listening_enabled",
+    "set_freshness_shuffle",
     "set_devices_enabled",
     "set_playback_backend",
     "soloist_set_api_key",
@@ -304,7 +305,7 @@ pub(crate) mod tests {
     fn writes_are_refused_only_while_presenting() {
         assert!(!refuses("create_playlist"), "an ordinary run refuses nothing");
         let _presenting = Installed::new("Alex", Vec::new());
-        for command in ["create_playlist", "personal_api_set_saved", "logout", "clear_history", "touch_playlist"] {
+        for command in ["create_playlist", "personal_api_set_saved", "logout", "clear_history", "touch_playlist", "set_freshness_shuffle"] {
             assert!(refuses(command), "{command} is refused");
         }
         for command in ["play_queue", "browse_playlist", "search", "get_history", "set_volume"] {
@@ -323,7 +324,8 @@ pub(crate) mod tests {
         "play_playlist_row",
         "playlist_queue_status", "resume_playlist_queue", "play_only_track",
         "preview_track_edit", "restore_preview", "play_queue_index", "add_queue", "add_queue_batch",
-        "remove_queue", "move_queue", "get_history", "get_track_waveform", "cancel_track_waveform",
+        "play_next", "play_next_batch", "remove_queue", "remove_queue_batch", "move_queue",
+        "move_upcoming", "clear_upcoming", "get_history", "get_track_waveform", "cancel_track_waveform",
         "get_track_edit", "save_track_edit", "delete_track_edit", "set_playlist_track_edit_enabled",
         "set_playlist_track_excluded", "search", "browse_playlist", "hydrate_library_covers",
         "browse_radio", "browse_playlist_recommendations", "browse_track", "browse_album",

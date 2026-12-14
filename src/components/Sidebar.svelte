@@ -458,7 +458,13 @@
     <button class="nav-item" class:active={route.name === "library"} onclick={() => navigate("library")}>
       <span class="nav-mark"><Icon name="note" size={12} /></span><span>Home</span>
     </button>
-    <button class="nav-item" class:active={route.name === "queue"} onclick={() => navigate("queue")}>
+    <button
+      class="nav-item"
+      class:active={route.name === "queue"}
+      class:droppable-queue={trackDrag.active}
+      data-drop-queue="true"
+      onclick={() => navigate("queue")}
+    >
       <Icon name="queue" size={17} /><span>Queue</span>
       {#if upNextCount}<span class="nav-count">{upNextCount}</span>{/if}
     </button>
