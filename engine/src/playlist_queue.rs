@@ -199,6 +199,7 @@ impl PlaylistRun {
         let mut priority_queue: VecDeque<usize> = self.priority_queue.iter().copied().filter_map(map)
             .filter(|&index| !rows[index].unavailable).collect();
         let priority_rows: Vec<usize> = self.priority_rows.iter().copied().filter_map(map).collect();
+        let priority_set: std::collections::HashSet<usize> = priority_rows.iter().copied().collect();
         let mut context_anchor = self.context_anchor.map(|anchor| {
             let clamped = anchor.min(self.rows.len());
             remap.as_ref().map_or(clamped, |remap| {
@@ -229,7 +230,11 @@ impl PlaylistRun {
             });
             Some((index, Some((position, pass))))
         });
+        let retained_bg_current = retained_current.filter(|index| !priority_set.contains(index));
         let (current, position) = if let Some(continuation) = continuation {
+            if !priority_set.contains(&continuation.0) {
+                context_anchor = None;
+            }
             continuation
         } else if let Some(pos) = priority_queue.iter().position(|&index| eligible(&rows[index])) {
             let next = priority_queue[pos];
@@ -248,7 +253,7 @@ impl PlaylistRun {
                 // Match a live fresh lap: keep skipped rows, but don't immediately repeat the incumbent.
                 pool.clear();
                 pool.extend((0..rows.len()).filter(|&index| {
-                    Some(index) != mapped_current && !rows[index].unavailable && !priority_rows.contains(&index)
+                    Some(index) != mapped_current && !rows[index].unavailable && !priority_set.contains(&index)
                 }));
                 for index in (1..pool.len()).rev() {
                     pool.swap(index, next_random(random_state) as usize % (index + 1));
@@ -257,7 +262,7 @@ impl PlaylistRun {
             }
             let next = match offset {
                 Some(offset) => pool.remove(offset),
-                None if self.repeat == RepeatMode::Context => retained_current?,
+                None if self.repeat == RepeatMode::Context => retained_bg_current?,
                 None => return None,
             };
             (next, None)
@@ -270,8 +275,8 @@ impl PlaylistRun {
             }).min(rows.len());
             let next = (start..rows.len())
                 .chain((0..start).take(if self.repeat == RepeatMode::Context { start } else { 0 }))
-                .find(|&index| !priority_rows.contains(&index) && eligible(&rows[index]))
-                .or_else(|| if self.repeat == RepeatMode::Context { retained_current } else { None })?;
+                .find(|&index| !priority_set.contains(&index) && eligible(&rows[index]))
+                .or_else(|| if self.repeat == RepeatMode::Context { retained_bg_current } else { None })?;
             (next, None)
         };
         priority_queue.retain(|&index| index != current);
@@ -631,4 +636,48 @@ fn write_bookmarks(root: &Path, previous: &Bookmarks, latest: &Bookmarks) -> Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(id: &str) -> Track {
+        Track {
+            id: id.to_owned(),
+            uri: format!("spotify:track:{id}"),
+            name: id.to_owned(),
+            duration_ms: 100_000,
+            ..Track::default()
+        }
+    }
+
+    #[test]
+    fn resolve_under_context_repeat_never_repeats_finished_priority_row() {
+        for shuffle in [false, true] {
+            let run = PlaylistRun {
+                origins: PlaylistOrigins {
+                    id: "pl".to_owned(),
+                    ranks: vec![None],
+                },
+                rows: Arc::from(vec![track("prio")]),
+                current: 0,
+                position_ms: 100_000, // finished
+                loop_pass: 1,
+                shuffle,
+                repeat: RepeatMode::Context,
+                shuffle_pool: Vec::new(),
+                history: VecDeque::new(),
+                priority_queue: VecDeque::new(),
+                priority_rows: vec![0],
+                context_anchor: Some(0),
+            };
+            let mut rng = 42u64;
+            let resolved = run.resolve(None, false, |_| {}, |t| !t.unavailable, &mut rng);
+            assert!(
+                resolved.is_none(),
+                "finished priority row must not repeat as playlist context (shuffle={shuffle})"
+            );
+        }
+    }
 }

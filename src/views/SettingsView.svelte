@@ -344,7 +344,8 @@
 
   $effect(() => { refreshCacheStats().catch(() => {}); });
   $effect(() => {
-    refreshAudioOutputs();
+    if (!settingsState.loaded || soloistActive) return;
+    untrack(() => { refreshAudioOutputs(); });
     return () => { audioOutputsGeneration++; };
   });
 </script>

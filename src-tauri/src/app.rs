@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -844,7 +844,9 @@ fn settings_path() -> PathBuf {
     data_dir().join("settings.json")
 }
 
-static SETTINGS_DIRTY: AtomicBool = AtomicBool::new(false);
+static SETTINGS_GEN: AtomicU64 = AtomicU64::new(0);
+static SETTINGS_PERSISTED_GEN: AtomicU64 = AtomicU64::new(0);
+static SETTINGS_DISK_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 static SETTINGS: LazyLock<Mutex<AppSettings>> = LazyLock::new(|| {
     let mut settings: AppSettings = std::fs::read(settings_path())
@@ -922,39 +924,52 @@ fn write_settings_file(settings: &AppSettings) -> Result<(), String> {
 }
 
 pub fn update_app_settings(change: impl FnOnce(&mut AppSettings)) -> Result<AppSettings, String> {
+    let _disk = SETTINGS_DISK_LOCK.lock();
     let mut guard = SETTINGS.lock();
     let mut next = guard.clone();
     change(&mut next);
-    let dirty = SETTINGS_DIRTY.load(Ordering::Acquire);
-    if next == *guard && !dirty { return Ok(effective(next)); }
+    let current_gen = SETTINGS_GEN.load(Ordering::Acquire);
+    let persisted_gen = SETTINGS_PERSISTED_GEN.load(Ordering::Acquire);
+    if next == *guard && current_gen == persisted_gen {
+        return Ok(effective(next));
+    }
     write_settings_file(&next)?;
-    SETTINGS_DIRTY.store(false, Ordering::Release);
+    let next_gen = current_gen.wrapping_add(1);
     *guard = next.clone();
+    SETTINGS_GEN.store(next_gen, Ordering::Release);
+    SETTINGS_PERSISTED_GEN.store(next_gen, Ordering::Release);
     Ok(effective(next))
 }
 
-/// Updates settings in memory and marks them dirty for a coalesced background flush
-/// (used for live volume slider ticks so dragging never spams `fsync`).
+/// Updates settings in memory and advances the generation for a coalesced background flush
+/// (used for live volume slider ticks so dragging never spams `fsync` or blocks on disk I/O).
 pub fn update_app_settings_deferred(change: impl FnOnce(&mut AppSettings) -> bool) -> bool {
     let mut guard = SETTINGS.lock();
     if change(&mut guard) {
-        SETTINGS_DIRTY.store(true, Ordering::Release);
+        SETTINGS_GEN.fetch_add(1, Ordering::AcqRel);
         true
     } else {
         false
     }
 }
 
-/// Persists any deferred in-memory settings changes once cleanly.
+/// Persists any deferred in-memory settings changes once cleanly, serialized with
+/// `update_app_settings` so stale snapshots can never overwrite newer settings on disk.
 pub fn flush_app_settings() -> Result<(), String> {
-    if !SETTINGS_DIRTY.swap(false, Ordering::AcqRel) {
+    if SETTINGS_GEN.load(Ordering::Acquire) == SETTINGS_PERSISTED_GEN.load(Ordering::Acquire) {
         return Ok(());
     }
-    let snapshot = SETTINGS.lock().clone();
-    if let Err(error) = write_settings_file(&snapshot) {
-        SETTINGS_DIRTY.store(true, Ordering::Release);
-        return Err(error);
-    }
+    let _disk = SETTINGS_DISK_LOCK.lock();
+    let (snapshot, gen) = {
+        let guard = SETTINGS.lock();
+        let gen = SETTINGS_GEN.load(Ordering::Acquire);
+        if gen == SETTINGS_PERSISTED_GEN.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        (guard.clone(), gen)
+    };
+    write_settings_file(&snapshot)?;
+    SETTINGS_PERSISTED_GEN.store(gen, Ordering::Release);
     Ok(())
 }
 

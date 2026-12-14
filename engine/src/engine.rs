@@ -3467,6 +3467,8 @@ impl Engine {
         }
         if !self.priority_rows.contains(&target) {
             self.context_anchor = None;
+        } else if departed != target && !self.priority_rows.contains(&departed) {
+            self.context_anchor = Some(departed);
         }
     }
 
@@ -3643,7 +3645,28 @@ impl Engine {
 
     fn play(&mut self) -> Result<bool, String> {
         if self.state.current_index.is_none() {
-            return Err("the queue has no current track".to_owned());
+            let mut promoted = None;
+            while let Some(next) = self.priority_queue.pop_front() {
+                if self.automatic_track_eligible(next) {
+                    promoted = Some(next);
+                    break;
+                }
+            }
+            let promoted = promoted.or_else(|| {
+                (0..self.state.queue.len()).find(|&index| {
+                    !self.priority_rows.contains(&index) && self.automatic_track_eligible(index)
+                })
+            });
+            let Some(index) = promoted else {
+                return Err("the queue has no current track".to_owned());
+            };
+            self.state.current_index = Some(index);
+            self.state.duration_ms = self.state.queue[index].duration_ms;
+            self.refresh_current_playlist_edit();
+            self.update_transport_position(0);
+            self.current_needs_load = true;
+            self.repair_shuffle_pool(Some);
+            self.order_changed();
         }
         if self.player.is_none() && (self.audio_unavailable.is_some()
             || self.auth_running || self.awaiting_transport_retry)
@@ -4150,6 +4173,7 @@ impl Engine {
             *queued = mapped;
             true
         });
+        let current_was_priority = current.is_some_and(|c| self.priority_rows.contains(&c));
         self.priority_rows = std::mem::take(&mut self.priority_rows)
             .into_iter()
             .filter_map(remap)
@@ -4178,10 +4202,23 @@ impl Engine {
                 self.clear_error();
             }
             Some(old_current) if current_removed => {
-                let new_pos = old_current - prefix_removed[old_current];
-                let start = new_pos.min(self.state.queue.len() - 1);
-                let replacement =
-                    first_automatic_wrapping(&self.state.queue, start, &self.track_edits);
+                let mut replacement = None;
+                while let Some(next) = self.priority_queue.pop_front() {
+                    if self.automatic_track_eligible(next) {
+                        replacement = Some(next);
+                        break;
+                    }
+                }
+                if replacement.is_some() && self.context_anchor.is_none() && !current_was_priority {
+                    self.context_anchor = Some(old_current - prefix_removed[old_current]);
+                }
+                let replacement = replacement.or_else(|| {
+                    let start = self
+                        .context_anchor
+                        .unwrap_or_else(|| old_current - prefix_removed[old_current])
+                        .min(self.state.queue.len() - 1);
+                    first_automatic_wrapping(&self.state.queue, start, &self.track_edits)
+                });
                 self.state.current_index = replacement;
                 if let Some(rep) = replacement {
                     self.priority_queue.retain(|&row| row != rep);
@@ -4381,6 +4418,13 @@ impl Engine {
                     Ok(true)
                 } else {
                     if bg.is_empty() {
+                        if self.context_anchor.is_some_and(|a| moved_row < a) {
+                            self.context_anchor = Some(moved_row);
+                        } else if self.context_anchor.is_none() {
+                            if let Some(cur) = self.state.current_index.filter(|&c| moved_row < c) {
+                                return self.move_queue(moved_row, cur);
+                            }
+                        }
                         self.order_changed();
                         self.preload_next();
                         return Ok(true);
@@ -4394,6 +4438,9 @@ impl Engine {
                         if Some(last_bg) == self.state.current_index { adj } else { adj + 1 }
                     };
                     if moved_row == dest {
+                        if bg_slot == 0 && self.context_anchor.is_some_and(|a| dest < a) {
+                            self.context_anchor = Some(dest);
+                        }
                         self.order_changed();
                         self.preload_next();
                         Ok(true)
@@ -4433,7 +4480,33 @@ impl Engine {
                     } else {
                         adj_to
                     };
-                    self.move_queue(moved_row, dest)
+                    if moved_row == dest {
+                        if to == p_count && self.context_anchor.is_some_and(|a| dest < a) {
+                            self.context_anchor = Some(dest);
+                            self.order_changed();
+                            self.preload_next();
+                            Ok(true)
+                        } else if from == p_count && from < to && self.context_anchor.is_some() {
+                            if let Some(&next_anchor) = upcoming.get(p_count + 1) {
+                                self.context_anchor = Some(next_anchor);
+                                self.order_changed();
+                                self.preload_next();
+                                Ok(true)
+                            } else {
+                                Ok(false)
+                            }
+                        } else {
+                            Ok(false)
+                        }
+                    } else {
+                        let changed = self.move_queue(moved_row, dest)?;
+                        if to == p_count && self.context_anchor.is_some_and(|a| dest < a) {
+                            self.context_anchor = Some(dest);
+                            self.order_changed();
+                            self.preload_next();
+                        }
+                        Ok(changed)
+                    }
                 }
             }
         }
@@ -4852,7 +4925,9 @@ impl Engine {
         {
             return None;
         }
-        self.state.current_index.filter(|&index| self.automatic_track_eligible(index))
+        self.state
+            .current_index
+            .filter(|&index| !self.priority_rows.contains(&index) && self.automatic_track_eligible(index))
     }
 
     fn next_shuffle_offset(&self) -> Option<usize> {
@@ -5025,6 +5100,13 @@ impl Engine {
         let mut best_score = f64::INFINITY;
         let mut tie_count = 0u64;
 
+        let current_artist = self
+            .state
+            .current_index
+            .and_then(|idx| self.state.queue.get(idx))
+            .and_then(primary_artist)
+            .map(str::to_owned);
+
         for _ in 0..FRESHNESS_CANDIDATES {
             for pos in 0..prefix_len {
                 let pick = pos + (self.next_random() as usize) % (len - pos);
@@ -5033,7 +5115,7 @@ impl Engine {
             }
 
             let mut score = 0.0_f64;
-            let mut prev_artist: Option<&str> = None;
+            let mut prev_artist: Option<&str> = current_artist.as_deref();
             for pos in 0..prefix_len {
                 let track = &self.state.queue[self.shuffle_pool[pos]];
                 let pos_weight = pos_weights[pos];
@@ -5043,7 +5125,7 @@ impl Engine {
                     score += recency * pos_weight;
                 }
                 let artist = primary_artist(track);
-                if pos > 0 && artist.is_some() && artist == prev_artist {
+                if artist.is_some() && artist == prev_artist {
                     score += FRESHNESS_ARTIST_CLUMP_PENALTY * pos_weight;
                 }
                 prev_artist = artist;
@@ -10414,5 +10496,111 @@ mod tests {
         assert!(i_auth_rx.try_recv().is_err(), "idle paused engine must not trigger a rebuild");
         assert!(!idle.state.playing);
         assert_eq!(crate::audio::selected_output_device(), None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn two_tier_queue_audit_regressions_play_previous_remove_and_anchored_moves() {
+        // 1. play() on an idle queue populated via add_queue/play_next promotes from priority_queue.
+        let (mut idle_q, _probe, _events) = engine_with_player();
+        idle_q.state.queue.clear();
+        idle_q.state.current_index = None;
+        idle_q.add_queue(valid_track("p0"), "search".into()).unwrap();
+        idle_q.add_queue(valid_track("p1"), "search".into()).unwrap();
+        assert_eq!(idle_q.state.current_index, None);
+        assert_eq!(idle_q.play(), Ok(true));
+        assert_eq!(idle_q.state.current_index, Some(0));
+        assert_eq!(idle_q.state.queue[0].name, "p0");
+        assert_eq!(idle_q.upcoming_indices_with_priority(), (vec![1], 1));
+
+        // 2. Stepping Previous from a background track back to a priority track saves context_anchor.
+        let (mut prev_eng, _) = test_engine();
+        prev_eng.state.queue = vec![valid_track("bg0"), valid_track("bg1"), valid_track("bg2")];
+        prev_eng.state.current_index = Some(0);
+        prev_eng.play_next(valid_track("p0"), "s".into()).unwrap(); // row 3
+        let p0 = prev_eng.take_next_index_with_skip(true, false).unwrap();
+        prev_eng.history.push_back(0);
+        prev_eng.state.current_index = Some(p0);
+        let bg1 = prev_eng.take_next_index_with_skip(true, false).unwrap();
+        assert_eq!(bg1, 1);
+        prev_eng.history.push_back(p0);
+        prev_eng.state.current_index = Some(bg1);
+        assert_eq!(prev_eng.context_anchor, None);
+
+        // Return from bg1 (1) back to p0 (3): anchor must become Some(1) so next resumes at bg1.
+        prev_eng.return_departed_on_previous(bg1, p0);
+        prev_eng.state.current_index = Some(p0);
+        assert_eq!(prev_eng.context_anchor, Some(1));
+        assert_eq!(prev_eng.upcoming_indices_with_priority(), (vec![1, 2], 0));
+
+        // 3. Removing current context track while priority_queue is non-empty promotes priority AND anchors context.
+        let (mut rem, _probe, _events) = engine_with_player();
+        rem.state.queue = vec![valid_track("bg0"), valid_track("bg1"), valid_track("bg2")];
+        rem.state.current_index = Some(0);
+        rem.play_next(valid_track("p0"), "s".into()).unwrap(); // row 3
+        assert_eq!(rem.remove_queue_batch(vec![0]), Ok(true));
+        assert_eq!(rem.state.current_index.map(|i| rem.state.queue[i].name.as_str()), Some("p0"));
+        assert_eq!(rem.context_anchor, Some(0));
+        let (up, pc) = rem.upcoming_indices_with_priority();
+        assert_eq!((pc, queue_names(&rem, &up)), (0, vec!["bg1", "bg2"]));
+
+        // 4. Shuffled Repeat::Context never repeats a priority row as the background context.
+        let (mut shuf_rep, _) = test_engine();
+        shuf_rep.state.queue = vec![valid_track("p0")];
+        shuf_rep.state.current_index = Some(0);
+        shuf_rep.priority_rows.insert(0);
+        shuf_rep.state.shuffle = true;
+        shuf_rep.state.repeat = RepeatMode::Context;
+        assert_eq!(shuf_rep.shuffled_context_repeat_current(), None);
+
+        // 5. Anchored sequential move_upcoming with Repeat::Context handles wrapped top/bottom moves
+        //    and priority demotions where moved_row == dest.
+        let (mut mov, _) = test_engine();
+        mov.state.queue = vec![
+            valid_track("A"),
+            valid_track("B"),
+            valid_track("C"),
+            valid_track("D"),
+            valid_track("P"),
+        ];
+        mov.state.current_index = Some(4);
+        mov.priority_rows.insert(4);
+        mov.context_anchor = Some(3);
+        mov.state.repeat = RepeatMode::Context;
+        let (up, pc) = mov.upcoming_indices_with_priority();
+        assert_eq!((pc, queue_names(&mov, &up)), (0, vec!["D", "A", "B", "C"]));
+
+        // Move wrapped A (pos 1, row 0) to slot 0 (before D, row 3): moved_row != dest, anchor must track dest.
+        assert_eq!(mov.move_upcoming(1, 0, Some(false)), Ok(true));
+        let (up, pc) = mov.upcoming_indices_with_priority();
+        assert_eq!((pc, queue_names(&mov, &up)), (0, vec!["A", "D", "B", "C"]));
+
+        // Move C (pos 3, wrapped right before A) to slot 0 (moved_row == dest case).
+        assert_eq!(mov.move_upcoming(3, 0, Some(false)), Ok(true));
+        let (up, pc) = mov.upcoming_indices_with_priority();
+        assert_eq!((pc, queue_names(&mov, &up)), (0, vec!["C", "A", "D", "B"]));
+
+        // Move anchor row C (pos 0) to end (pos 3, after B): cyclic moved_row == dest case.
+        assert_eq!(mov.move_upcoming(0, 3, Some(false)), Ok(true));
+        let (up, pc) = mov.upcoming_indices_with_priority();
+        assert_eq!((pc, queue_names(&mov, &up)), (0, vec!["A", "D", "B", "C"]));
+
+        // Demote a priority track right before context_anchor (moved_row == dest) to background slot 0.
+        let (mut dem, _) = test_engine();
+        dem.state.queue = vec![
+            valid_track("Pcur"),
+            valid_track("Pnext"),
+            valid_track("B0"),
+            valid_track("B1"),
+        ];
+        dem.state.current_index = Some(0);
+        dem.priority_rows = HashSet::from([0, 1]);
+        dem.priority_queue = VecDeque::from([1]);
+        dem.context_anchor = Some(2);
+        let (up, pc) = dem.upcoming_indices_with_priority();
+        assert_eq!((pc, queue_names(&dem, &up)), (1, vec!["Pnext", "B0", "B1"]));
+        assert_eq!(dem.move_upcoming(0, 0, Some(false)), Ok(true));
+        let (up, pc) = dem.upcoming_indices_with_priority();
+        assert_eq!((pc, queue_names(&dem, &up)), (0, vec!["Pnext", "B0", "B1"]));
+        assert_eq!(dem.context_anchor, Some(1));
     }
 }

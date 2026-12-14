@@ -1,7 +1,7 @@
 <script>
   import { untrack } from "svelte";
   import { personalApi, personalDevicesActive } from "../lib/personal.svelte.js";
-  import { api, appSettings, playback, presentation } from "../lib/state.svelte.js";
+  import { api, appSettings, playback, presentation, settingsState } from "../lib/state.svelte.js";
   import Icon from "./Icon.svelte";
   import Menu from "./Menu.svelte";
 
@@ -50,14 +50,17 @@
     return rows;
   });
 
-  // Single lightweight probe when Built-in engine is active so the player bar
-  // stays uncluttered on single-output machines without any background polling.
+  // Single lightweight probe when Built-in engine is active and the button is not
+  // already shown for Connect/pinned output, so single-output machines stay uncluttered
+  // without any background polling or wasted startup enumeration.
   $effect(() => {
+    if (!settingsState.loaded) return;
     if (soloistActive) {
       localDevices = [];
       localLoaded = false;
       return;
     }
+    if (active || !!remote || !!pinnedLocal || localLoaded) return;
     untrack(() => { refreshLocal(); });
   });
 

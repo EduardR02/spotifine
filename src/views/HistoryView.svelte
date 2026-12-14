@@ -333,6 +333,7 @@
   const canAddToPlaylist = $derived(!presentation.name && writablePlaylists().length > 0);
   const menuIsTrack = $derived(!!menu.track?.uri?.startsWith("spotify:track:"));
   const menuIsEpisode = $derived(!!menu.track?.uri?.startsWith("spotify:episode:"));
+  const menuPlayable = $derived((menuIsTrack || menuIsEpisode) && !menu.track?.unavailable);
   const menuLink = $derived(spotifyLink(menuIsEpisode ? "episode" : "track", menu.track?.id || menu.track?.uri));
   const menuArtists = $derived.by(() => {
     const track = menu.track;
@@ -689,6 +690,7 @@
         <button
           class="menu-item menu-split-primary"
           role="menuitem"
+          disabled={!menuPlayable}
           onclick={() => runMenuAction((t) => api.playNext(t, "history").catch(() => {}))}
         >
           <Icon name="play-next" size={16} /><span class="menu-label">Play next</span>
@@ -699,6 +701,7 @@
           role="menuitem"
           title="Add to end of Up Next"
           aria-label="Add to queue"
+          disabled={!menuPlayable}
           onclick={() => runMenuAction((t) => api.addQueue(t, "history").catch(() => {}))}
         >
           <Icon name="queue-add" size={15} /><span>Queue</span>

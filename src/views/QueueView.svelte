@@ -352,7 +352,7 @@
     font-weight: var(--w-med); letter-spacing: 0; text-transform: none; color: var(--fg-3);
   }
   .q-clear-link {
-    flex: none; font-size: var(--t-12); color: var(--fg-2);
+    flex: none; font-size: var(--t-12); color: var(--fg-2); border-radius: var(--r1);
     transition: color var(--d1) var(--ease);
   }
   .q-clear-link:hover { color: var(--love); }

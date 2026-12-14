@@ -45,7 +45,7 @@
     const right = host.right + 4;
     const left = host.left - 4 - width;
     const x = preferLeft
-      ? (left >= 8 ? left : Math.min(right, window.innerWidth - width - 8))
+      ? (left >= 8 ? left : Math.max(8, Math.min(right, window.innerWidth - width - 8)))
       : (right + width <= window.innerWidth - 8 ? right : Math.max(8, left));
     const topLimit = respectTopbar ? popoverBand().top : 8;
     const roomBelow = window.innerHeight - 8 - (row.top - 4);

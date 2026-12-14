@@ -292,7 +292,6 @@ function resolveDraggedIndices(meta, ctx) {
 function hitTest(x, y, held = press) {
   let zoneEl = null;
   let slot = -1;
-  const isMulti = (held?.ctx?.occurrences?.length ?? 1) > 1;
   for (const z of zones) {
     if (!z.el.isConnected) continue;
     const sameZone = z.el === held?.ctx.ownerEl;
@@ -303,17 +302,14 @@ function hitTest(x, y, held = press) {
     if (x < r.left || x > r.right || y < r.top || y > r.bottom) continue;
     if (sameZone) {
       if (meta.source !== held.ctx.source) continue;
-      if (isMulti) {
-        const resolved = resolveDraggedIndices(meta, held.ctx);
-        if (meta.canReorder && meta.length > 0 && resolved.length > 0) {
+      const resolved = resolveDraggedIndices(meta, held.ctx);
+      if (meta.canReorder && meta.length > 0 && resolved.length > 0) {
+        if (resolved.length > 1) {
           trackDrag.sourceIndices = resolved;
           trackDrag.sourceIndex = resolved[0];
           slot = Math.max(0, Math.min(meta.length, Math.round((y - r.top) / ROW_H)));
-          zoneEl = z.el;
-        }
-      } else {
-        const from = meta.indexOf(held.ctx.occurrence, held.ctx.multiplicity);
-        if (meta.canReorder && meta.length > 0 && from >= 0) {
+        } else {
+          const from = resolved[0];
           trackDrag.sourceIndex = from;
           trackDrag.sourceIndices = [from];
           const last = meta.length - 1;
@@ -321,8 +317,8 @@ function hitTest(x, y, held = press) {
           if (raw <= from) slot = Math.max(0, Math.min(last, raw));
           else if (raw === from + 1) slot = Math.min(last, from + 1);
           else slot = Math.max(0, Math.min(last, raw - 1));
-          zoneEl = z.el;
         }
+        zoneEl = z.el;
       }
       break;
     } else if (meta.canReorder) {

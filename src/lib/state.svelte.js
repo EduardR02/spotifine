@@ -2144,7 +2144,15 @@ export function removePlaylistRecommendation(id, revision = "", uri) {
 }
 
 export function togglePlay() {
-  if (!playback.queue.length || playback.current_index < 0 || playback.queue[playback.current_index]?.unavailable) return;
+  if (!playback.queue.length) return;
+  if (playback.current_index < 0) {
+    const first = playback.upcoming?.[0];
+    if (first >= 0 && first < playback.queue.length && !playback.queue[first]?.unavailable) {
+      api.playQueueIndex(first).catch(() => {});
+    }
+    return;
+  }
+  if (playback.queue[playback.current_index]?.unavailable) return;
   requestPlaying(!playback.playing).catch(() => {});
 }
 

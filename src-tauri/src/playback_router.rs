@@ -2077,8 +2077,10 @@ impl Core {
                 | EngineOp::PlayNextBatch(..)
                 | EngineOp::Add(..)
                 | EngineOp::AddBatch(..)
-                | EngineOp::MoveUpcoming(..)
+                | EngineOp::Remove(_)
                 | EngineOp::RemoveBatch(..)
+                | EngineOp::Move(..)
+                | EngineOp::MoveUpcoming(..)
                 | EngineOp::ClearUpcoming(_)
         );
         if kind == Kind::Owned && needs_pre_anchor {
@@ -2936,11 +2938,12 @@ impl Core {
         let (current, position_ms, can_resume, playing) = {
             let guard = self.soloist.lock();
             let soloist = guard.as_ref().ok_or(RELEASED)?;
-            let current = soloist.state.current_index;
+            let had_current = soloist.state.current_index.is_some();
+            let current = soloist.state.current_index.or_else(|| soloist.next_row());
             let pos = soloist.position();
             let at_end = soloist.state.duration_ms > 0 && pos >= soloist.state.duration_ms;
-            let can_resume = current.is_some() && soloist.loaded_row == current && !at_end;
-            let position = if at_end { 0 } else { pos };
+            let can_resume = had_current && soloist.loaded_row == current && !at_end;
+            let position = if !had_current || at_end { 0 } else { pos };
             (current, position, can_resume, soloist.state.playing)
         };
         if playing {
@@ -3816,6 +3819,9 @@ fn order_from(
         return Some(plan.to_vec());
     }
     if priority_count > 0 && anchor != current {
+        if current.is_none() {
+            return Some(anchor.into_iter().chain(plan.iter().copied()).collect());
+        }
         return None;
     }
     if shuffle {
@@ -6316,5 +6322,26 @@ mod tests {
         let cleared = core.snapshot().unwrap();
         assert_eq!(cleared.priority_count, 0);
         assert_eq!(cleared.queue[cleared.upcoming[0]].id, "t1");
+    }
+
+    #[tokio::test]
+    async fn soloist_play_promotes_priority_track_when_idle_and_order_from_preserves_removed_current() {
+        // 1. Soloist play() with no current_index promotes from upcoming at position 0.
+        let (core, host) = fixture(0, false).await;
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+        core.run(&host, Action::Add(track("p0"), "search".into())).await.unwrap();
+        assert_eq!(core.snapshot().unwrap().current_index, None);
+        core.run(&host, Action::Play).await.unwrap();
+        let snap = core.snapshot().unwrap();
+        assert_eq!(snap.current_uri, "spotify:track:p0");
+        assert_eq!(snap.position_ms, 0);
+        assert_eq!(
+            host.soloist_commands.lock().last(),
+            Some(&SoloistCommand::PlayUri("spotify:track:p0".into()))
+        );
+
+        // 2. order_from with priority_count > 0 and current == None retains anchor + plan.
+        let order = order_from(Some(1), &[2, 3], 1, false, "off", None, 0, &HashSet::new());
+        assert_eq!(order, Some(vec![1, 2, 3]));
     }
 }

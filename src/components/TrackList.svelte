@@ -271,6 +271,7 @@
 
   const menuIsTrack = $derived(!!menu.track?.uri?.startsWith("spotify:track:"));
   const menuIsEpisode = $derived(!!menu.track?.uri?.startsWith("spotify:episode:"));
+  const menuPlayable = $derived((menuIsTrack || menuIsEpisode) && !menu.track?.unavailable);
   const menuLink = $derived(spotifyLink(menuIsEpisode ? "episode" : "track", menu.track?.id || menu.track?.uri));
   const menuHasGoTo = $derived(menuIsTrack || (menuIsEpisode && !!menu.track?.album_id));
   const menuHasGroup2 = $derived(menuIsTrack && (canAddToPlaylist || personalConnected()));
@@ -601,7 +602,7 @@
   }
 
   async function batchSetSkipped(exclude) {
-    const ids = selectedTrackIds;
+    const ids = selectedTrackIds.filter((id) => skippedIds.has(id) !== exclude);
     closeMenus();
     if (!skipsTracked || !onSetExcluded || !ids.length || batchBusy) return;
     batchBusy = true;
@@ -688,7 +689,7 @@
     selectedTracks.filter((t) => t?.uri?.startsWith("spotify:track:") && !t.unavailable).map((t) => t.uri),
   );
   const selectedRemovablePlaylistUris = $derived(
-    selectedTracks.filter((t) => t?.uri?.startsWith("spotify:track:")).map((t) => t.uri),
+    [...new Set(selectedTracks.filter((t) => t?.uri?.startsWith("spotify:track:")).map((t) => t.uri))],
   );
   const selectedTrackIds = $derived(
     [...new Set(selectedTracks.map((t) => (t?.id ? String(t.id) : "")).filter(Boolean))],
@@ -781,7 +782,7 @@
         let owns = false;
         if (active && tlEl.contains(active)) {
           owns = true;
-        } else if (!active?.closest?.(".tl")) {
+        } else if (!active?.closest?.('.tl[data-selectable="true"]')) {
           const owner =
             document.querySelector('.scroll .tl[data-select-primary="true"]') ??
             document.querySelector('.scroll .tl[data-selectable="true"]');
@@ -797,7 +798,7 @@
       if (
         !e.ctrlKey && !e.metaKey && !e.altKey &&
         (e.key === "Delete" || e.key === "Backspace") &&
-        selectedCount > 0 && !menu.open &&
+        selectedCount > 0 && !menu.open && !picker.open && !goToMenu.open &&
         (onRemoveBatchFromQueue || onRemoveFromQueue)
       ) {
         e.preventDefault();
@@ -1038,8 +1039,8 @@
   class:head-stuck={headStuck}
   class:dense
   class:reordering={engaged}
-  data-selectable={selectable ? "true" : undefined}
-  data-select-primary={selectable && selectPrimary ? "true" : undefined}
+  data-selectable={selectable && tracks.length > 0 ? "true" : undefined}
+  data-select-primary={selectable && selectPrimary && tracks.length > 0 ? "true" : undefined}
   style="overflow-anchor: none"
   style:--cols={cols}
 >
@@ -1242,7 +1243,7 @@
           <div class="menu-sep" role="separator"></div>
           <button class="menu-item danger" disabled={batchBusy} onclick={batchRemoveFromPlaylist}>
             <Icon name="trash" size={16} />
-            <span class="menu-label">Remove {selectedRemovablePlaylistUris.length} songs from this playlist</span>
+            <span class="menu-label">Remove {selectedRemovablePlaylistUris.length} {selectedRemovablePlaylistUris.length === 1 ? "song" : "songs"} from this playlist</span>
           </button>
         {:else if onRemoveBatchFromQueue || onRemoveFromQueue}
           <div class="menu-sep" role="separator"></div>
@@ -1256,6 +1257,7 @@
           <button
             class="menu-item menu-split-primary"
             role="menuitem"
+            disabled={!menuPlayable}
             onclick={() => runMenuAction((t) => api.playNext(t, queueSource).catch(() => {}))}
           >
             <Icon name="play-next" size={16} /><span class="menu-label">Play next</span>
@@ -1266,6 +1268,7 @@
             role="menuitem"
             title="Add to end of Up Next"
             aria-label="Add to queue"
+            disabled={!menuPlayable}
             onclick={() => runMenuAction((t) => api.addQueue(t, queueSource).catch(() => {}))}
           >
             <Icon name="queue-add" size={15} /><span>Queue</span>

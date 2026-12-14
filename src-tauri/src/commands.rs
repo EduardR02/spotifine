@@ -60,6 +60,9 @@ pub async fn check_for_update(webview: tauri::Webview) -> Result<Option<Value>, 
             if let Some(client) = app.try_state::<Arc<EngineHost>>() {
                 crate::release_runtime_worker(|| client.checkpoint_for_update());
             }
+            if let Err(error) = flush_app_settings() {
+                log::warn(&format!("could not flush settings before update exit: {error}"));
+            }
         })
     };
     let updater = updater.build().map_err(|error| error.to_string())?;
@@ -1404,9 +1407,21 @@ pub async fn set_audio_output_device(
     .await?;
 
     state.lock().active_audio_endpoint = incoming;
-    client.set_output_device(normalized).await?;
     let remembered_volume = *target_volume.lock();
-    if builtin_active {
+    // Lower volume BEFORE opening the incoming device (e.g. Speakers 80% -> Headphones 25%)
+    // so the new device never briefly blasts at the old level; raise volume AFTER switching
+    // so the outgoing quieter device never spikes before closing.
+    let lower_before_switch = builtin_active
+        && remembered_volume.is_some_and(|percent| percent < current_vol);
+    if lower_before_switch {
+        if let Some(percent) = remembered_volume {
+            if let Err(error) = client.set_volume(percent).await {
+                log::warn(&format!("could not apply remembered device volume: {error}"));
+            }
+        }
+    }
+    client.set_output_device(normalized).await?;
+    if builtin_active && !lower_before_switch {
         if let Some(percent) = remembered_volume {
             if let Err(error) = client.set_volume(percent).await {
                 log::warn(&format!("could not apply remembered device volume: {error}"));

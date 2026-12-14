@@ -508,10 +508,11 @@ impl ListeningHistory {
             if row.track_id.is_empty() {
                 continue;
             }
-            recent
-                .entry(row.track_id.clone())
-                .and_modify(|ts| *ts = (*ts).max(row.started_at))
-                .or_insert(row.started_at);
+            if let Some(ts) = recent.get_mut(&row.track_id) {
+                *ts = (*ts).max(row.started_at);
+            } else {
+                recent.insert(row.track_id.clone(), row.started_at);
+            }
         }
         recent
     }
