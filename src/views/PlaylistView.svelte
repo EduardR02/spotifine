@@ -54,6 +54,7 @@
   import { detailArtSize } from "../lib/layout.js";
   import { occurrenceKeys, playlistOccurrenceRanks } from "../lib/occurrence-keys.js";
   import { movePlaylistItem, rollbackPlaylistMoves, rebasePlaylistMoves } from "../lib/playlist-reorder.js";
+  import { planBlockReorderMoves } from "../lib/track-selection.js";
   import HeaderMenu from "../components/HeaderMenu.svelte";
   import PlaylistActions, { playlistRequest } from "../components/PlaylistActions.svelte";
 
@@ -315,6 +316,34 @@
     }
   }
 
+  function ensureReorderSession(id, list) {
+    if (!reorderSession || reorderSession.id !== id || (!reorderSession.pending.length && reorderSession.rows !== list)) {
+      const tokens = occurrenceKeys(list);
+      reorderSession = {
+        id, epoch: sessionEpoch(), tokens, origin: { rows: list, tokens }, pending: [], running: false, refresh: null,
+      };
+    }
+    return reorderSession;
+  }
+
+  function enqueueReorderMoves(list, id, moves) {
+    if (!moves.length) return;
+    const s = ensureReorderSession(id, list);
+    const rows = list.slice();
+    s.tokens = s.tokens.slice();
+    for (const { from: actualFrom, to: actualTo } of moves) {
+      movePlaylistItem(rows, actualFrom, actualTo);
+      movePlaylistItem(s.tokens, actualFrom, actualTo);
+      s.pending.push({
+        from: actualFrom, to: actualTo, token: s.tokens[actualTo],
+        after: actualTo > actualFrom,
+        neighbor: s.tokens[actualTo > actualFrom ? actualTo - 1 : actualTo + 1],
+      });
+    }
+    showOrder(s, rows);
+    flushReorders(s);
+  }
+
   function reorderTracks(from, to) {
     if (reorderRecovery || !editable || !ownOrderShown || pl?.rows_complete !== true) return;
     const list = detail.playlist?.tracks, id = pl?.id;
@@ -324,24 +353,21 @@
     const last = list.length - 1;
     const actualFrom = mirrored ? last - from : from;
     const actualTo = mirrored ? last - to : to;
-    if (!reorderSession || reorderSession.id !== id || (!reorderSession.pending.length && reorderSession.rows !== list)) {
-      const tokens = occurrenceKeys(list);
-      reorderSession = {
-        id, epoch: sessionEpoch(), tokens, origin: { rows: list, tokens }, pending: [], running: false, refresh: null,
-      };
-    }
-    const s = reorderSession;
-    const rows = list.slice();
-    movePlaylistItem(rows, actualFrom, actualTo);
-    s.tokens = s.tokens.slice();
-    movePlaylistItem(s.tokens, actualFrom, actualTo);
-    showOrder(s, rows);
-    s.pending.push({
-      from: actualFrom, to: actualTo, token: s.tokens[actualTo],
-      after: actualTo > actualFrom,
-      neighbor: s.tokens[actualTo > actualFrom ? actualTo - 1 : actualTo + 1],
-    });
-    flushReorders(s);
+    enqueueReorderMoves(list, id, [{ from: actualFrom, to: actualTo }]);
+  }
+
+  function reorderTracksBatch(fromIndices, rawSlot) {
+    if (reorderRecovery || !editable || !ownOrderShown || pl?.rows_complete !== true) return;
+    const list = detail.playlist?.tracks, id = pl?.id;
+    if (!id || route.name !== "playlist" || route.id !== id || !Array.isArray(list) || !list.length) return;
+    const mirrored = sortState.key === "order" && sortState.direction === "desc";
+    const last = list.length - 1;
+    const actualIndices = mirrored
+      ? fromIndices.map((idx) => last - idx).sort((a, b) => a - b)
+      : fromIndices;
+    const actualSlot = mirrored ? list.length - rawSlot : rawSlot;
+    const moves = planBlockReorderMoves(list.length, actualIndices, actualSlot);
+    enqueueReorderMoves(list, id, moves);
   }
 
   $effect(() => {
@@ -791,7 +817,9 @@
         onSort={toggleSort}
         {excludedTrackIds}
         onSetExcluded={setTrackExcluded}
+        selectPrimary={true}
         onReorder={editable && ownOrderShown && !found && pl.rows_complete === true && !reorderRecovery ? reorderTracks : null}
+        onReorderBatch={editable && ownOrderShown && !found && pl.rows_complete === true && !reorderRecovery ? reorderTracksBatch : null}
       />
     </div>
   {:else}

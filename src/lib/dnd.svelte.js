@@ -3,13 +3,17 @@
  * Spatial hit-testing runs in rAF only while moving/autoscrolling; DOM ghost stays outside Svelte.
  */
 import { api, isWritablePlaylist, library, promotePlaylist, ui } from "./state.svelte.js";
+import { isBlockMoveNoop } from "./track-selection.js";
 
 export const trackDrag = $state({
   active: false,
   track: null,
+  tracks: [],
   uri: "",
+  count: 0,
   sourcePlaylistId: null,
   sourceIndex: -1,
+  sourceIndices: [],
   sourceListEl: null,
   listEl: null,
   slot: -1,
@@ -56,7 +60,12 @@ export function pressTrack(ctx) {
   const e = ctx.event;
   if (e.button !== 0 || e.isPrimary === false) return;
   const t = ctx.track;
-  if (!t?.uri || t.unavailable) return;
+  const batch = Array.isArray(ctx.tracks) && ctx.tracks.length > 1 ? ctx.tracks : null;
+  if (batch) {
+    if (!batch.some((item) => item?.uri)) return;
+  } else if (!t?.uri || t.unavailable) {
+    return;
+  }
   hold("track", ctx, e);
 }
 
@@ -141,7 +150,13 @@ function activate() {
   const ctx = press.ctx;
   press.active = true;
   layer = ensureLayer();
-  ghostWrap = buildGhost(press.rowEl);
+  const dragTracks = press.kind === "track"
+    ? (Array.isArray(ctx.tracks) && ctx.tracks.length > 0 ? ctx.tracks : [ctx.track])
+    : [];
+  const dragIndices = press.kind === "track"
+    ? (Array.isArray(ctx.indices) && ctx.indices.length > 0 ? ctx.indices : [ctx.index])
+    : [];
+  ghostWrap = buildGhost(press.rowEl, press.kind === "track" ? dragTracks.length : 1);
 
   if (press.kind === "library") {
     Object.assign(railDrag, { active: true, item: ctx.item, target: undefined });
@@ -159,8 +174,17 @@ function activate() {
   }
 
   Object.assign(trackDrag, {
-    active: true, track: ctx.track, uri: ctx.track.uri,
-    sourcePlaylistId: ctx.playlistId ?? null, sourceIndex: ctx.index, sourceListEl: ctx.ownerEl ?? null, listEl: null, slot: -1,
+    active: true,
+    track: ctx.track,
+    tracks: dragTracks,
+    uri: ctx.track.uri ?? "",
+    count: dragTracks.length,
+    sourcePlaylistId: ctx.playlistId ?? null,
+    sourceIndex: ctx.index,
+    sourceIndices: dragIndices,
+    sourceListEl: ctx.ownerEl ?? null,
+    listEl: null,
+    slot: -1,
   });
 
   scrollers = [];
@@ -186,33 +210,57 @@ function ensureLayer() {
   return el;
 }
 
-function buildGhost(rowEl) {
+function buildGhost(rowEl, count = 1) {
   const rect = rowEl.getBoundingClientRect();
   originRect = rect;
   press.grabX = pointerX - rect.left;
   press.grabY = pointerY - rect.top;
 
   const wrap = document.createElement("div");
-  wrap.className = "tl-drag-ghost";
+  wrap.className = count > 1 ? "tl-drag-ghost multi" : "tl-drag-ghost";
+
+  const card = document.createElement("div");
+  card.className = "tl-drag-card";
+
+  if (count >= 3) {
+    const stack2 = document.createElement("div");
+    stack2.className = "tl-drag-stack tl-drag-stack-2";
+    card.appendChild(stack2);
+  }
+  if (count >= 2) {
+    const stack1 = document.createElement("div");
+    stack1.className = "tl-drag-stack tl-drag-stack-1";
+    card.appendChild(stack1);
+  }
+
   const pill = document.createElement("div");
   pill.className = "tl-drag-pill glass-overlay";
   const art = rowEl.querySelector(".c-art, .art");
   if (art) pill.appendChild(art.cloneNode(true));
   const title = rowEl.querySelector(".c-title, .lib-name, .lib-folder-name");
   if (title) pill.appendChild(title.cloneNode(true));
-  wrap.appendChild(pill);
+  card.appendChild(pill);
+
+  if (count > 1) {
+    const badge = document.createElement("span");
+    badge.className = "tl-drag-badge tnum";
+    badge.textContent = String(count);
+    card.appendChild(badge);
+  }
+
+  wrap.appendChild(card);
   layer.appendChild(wrap);
-  pillEl = pill;
+  pillEl = card;
 
   wrap.style.width = "max-content";
   const pillWidth = Math.min(pill.getBoundingClientRect().width, PILL_MAX_WIDTH);
   wrap.style.width = `${rect.width}px`;
-  pill.style.marginLeft = "0px";
-  pill.style.marginTop = "0px";
+  card.style.marginLeft = "0px";
+  card.style.marginTop = "0px";
   void wrap.offsetWidth;
   wrap.style.width = `${pillWidth}px`;
-  pill.style.marginLeft = `${(press.grabX - PILL_ANCHOR_X) / GHOST_SCALE}px`;
-  pill.style.marginTop = `${(press.grabY - PILL_ANCHOR_Y) / GHOST_SCALE}px`;
+  card.style.marginLeft = `${(press.grabX - PILL_ANCHOR_X) / GHOST_SCALE}px`;
+  card.style.marginTop = `${(press.grabY - PILL_ANCHOR_Y) / GHOST_SCALE}px`;
   return wrap;
 }
 
@@ -224,9 +272,27 @@ function positionGhost() {
 
 const bandPenetration = (distance) => { const t = 1 - distance / EDGE_BAND; return t * t; };
 
+function resolveDraggedIndices(meta, ctx) {
+  const occs = Array.isArray(ctx.occurrences) && ctx.occurrences.length > 0
+    ? ctx.occurrences
+    : [{ key: ctx.occurrence, multiplicity: ctx.multiplicity }];
+  const out = [];
+  const seen = new Set();
+  for (const occ of occs) {
+    const idx = meta.indexOf(occ.key, occ.multiplicity);
+    if (idx >= 0 && !seen.has(idx)) {
+      seen.add(idx);
+      out.push(idx);
+    }
+  }
+  out.sort((a, b) => a - b);
+  return out;
+}
+
 function hitTest(x, y, held = press) {
   let zoneEl = null;
   let slot = -1;
+  const isMulti = (held?.ctx?.occurrences?.length ?? 1) > 1;
   for (const z of zones) {
     if (!z.el.isConnected) continue;
     const sameZone = z.el === held?.ctx.ownerEl;
@@ -237,15 +303,26 @@ function hitTest(x, y, held = press) {
     if (x < r.left || x > r.right || y < r.top || y > r.bottom) continue;
     if (sameZone) {
       if (meta.source !== held.ctx.source) continue;
-      const from = meta.indexOf(held.ctx.occurrence, held.ctx.multiplicity);
-      if (meta.canReorder && meta.length > 0 && from >= 0) {
-        trackDrag.sourceIndex = from;
-        const last = meta.length - 1;
-        const raw = Math.round((y - r.top) / ROW_H);
-        if (raw <= from) slot = Math.max(0, Math.min(last, raw));
-        else if (raw === from + 1) slot = Math.min(last, from + 1);
-        else slot = Math.max(0, Math.min(last, raw - 1));
-        zoneEl = z.el;
+      if (isMulti) {
+        const resolved = resolveDraggedIndices(meta, held.ctx);
+        if (meta.canReorder && meta.length > 0 && resolved.length > 0) {
+          trackDrag.sourceIndices = resolved;
+          trackDrag.sourceIndex = resolved[0];
+          slot = Math.max(0, Math.min(meta.length, Math.round((y - r.top) / ROW_H)));
+          zoneEl = z.el;
+        }
+      } else {
+        const from = meta.indexOf(held.ctx.occurrence, held.ctx.multiplicity);
+        if (meta.canReorder && meta.length > 0 && from >= 0) {
+          trackDrag.sourceIndex = from;
+          trackDrag.sourceIndices = [from];
+          const last = meta.length - 1;
+          const raw = Math.round((y - r.top) / ROW_H);
+          if (raw <= from) slot = Math.max(0, Math.min(last, raw));
+          else if (raw === from + 1) slot = Math.min(last, from + 1);
+          else slot = Math.max(0, Math.min(last, raw - 1));
+          zoneEl = z.el;
+        }
       }
       break;
     } else if (meta.canReorder) {
@@ -255,7 +332,10 @@ function hitTest(x, y, held = press) {
     }
   }
   const under = zoneEl ? null : document.elementFromPoint(x, y);
-  const canDropPlaylist = !!held?.ctx.track?.uri?.startsWith("spotify:track:");
+  const dragTracks = Array.isArray(held?.ctx?.tracks) && held.ctx.tracks.length > 0
+    ? held.ctx.tracks
+    : (held?.ctx?.track ? [held.ctx.track] : []);
+  const canDropPlaylist = dragTracks.some((t) => !!t?.uri?.startsWith("spotify:track:") && !t.unavailable);
   const dropRow = canDropPlaylist ? (under?.closest?.(".lib-row[data-pid]") ?? null) : null;
   const dropQueue = dropRow ? null : (under?.closest?.("[data-drop-queue]") ?? null);
   return { zoneEl, slot, dropRow, dropQueue };
@@ -344,7 +424,8 @@ function endDrag(commit) {
       }
     }
   }
-  if (commit && wasActive && source && source.meta().indexOf(p.ctx.occurrence, p.ctx.multiplicity) >= 0) {
+  const sourceIndices = source && p ? resolveDraggedIndices(source.meta(), p.ctx) : [];
+  if (commit && wasActive && source && sourceIndices.length > 0) {
     const hit = hitTest(pointerX, pointerY, p);
     d.listEl = hit.zoneEl;
     d.slot = hit.slot;
@@ -352,36 +433,66 @@ function endDrag(commit) {
     p.dropQueue = hit.dropQueue;
     let matched = null;
     if (d.listEl) for (const z of zones) if (z.el === d.listEl) { matched = z; break; }
+    const isMulti = (p.ctx.occurrences?.length ?? 1) > 1;
+    const dragTracks = Array.isArray(p.ctx.tracks) && p.ctx.tracks.length > 0
+      ? p.ctx.tracks
+      : (d.track ? [d.track] : []);
+
     if (matched && matched === source) {
       const meta = matched.meta();
-      const from = meta.indexOf(p.ctx.occurrence, p.ctx.multiplicity);
-      const to = d.slot;
-      if (meta.canReorder && from >= 0 && to !== from && to >= 0 && to < meta.length) {
-        meta.run(from, to);
-        outcome = "reorder";
+      if (isMulti && sourceIndices.length > 1) {
+        if (meta.canReorder && meta.runBatch && d.slot >= 0 && d.slot <= meta.length && !isBlockMoveNoop(sourceIndices, d.slot)) {
+          meta.runBatch(sourceIndices, d.slot);
+          outcome = "reorder";
+        }
+      } else {
+        const from = sourceIndices[0];
+        const to = d.slot;
+        if (meta.canReorder && from >= 0 && to !== from && to >= 0 && to < meta.length) {
+          meta.run(from, to);
+          outcome = "reorder";
+        }
       }
     } else if (matched && matched !== source) {
       const sourceMeta = source.meta();
       const targetMeta = matched.meta();
-      const from = sourceMeta.indexOf(p.ctx.occurrence, p.ctx.multiplicity);
-      if (sourceMeta.runCross && from >= 0 && d.slot >= 0 && d.slot <= targetMeta.length) {
-        sourceMeta.runCross(from, targetMeta.groupOffset ?? 0, d.slot);
-        outcome = "reorder";
+      if (isMulti && sourceIndices.length > 1) {
+        if (sourceMeta.runCrossBatch && d.slot >= 0 && d.slot <= targetMeta.length) {
+          sourceMeta.runCrossBatch(sourceIndices, targetMeta.groupOffset ?? 0, d.slot);
+          outcome = "reorder";
+        }
+      } else {
+        const from = sourceIndices[0];
+        if (sourceMeta.runCross && from >= 0 && d.slot >= 0 && d.slot <= targetMeta.length) {
+          sourceMeta.runCross(from, targetMeta.groupOffset ?? 0, d.slot);
+          outcome = "reorder";
+        }
       }
     } else if (p.dropRow) {
       const pid = p.dropRow.dataset.pid;
       const target = library.find((pl) => pl.id === pid);
-      if (pid && pid !== d.sourcePlaylistId && isWritablePlaylist(target)) {
-        commitToPlaylist(target, d.uri, p.dropRow);
+      const uris = dragTracks
+        .filter((t) => t?.uri?.startsWith("spotify:track:") && !t.unavailable)
+        .map((t) => t.uri);
+      if (pid && pid !== d.sourcePlaylistId && isWritablePlaylist(target) && uris.length > 0) {
+        commitToPlaylist(target, uris, p.dropRow);
         outcome = "playlist";
       }
-    } else if (p.dropQueue && d.track) {
-      commitToQueue(d.track, p.ctx.queueSource ?? "", p.dropQueue);
-      outcome = "queue";
+    } else if (p.dropQueue) {
+      const playable = dragTracks.filter(
+        (t) => (t?.uri?.startsWith("spotify:track:") || t?.uri?.startsWith("spotify:episode:")) && !t.unavailable,
+      );
+      if (playable.length > 0) {
+        commitToQueue(playable, p.ctx.queueSource ?? "", p.dropQueue);
+        outcome = "queue";
+      }
     }
   }
 
-  Object.assign(d, { active: false, track: null, uri: "", sourcePlaylistId: null, sourceIndex: -1, sourceListEl: null, listEl: null, slot: -1 });
+  Object.assign(d, {
+    active: false, track: null, tracks: [], uri: "", count: 0,
+    sourcePlaylistId: null, sourceIndex: -1, sourceIndices: [], sourceListEl: null, listEl: null, slot: -1,
+  });
   if (wasActive) {
     document.documentElement.classList.remove("dragging-track");
     retireGhost(outcome === "cancel" ? "return" : "dissolve");
@@ -407,20 +518,24 @@ function suppressReleaseClick() {
   releaseGuardTimer = setTimeout(disarm, 400);
 }
 
-function commitToPlaylist(target, uri, rowEl) {
-  api.addPlaylistTracks(target.id, [uri])
-    .then(() => {
-      if (rowEl?.isConnected) pulse(rowEl);
-      promotePlaylist(target.id);
-      api.touchPlaylistActivity(target.id).catch(() => {});
-    })
-    .catch((reason) => {
-      ui.error = `Could not add to ${target.name}. ${reason instanceof Error ? reason.message : String(reason ?? "")}`.trim();
-    });
+async function commitToPlaylist(target, uris, rowEl) {
+  try {
+    for (let i = 0; i < uris.length; i += 100) {
+      await api.addPlaylistTracks(target.id, uris.slice(i, i + 100));
+    }
+    if (rowEl?.isConnected) pulse(rowEl);
+    promotePlaylist(target.id);
+    api.touchPlaylistActivity(target.id).catch(() => {});
+  } catch (reason) {
+    ui.error = `Could not add to ${target.name}. ${reason instanceof Error ? reason.message : String(reason ?? "")}`.trim();
+  }
 }
 
-function commitToQueue(track, context, targetEl) {
-  api.addQueue(track, context)
+function commitToQueue(tracks, context, targetEl) {
+  const req = tracks.length > 1
+    ? api.addQueueBatch(tracks, context)
+    : api.addQueue(tracks[0], context);
+  req
     .then(() => {
       if (targetEl?.isConnected) pulseAccent(targetEl);
     })

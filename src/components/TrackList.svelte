@@ -10,6 +10,7 @@
     writablePlaylists,
     promotePlaylist,
     openCredits,
+    credits,
     ui,
     openTrackEditor,
     isCached,
@@ -19,7 +20,7 @@
   } from "../lib/state.svelte.js";
   import Icon from "./Icon.svelte";
   import Cover from "./Cover.svelte";
-  import Menu, { placeAnchoredPopover, placeSubmenuPopover } from "./Menu.svelte";
+  import Menu, { placeAnchoredPopover, placePointPopover, placeSubmenuPopover } from "./Menu.svelte";
   import CopyLinkItem from "./CopyLinkItem.svelte";
   import ArtistLinks from "./ArtistLinks.svelte";
   import { personalConnected, setLiked } from "../lib/personal.svelte.js";
@@ -33,6 +34,19 @@
   import { frame } from "../lib/window-frame.svelte.js";
   import { pressTrack, justDragged, registerReorderZone, trackDrag } from "../lib/dnd.svelte.js";
   import { occurrenceKeys, occurrences } from "../lib/occurrence-keys.js";
+  import {
+    createSelection,
+    clearSelection,
+    selectClick,
+    selectContextClick,
+    selectAll,
+    pruneSelection,
+    selectionNeighbors,
+    selectedIndices,
+    blockDropLineIndex,
+    isBlockMoveNoop,
+    blockDragOffset,
+  } from "../lib/track-selection.js";
 
   let {
     tracks = [],
@@ -59,10 +73,15 @@
     onRowAction = null,
     rowActionDisabled = null,
     onReorder = null,
+    onReorderBatch = null,
     reorderGroup = null,
     groupOffset = 0,
     onCrossReorder = null,
+    onCrossReorderBatch = null,
     onRemoveFromQueue = null,
+    onRemoveBatchFromQueue = null,
+    selectable = true,
+    selectPrimary = false,
     rowActions = null,
     trailingWidth = null,
     playTitle = "Play",
@@ -89,9 +108,18 @@
   const zoneEl = $derived(bodyEl);
   const engaged = $derived(trackDrag.active && !!zoneEl && trackDrag.listEl === zoneEl);
   const sameListEngaged = $derived(engaged && trackDrag.sourceListEl === zoneEl);
+  const dragSourceSet = $derived.by(() => {
+    if (!trackDrag.active || !zoneEl || trackDrag.sourceListEl !== zoneEl || !canReorder) return null;
+    if (trackDrag.sourceIndices.length > 1) return new Set(trackDrag.sourceIndices);
+    return trackDrag.sourceIndex >= 0 ? new Set([trackDrag.sourceIndex]) : null;
+  });
 
   function rowDragTransform(i) {
     if (!sameListEngaged || !canReorder || trackDrag.slot < 0) return null;
+    if (trackDrag.sourceIndices.length > 1) {
+      const delta = blockDragOffset(i, trackDrag.sourceIndices, trackDrag.slot);
+      return delta ? `translateY(calc(var(--row-h) * ${delta}))` : null;
+    }
     const from = trackDrag.sourceIndex;
     if (i === from) return null;
     if (i > from && i <= trackDrag.slot) return "translateY(calc(var(--row-h) * -1))";
@@ -99,11 +127,18 @@
     return null;
   }
 
-  const rowIsSource = (i) => trackDrag.active && !!zoneEl && trackDrag.sourceListEl === zoneEl && canReorder && trackDrag.sourceIndex === i;
+  const rowIsSource = (i) => !!dragSourceSet?.has(i);
 
   const insertion = $derived.by(() => {
     if (!engaged || !canReorder || trackDrag.slot < 0) return null;
-    if (sameListEngaged && trackDrag.slot === trackDrag.sourceIndex) return null;
+    if (sameListEngaged) {
+      if (trackDrag.sourceIndices.length > 1) {
+        return isBlockMoveNoop(trackDrag.sourceIndices, trackDrag.slot)
+          ? null
+          : blockDropLineIndex(trackDrag.sourceIndices, trackDrag.slot) * ROW_H;
+      }
+      if (trackDrag.slot === trackDrag.sourceIndex) return null;
+    }
     return trackDrag.slot * ROW_H;
   });
 
@@ -118,17 +153,50 @@
       canReorder: !!onReorder,
       indexOf: occurrenceIndex,
       run: onReorder,
+      runBatch: onReorderBatch,
       runCross: onCrossReorder,
+      runCrossBatch: onCrossReorderBatch,
     }));
   });
 
+  const INTERACTIVE_CHILD = "button, a, input, textarea, select, .go, .c-more, .c-more-pair, .q-actions, .c-album, .artist-link";
+
   function onBodyPointerDown(event) {
     if (!dragEnabled) return;
+    if (event.shiftKey || event.ctrlKey || event.metaKey) return;
     if (event.target.closest("button, a, input, textarea")) return;
     const row = event.target.closest(".tl-row");
     if (!row) return;
     const index = Number(row.dataset.i);
     if (row.dataset.rowKey !== rowKeys[index]) return;
+    const key = rowKeys[index];
+    const dragMulti = selectable && selectedKeys.has(key) && selectedKeys.size > 1;
+    if (dragMulti) {
+      const indices = selectedIdxList;
+      const batchTracks = indices.map((idx) => tracks[idx]).filter(Boolean);
+      const batchOccurrences = indices.map((idx) => ({
+        key: rowKeys[idx],
+        multiplicity: keyMultiplicity(rowKeys[idx]),
+      }));
+      if (!batchTracks.some((t) => t?.uri?.startsWith("spotify:track:") || t?.uri?.startsWith("spotify:episode:"))) return;
+      pressTrack({
+        event,
+        rowEl: row,
+        ownerEl: zoneEl,
+        source: `${queueSource}\u0000${playlistId ?? ""}\u0000${sessionEpoch()}`,
+        reorderGroup: reorderGroup ? `${reorderGroup}\u0000${sessionEpoch()}` : null,
+        queueSource,
+        occurrence: key,
+        multiplicity: keyMultiplicity(key),
+        occurrences: batchOccurrences,
+        index,
+        indices,
+        track: tracks[index],
+        tracks: batchTracks,
+        playlistId: playlistId ?? null,
+      });
+      return;
+    }
     const uri = tracks[index]?.uri ?? "";
     if (!uri.startsWith("spotify:track:") && !uri.startsWith("spotify:episode:")) return;
     pressTrack({
@@ -138,8 +206,8 @@
       source: `${queueSource}\u0000${playlistId ?? ""}\u0000${sessionEpoch()}`,
       reorderGroup: reorderGroup ? `${reorderGroup}\u0000${sessionEpoch()}` : null,
       queueSource,
-      occurrence: rowKeys[index],
-      multiplicity: keyMultiplicity(rowKeys[index]),
+      occurrence: key,
+      multiplicity: keyMultiplicity(key),
       index,
       track: tracks[index],
       playlistId: playlistId ?? null,
@@ -187,18 +255,18 @@
     return `Sort by ${label}, currently ${sortDirection === "asc" ? "ascending" : "descending"}`;
   }
 
-  // Shared context menu state (one instance per table).
-  const MENU_MAX_H = 296;
+  // Shared context menu state (one instance per table, single or batch mode).
+  const MENU_MAX_H = 312;
   const MENU_W = 264;
   const menu = $state({
-    open: false, x: 0, top: null, bottom: null, maxH: 0,
+    open: false, mode: "single", x: 0, top: null, bottom: null, maxH: 0,
     track: null, index: -1, generation: 0, epoch: -1,
     editDefined: false, editEnabled: false, editLoading: false, editError: "",
-    skipPending: false, skipError: "", anchor: null, liked: null, likeBusy: false,
+    skipPending: false, skipError: "", anchor: null, returnTo: null, liked: null, likeBusy: false,
   });
   let menuRow = null; // Plain row object for identity checks against $state.raw tracks.
   let menuEl = $state(null);
-  const picker = $state({ open: false, x: 0, top: null, bottom: null, maxH: 0, track: null, trigger: null });
+  const picker = $state({ open: false, x: 0, top: null, bottom: null, maxH: 0, uris: [], trigger: null, source: "menu" });
   const goToMenu = $state({ open: false, x: 0, top: null, bottom: null, maxH: 0, trigger: null });
 
   const menuIsTrack = $derived(!!menu.track?.uri?.startsWith("spotify:track:"));
@@ -216,9 +284,9 @@
     picker.open = false;
     goToMenu.open = false;
     if (returnFocus && menuHadFocus) {
-      const anchor = menu.anchor;
+      const target = menu.returnTo ?? menu.anchor;
       queueMicrotask(() => {
-        if (anchor?.isConnected) anchor.focus();
+        if (target?.isConnected) target.focus({ preventScroll: true });
       });
     }
   }
@@ -268,17 +336,11 @@
     );
   }
 
-  function openRowMenu(e, track, i) {
-    e.stopPropagation();
-    if (menu.open && menu.index === i) {
-      closeMenus();
-      return;
-    }
+  function openSingleMenu(placed, anchor, returnTo, track, i) {
     const generation = ++menu.generation;
     const sourcePlaylist = playlistId;
-    const placed = placeAnchoredPopover(e.currentTarget.getBoundingClientRect(), MENU_MAX_H, { width: MENU_W });
     Object.assign(menu, placed, {
-      open: true, anchor: e.currentTarget, track, epoch: sessionEpoch(), index: i,
+      open: true, mode: "single", anchor, returnTo, track, epoch: sessionEpoch(), index: i,
       skipPending: false, skipError: "", editError: "", liked: null, likeBusy: false,
       editDefined: false, editEnabled: false,
     });
@@ -312,6 +374,74 @@
           if (menuTargetCurrent(generation, sourcePlaylist, track, i)) menu.editLoading = false;
         });
     }
+  }
+
+  function openBatchMenu(placed, returnTo, track, i) {
+    ++menu.generation;
+    Object.assign(menu, placed, {
+      open: true, mode: "batch", anchor: null, returnTo, track, epoch: sessionEpoch(), index: i,
+      skipPending: false, skipError: "", editError: "", liked: null, likeBusy: false,
+      editDefined: false, editEnabled: false, editLoading: false,
+    });
+    menuRow = track;
+    picker.open = false;
+    goToMenu.open = false;
+  }
+
+  function openRowMenu(e, track, i) {
+    e.stopPropagation();
+    if (menu.open && menu.mode === "single" && menu.index === i && menu.anchor === e.currentTarget) {
+      closeMenus();
+      return;
+    }
+    const placed = placeAnchoredPopover(e.currentTarget.getBoundingClientRect(), MENU_MAX_H, { width: MENU_W });
+    openSingleMenu(placed, e.currentTarget, e.currentTarget, track, i);
+  }
+
+  function onRowContextMenu(e, track, i) {
+    if (trackDrag.active) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.focus?.({ preventScroll: true });
+    if (selectable) selection = selectContextClick(selection, rowKeys, i);
+    const placed = placePointPopover(e.clientX, e.clientY, MENU_MAX_H, { width: MENU_W });
+    if (selectable && selection.keys.size > 1) {
+      openBatchMenu(placed, e.currentTarget, track, i);
+    } else {
+      openSingleMenu(placed, null, e.currentTarget, track, i);
+    }
+  }
+
+  function onRowKeyDown(e, track, i) {
+    if (e.key !== "ContextMenu" && !(e.shiftKey && e.key === "F10")) return;
+    if (trackDrag.active) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (selectable) selection = selectContextClick(selection, rowKeys, i);
+    const rect = e.currentTarget.getBoundingClientRect();
+    const placed = placePointPopover(rect.left + 48, rect.bottom, MENU_MAX_H, { width: MENU_W });
+    if (selectable && selection.keys.size > 1) {
+      openBatchMenu(placed, e.currentTarget, track, i);
+    } else {
+      openSingleMenu(placed, null, e.currentTarget, track, i);
+    }
+  }
+
+  function onRowMouseDown(e) {
+    if (e.shiftKey && !e.target?.closest?.(INTERACTIVE_CHILD)) {
+      e.preventDefault();
+    }
+  }
+
+  function onRowClick(e, i) {
+    if (!selectable || justDragged() || e.button !== 0) return;
+    if (e.target?.closest?.(INTERACTIVE_CHILD)) return;
+    e.currentTarget.focus?.({ preventScroll: true });
+    selection = selectClick(selection, rowKeys, i, {
+      ctrl: e.ctrlKey,
+      meta: e.metaKey,
+      shift: e.shiftKey,
+    });
   }
 
   async function toggleLiked() {
@@ -370,10 +500,25 @@
   }
 
   function openPicker(e) {
-    if (!menu.track) return;
+    const uris = menu.mode === "batch"
+      ? selectedTrackUris
+      : (menu.track?.uri ? [menu.track.uri] : []);
+    if (!uris.length) return;
     goToMenu.open = false;
     const placed = placeSubmenuPopover(e.currentTarget, 360, { width: 224, preferLeft: true, respectTopbar: true });
-    Object.assign(picker, placed, { open: true, trigger: e.currentTarget, track: menu.track });
+    Object.assign(picker, placed, { open: true, trigger: e.currentTarget, uris, source: "menu" });
+  }
+
+  function openBarPicker(e) {
+    if (picker.open && picker.source === "bar") {
+      picker.open = false;
+      return;
+    }
+    if (!selectedTrackUris.length) return;
+    menu.open = false;
+    goToMenu.open = false;
+    const placed = placeAnchoredPopover(e.currentTarget.getBoundingClientRect(), 320, { width: 224, align: "start" });
+    Object.assign(picker, placed, { open: true, trigger: e.currentTarget, uris: selectedTrackUris, source: "bar" });
   }
 
   function openGoTo(e) {
@@ -401,15 +546,111 @@
   });
 
   async function addToPlaylist(playlist) {
-    if (!picker.track) return;
-    const uri = picker.track.uri;
+    const uris = (picker.uris ?? []).filter((u) => u?.startsWith("spotify:track:"));
+    if (!uris.length) return;
     closeMenus();
     try {
-      await api.addPlaylistTracks(playlist.id, [uri]);
+      for (let i = 0; i < uris.length; i += 100) {
+        await api.addPlaylistTracks(playlist.id, uris.slice(i, i + 100));
+      }
       promotePlaylist(playlist.id);
       api.touchPlaylistActivity(playlist.id).catch(() => {});
     } catch (reason) {
       ui.error = `Could not add to ${playlist.name}. ${reason instanceof Error ? reason.message : String(reason ?? "")}`.trim();
+    }
+  }
+
+  let batchBusy = $state(false);
+
+  async function batchPlayNext() {
+    const list = playableSelected;
+    closeMenus();
+    if (!list.length) return;
+    try {
+      if (list.length > 1) await api.playNextBatch(list, queueSource);
+      else await api.playNext(list[0], queueSource);
+    } catch (reason) {
+      ui.error = `Could not queue selected songs. ${reason instanceof Error ? reason.message : String(reason ?? "")}`.trim();
+    }
+  }
+
+  async function batchAddQueue() {
+    const list = playableSelected;
+    closeMenus();
+    if (!list.length) return;
+    try {
+      if (list.length > 1) await api.addQueueBatch(list, queueSource);
+      else await api.addQueue(list[0], queueSource);
+    } catch (reason) {
+      ui.error = `Could not add selected songs to queue. ${reason instanceof Error ? reason.message : String(reason ?? "")}`.trim();
+    }
+  }
+
+  async function batchSetLiked(liked) {
+    const uris = [...new Set(selectedTrackUris)];
+    closeMenus();
+    if (!uris.length || batchBusy) return;
+    batchBusy = true;
+    try {
+      await setLiked(uris, liked);
+    } catch (reason) {
+      ui.error = `Could not ${liked ? "save" : "remove"} selected songs. ${reason instanceof Error ? reason.message : String(reason ?? "")}`.trim();
+    } finally {
+      batchBusy = false;
+    }
+  }
+
+  async function batchSetSkipped(exclude) {
+    const ids = selectedTrackIds;
+    closeMenus();
+    if (!skipsTracked || !onSetExcluded || !ids.length || batchBusy) return;
+    batchBusy = true;
+    try {
+      await Promise.all(ids.map((id) => onSetExcluded(id, exclude)));
+    } catch (reason) {
+      ui.error = `Could not update skipped songs. ${reason instanceof Error ? reason.message : String(reason ?? "")}`.trim();
+    } finally {
+      batchBusy = false;
+    }
+  }
+
+  async function batchRemoveFromPlaylist() {
+    const uris = [...new Set(selectedRemovablePlaylistUris)];
+    const targetPlaylistId = playlistId;
+    closeMenus();
+    if (!targetPlaylistId || !uris.length || batchBusy) return;
+    batchBusy = true;
+    try {
+      for (let i = 0; i < uris.length; i += 100) {
+        await api.removePlaylistTracks(targetPlaylistId, uris.slice(i, i + 100));
+      }
+      clearSel();
+    } catch (reason) {
+      ui.error = `Could not remove selected songs. ${reason instanceof Error ? reason.message : String(reason ?? "")}`.trim();
+    } finally {
+      batchBusy = false;
+    }
+  }
+
+  async function removeSelectedFromQueue() {
+    const indices = selectedIdxList.slice();
+    closeMenus();
+    if (!indices.length || batchBusy) return;
+    batchBusy = true;
+    try {
+      if (onRemoveBatchFromQueue) {
+        await onRemoveBatchFromQueue(indices);
+      } else if (onRemoveFromQueue) {
+        for (let k = indices.length - 1; k >= 0; k--) {
+          const idx = indices[k];
+          await onRemoveFromQueue(tracks[idx], idx);
+        }
+      }
+      clearSel();
+    } catch (reason) {
+      ui.error = `Could not remove selected songs from queue. ${reason instanceof Error ? reason.message : String(reason ?? "")}`.trim();
+    } finally {
+      batchBusy = false;
     }
   }
 
@@ -421,6 +662,7 @@
 
   // Windowed rendering via shared createRowWindow.
   const ROW_H = 48; // must track --row-h
+  let tlEl = $state(null);
   let bodyEl = $state(null);
 
   const rowKeys = $derived(trackKeys ?? occurrenceKeys(tracks));
@@ -430,6 +672,141 @@
     if (multiplicity !== undefined && keyMultiplicity(key) !== multiplicity) return -1;
     return rowIdentity.indexOf(key);
   }
+
+  // Multi-select state keyed by stable occurrence keys (O(1) per visible row).
+  let selection = $state.raw(createSelection());
+  const selectedKeys = $derived(selection.keys);
+  const selectedCount = $derived(selectedKeys.size);
+  const selectedIdxList = $derived(selectedCount > 0 ? selectedIndices(selectedKeys, rowKeys) : []);
+  const selectedTracks = $derived(selectedIdxList.map((idx) => tracks[idx]).filter(Boolean));
+  const playableSelected = $derived(
+    selectedTracks.filter(
+      (t) => (t?.uri?.startsWith("spotify:track:") || t?.uri?.startsWith("spotify:episode:")) && !t.unavailable,
+    ),
+  );
+  const selectedTrackUris = $derived(
+    selectedTracks.filter((t) => t?.uri?.startsWith("spotify:track:") && !t.unavailable).map((t) => t.uri),
+  );
+  const selectedRemovablePlaylistUris = $derived(
+    selectedTracks.filter((t) => t?.uri?.startsWith("spotify:track:")).map((t) => t.uri),
+  );
+  const selectedTrackIds = $derived(
+    [...new Set(selectedTracks.map((t) => (t?.id ? String(t.id) : "")).filter(Boolean))],
+  );
+  const allSelectedSkipped = $derived(
+    skipsTracked && selectedTrackIds.length > 0 && selectedTrackIds.every((id) => skippedIds.has(id)),
+  );
+  const canRemoveSelected = $derived(
+    (!!playlistId && selectedRemovablePlaylistUris.length > 0) || !!onRemoveBatchFromQueue || !!onRemoveFromQueue,
+  );
+  const barVisible = $derived(selectable && selectedCount >= 2 && !credits.open);
+  const barCompact = $derived(pane < 740);
+  const barPos = $state({ x: 0, bottom: 96, maxW: 640, ready: false });
+
+  function clearSel() {
+    if (selection.keys.size === 0 && selection.anchorKey === null) return;
+    selection = clearSelection();
+    if (menu.open && menu.mode === "batch") closeMenus();
+    if (picker.open && picker.source === "bar") picker.open = false;
+  }
+
+  $effect.pre(() => {
+    rowKeys;
+    untrack(() => {
+      if (selection.keys.size > 0 || selection.anchorKey !== null) {
+        selection = pruneSelection(selection, rowKeys);
+        if (selection.keys.size < 2 && picker.open && picker.source === "bar") picker.open = false;
+        if (selection.keys.size < 2 && menu.open && menu.mode === "batch") closeMenus();
+      }
+    });
+  });
+
+  $effect(() => {
+    if (!barVisible) {
+      barPos.ready = false;
+      return;
+    }
+    ui.paneWidth;
+    ui.nowPlayingOpen;
+    const paneNode = tlEl?.closest(".pane") ?? document.querySelector(".pane");
+    const updatePos = () => {
+      const rect = paneNode?.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return;
+      barPos.x = Math.round(rect.left + rect.width / 2);
+      barPos.bottom = Math.round(Math.max(18, window.innerHeight - rect.bottom + 18));
+      barPos.maxW = Math.round(Math.max(240, rect.width - 28));
+      barPos.ready = true;
+    };
+    updatePos();
+    const ro = paneNode ? new ResizeObserver(updatePos) : null;
+    if (paneNode && ro) ro.observe(paneNode);
+    window.addEventListener("resize", updatePos);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", updatePos);
+    };
+  });
+
+  $effect(() => {
+    if (selectedCount === 0) return;
+    const onDown = (event) => {
+      if (event.target?.closest?.(".selection-bar, .menu")) return;
+      if (bodyEl?.contains(event.target)) return;
+      clearSel();
+    };
+    document.addEventListener("pointerdown", onDown, true);
+    return () => document.removeEventListener("pointerdown", onDown, true);
+  });
+
+  $effect(() => {
+    if (!selectable) return;
+    const onKey = (e) => {
+      if (e.defaultPrevented) return;
+      if (credits.open || document.querySelector("dialog[open]")) return;
+      const t = e.target;
+      const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
+      if (typing) return;
+
+      if (e.key === "Escape") {
+        if (selectedCount > 0 && !menu.open && !picker.open && !goToMenu.open) {
+          e.preventDefault();
+          clearSel();
+        }
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "a") {
+        if (!tracks.length || !tlEl) return;
+        const active = document.activeElement;
+        let owns = false;
+        if (active && tlEl.contains(active)) {
+          owns = true;
+        } else if (!active?.closest?.(".tl")) {
+          const owner =
+            document.querySelector('.scroll .tl[data-select-primary="true"]') ??
+            document.querySelector('.scroll .tl[data-selectable="true"]');
+          owns = owner === tlEl;
+        }
+        if (owns) {
+          e.preventDefault();
+          selection = selectAll(rowKeys);
+        }
+        return;
+      }
+
+      if (
+        !e.ctrlKey && !e.metaKey && !e.altKey &&
+        (e.key === "Delete" || e.key === "Backspace") &&
+        selectedCount > 0 && !menu.open &&
+        (onRemoveBatchFromQueue || onRemoveFromQueue)
+      ) {
+        e.preventDefault();
+        removeSelectedFromQueue();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
 
   let focusedKey = $state(null);
   let focusedMultiplicity = $state(0);
@@ -473,6 +850,7 @@
     untrack(() => {
       if (zoneEl?.contains(document.activeElement)) document.activeElement.blur();
       focusedKey = null;
+      clearSel();
     });
   });
   $effect.pre(() => {
@@ -533,9 +911,14 @@
     {@const i = indices ? indices[k] : start + k}
     {@const showMeter = i === currentRow && frame.visible}
     {@const rowTone = showMeter ? coverTone(track.cover_url, track.album_id || track.uri) : null}
+    {@const sel = selectable ? selectionNeighbors(selectedKeys, rowKeys, i) : { selected: false, above: false, below: false }}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <div
       class="tl-row"
       class:current={i === currentRow}
+      class:selected={sel.selected}
+      class:sel-above={sel.above}
+      class:sel-below={sel.below}
       class:unavailable={track.unavailable}
       class:skipped={rowSkipped(track)}
       class:drag-source={rowIsSource(i)}
@@ -547,11 +930,16 @@
       style:top={indices ? `${i * ROW_H}px` : null}
       style:left={indices ? "0" : null}
       style:right={indices ? "0" : null}
-      role="button"
+      role="row"
+      aria-selected={selectable ? (sel.selected ? "true" : "false") : undefined}
       aria-disabled={track.unavailable ? "true" : undefined}
       title={track.unavailable ? (track.unavailable_reason || "Unavailable") : undefined}
       tabindex="-1"
+      onmousedown={onRowMouseDown}
+      onclick={(e) => onRowClick(e, i)}
       ondblclick={(e) => onRowDblClick(e, i)}
+      oncontextmenu={(e) => onRowContextMenu(e, track, i)}
+      onkeydown={(e) => onRowKeyDown(e, track, i)}
     >
       <span class="c-idx">
         <span class="n">{i + 1}</span>
@@ -645,10 +1033,13 @@
 {/snippet}
 
 <div
+  bind:this={tlEl}
   class="tl {extraClass}"
   class:head-stuck={headStuck}
   class:dense
   class:reordering={engaged}
+  data-selectable={selectable ? "true" : undefined}
+  data-select-primary={selectable && selectPrimary ? "true" : undefined}
   style="overflow-anchor: none"
   style:--cols={cols}
 >
@@ -693,122 +1084,288 @@
   </div>
 </div>
 
+{#if barVisible && barPos.ready}
+  <div
+    class="selection-bar glass-overlay"
+    class:compact={barCompact}
+    role="toolbar"
+    aria-label="Selected songs actions"
+    style:left="{barPos.x}px"
+    style:bottom="{barPos.bottom}px"
+    style:max-width="{barPos.maxW}px"
+  >
+    <span class="sel-bar-count">
+      <span class="sel-bar-dot" aria-hidden="true"></span>
+      <span class="tnum">{selectedCount}</span><span class="sel-bar-word"> selected</span>
+    </span>
+    <span class="sel-bar-sep" aria-hidden="true"></span>
+    <div class="sel-bar-actions">
+      <button
+        class="sel-bar-btn accent-tint"
+        title="Play selected songs next"
+        aria-label="Play next"
+        disabled={batchBusy || playableSelected.length === 0}
+        onclick={batchPlayNext}
+      >
+        <Icon name="play-next" size={15} /><span>Play next</span>
+      </button>
+      <button
+        class="sel-bar-btn accent-tint"
+        title="Add selected songs to queue"
+        aria-label="Add to queue"
+        disabled={batchBusy || playableSelected.length === 0}
+        onclick={batchAddQueue}
+      >
+        <Icon name="queue-add" size={15} /><span>Queue</span>
+      </button>
+      {#if canAddToPlaylist && selectedTrackUris.length > 0}
+        <button
+          class="sel-bar-btn accent-tint"
+          title="Add selected songs to playlist"
+          aria-label="Add to playlist"
+          aria-haspopup="menu"
+          aria-expanded={picker.open && picker.source === "bar"}
+          disabled={batchBusy}
+          onclick={openBarPicker}
+        >
+          <Icon name="playlist-add" size={15} /><span>Playlist</span>
+        </button>
+      {/if}
+      {#if personalConnected() && selectedTrackUris.length > 0}
+        <button
+          class="sel-bar-btn like-tint"
+          title="Save selected songs to Liked Songs"
+          aria-label="Add to Liked Songs"
+          disabled={batchBusy}
+          onclick={() => batchSetLiked(true)}
+        >
+          <Icon name="heart" size={15} /><span>Like</span>
+        </button>
+      {/if}
+      {#if skipsTracked && selectedTrackIds.length > 0}
+        <button
+          class="sel-bar-btn"
+          title={allSelectedSkipped ? "Include selected songs in playlist playback" : "Skip selected songs during playlist playback"}
+          aria-label={allSelectedSkipped ? "Include in playlist" : "Skip in playlist"}
+          disabled={batchBusy}
+          onclick={() => batchSetSkipped(!allSelectedSkipped)}
+        >
+          <Icon name={allSelectedSkipped ? "restore" : "skipped"} size={15} />
+          <span>{allSelectedSkipped ? "Include" : "Skip"}</span>
+        </button>
+      {/if}
+      {#if canRemoveSelected}
+        <button
+          class="sel-bar-btn danger"
+          title={playlistId ? "Remove selected songs from this playlist" : "Remove selected songs from queue"}
+          aria-label="Remove selected songs"
+          disabled={batchBusy}
+          onclick={() => (playlistId ? batchRemoveFromPlaylist() : removeSelectedFromQueue())}
+        >
+          <Icon name={playlistId ? "trash" : "x"} size={15} /><span>Remove</span>
+        </button>
+      {/if}
+    </div>
+    <span class="sel-bar-sep" aria-hidden="true"></span>
+    <button class="sel-bar-close" title="Clear selection (Esc)" aria-label="Clear selection" onclick={clearSel}>
+      <Icon name="x" size={14} />
+    </button>
+  </div>
+{/if}
+
 {#if menu.open}
-  <Menu class="track-menu" placement={menu} anchor={menu.anchor} group bind:element={menuEl} label="Track actions" onclose={closeMenus}>
+  <Menu
+    class="track-menu"
+    placement={menu}
+    anchor={menu.anchor}
+    returnTo={menu.returnTo ?? menu.anchor}
+    group
+    bind:element={menuEl}
+    label={menu.mode === "batch" ? `${selectedCount} selected songs actions` : "Track actions"}
+    onclose={closeMenus}
+  >
     <div class="menu-scroll" use:scrollbar style:max-height="{menu.maxH}px">
-      <div class="menu-split" role="group" aria-label="Queue actions">
-        <button
-          class="menu-item menu-split-primary"
-          role="menuitem"
-          onclick={() => runMenuAction((t) => api.playNext(t, queueSource).catch(() => {}))}
-        >
-          <Icon name="play-next" size={16} /><span class="menu-label">Play next</span>
-        </button>
-        <span class="menu-split-sep" aria-hidden="true"></span>
-        <button
-          class="menu-item menu-split-secondary"
-          role="menuitem"
-          title="Add to end of Up Next"
-          aria-label="Add to queue"
-          onclick={() => runMenuAction((t) => api.addQueue(t, queueSource).catch(() => {}))}
-        >
-          <Icon name="queue-add" size={15} /><span>Queue</span>
-        </button>
-      </div>
-
-      {#if menuHasGroup2}
-        <div class="menu-sep" role="separator"></div>
-        {#if canAddToPlaylist && menuIsTrack}
-          <button class="menu-item" aria-haspopup="menu" aria-expanded={picker.open} onclick={openPicker}>
-            <Icon name="playlist-add" size={16} /><span class="menu-label">Add to playlist</span>
-            <span class="chev"><Icon name="forward" size={14} /></span>
-          </button>
-        {/if}
-        {#if personalConnected() && menuIsTrack}
+      {#if menu.mode === "batch"}
+        <div class="menu-header" role="presentation">
+          <span class="menu-header-dot" aria-hidden="true"></span>
+          <span class="tnum">{selectedCount}</span> {selectedCount === 1 ? "song" : "songs"} selected
+        </div>
+        <div class="menu-split" role="group" aria-label="Queue actions">
           <button
-            class="menu-item"
-            class:liked={menu.liked === true}
-            role="menuitemcheckbox"
-            aria-checked={menu.liked === true}
-            aria-busy={menu.liked === null || menu.likeBusy}
-            onclick={toggleLiked}
+            class="menu-item menu-split-primary"
+            role="menuitem"
+            disabled={playableSelected.length === 0}
+            onclick={batchPlayNext}
           >
-            <Icon name={menu.liked ? "heart-f" : "heart"} size={16} />
-            <span class="menu-label">{menu.liked ? "Remove from Liked Songs" : "Add to Liked Songs"}</span>
+            <Icon name="play-next" size={16} /><span class="menu-label">Play next</span>
           </button>
-        {/if}
-      {/if}
-
-      {#if menuHasGroup3}
-        <div class="menu-sep" role="separator"></div>
-        <button class="menu-item" onclick={() => runMenuAction((t) => openTrackEditor(t, playlistId))}>
-          <Icon name="scissors" size={16} /><span class="menu-label">Edit playback…</span>
-        </button>
-        {#if playlistId && menu.editDefined}
+          <span class="menu-split-sep" aria-hidden="true"></span>
           <button
-            class="menu-item"
-            role="menuitemcheckbox"
-            aria-checked={menu.editEnabled}
-            disabled={menu.editLoading}
-            onclick={toggleEditedVersion}
+            class="menu-item menu-split-secondary"
+            role="menuitem"
+            title="Add selected songs to end of Up Next"
+            aria-label="Add to queue"
+            disabled={playableSelected.length === 0}
+            onclick={batchAddQueue}
           >
-            <Icon name="waveform" size={16} /><span class="menu-label">Use edited version</span>
-            {#if menu.editEnabled}<span class="mark edit-check"><Icon name="check" size={14} /></span>{/if}
+            <Icon name="queue-add" size={15} /><span>Queue</span>
           </button>
-        {/if}
-        {#if menu.editError}
-          <p class="menu-error" role="alert">{menu.editError}</p>
-        {/if}
-        {#if skipsTracked && menu.track?.id}
-          <button class="menu-item" disabled={menu.skipPending} title={SKIP_HELP} onclick={toggleRowSkip}>
-            <Icon name={rowSkipped(menu.track) ? "restore" : "skipped"} size={16} />
-            <span class="menu-label">{rowSkipped(menu.track) ? "Include in playlist" : "Skip in playlist"}</span>
-          </button>
-        {/if}
-        {#if menu.skipError}
-          <p class="menu-error" role="alert">{menu.skipError}</p>
-        {/if}
-        <button class="menu-item" onclick={() => runMenuAction((t) => openCredits(t))}>
-          <Icon name="credits" size={16} /><span class="menu-label">View credits</span>
-        </button>
-      {/if}
+        </div>
 
-      {#if menuHasGroup4}
-        <div class="menu-sep" role="separator"></div>
-        {#if menuHasGoTo}
-          <button class="menu-item" aria-haspopup="menu" aria-expanded={goToMenu.open} onclick={openGoTo}>
-            <Icon name="goto" size={16} /><span class="menu-label">Go to</span>
-            <span class="chev"><Icon name="forward" size={14} /></span>
+        {#if (canAddToPlaylist || personalConnected()) && selectedTrackUris.length > 0}
+          <div class="menu-sep" role="separator"></div>
+          {#if canAddToPlaylist}
+            <button class="menu-item" aria-haspopup="menu" aria-expanded={picker.open && picker.source === "menu"} onclick={openPicker}>
+              <Icon name="playlist-add" size={16} /><span class="menu-label">Add to playlist</span>
+              <span class="chev"><Icon name="forward" size={14} /></span>
+            </button>
+          {/if}
+          {#if personalConnected()}
+            <button class="menu-item" disabled={batchBusy} onclick={() => batchSetLiked(true)}>
+              <Icon name="heart" size={16} /><span class="menu-label">Add to Liked Songs</span>
+            </button>
+            <button class="menu-item liked" disabled={batchBusy} onclick={() => batchSetLiked(false)}>
+              <Icon name="heart-f" size={16} /><span class="menu-label">Remove from Liked Songs</span>
+            </button>
+          {/if}
+        {/if}
+
+        {#if skipsTracked && selectedTrackIds.length > 0}
+          <div class="menu-sep" role="separator"></div>
+          <button class="menu-item" disabled={batchBusy} title={SKIP_HELP} onclick={() => batchSetSkipped(!allSelectedSkipped)}>
+            <Icon name={allSelectedSkipped ? "restore" : "skipped"} size={16} />
+            <span class="menu-label">{allSelectedSkipped ? "Include in playlist playback" : "Skip during playlist playback"}</span>
           </button>
         {/if}
-        {#if menuLink}
-          <CopyLinkItem link={menuLink} close={closeMenus} />
-        {/if}
-      {/if}
 
-      {#if menuIsTrack && playlistId}
-        <div class="menu-sep" role="separator"></div>
-        <button
-          class="menu-item danger"
-          onclick={() => runMenuAction((t) => api.removePlaylistTracks(playlistId, [t.uri]).catch(() => {}))}
-        >
-          <Icon name="trash" size={16} /><span class="menu-label">Remove from this playlist</span>
-        </button>
-      {:else if onRemoveFromQueue}
-        <div class="menu-sep" role="separator"></div>
-        <button
-          class="menu-item danger"
-          onclick={() => { const t = menu.track, idx = menu.index; closeMenus(); if (t) onRemoveFromQueue(t, idx); }}
-        >
-          <Icon name="x" size={16} /><span class="menu-label">Remove from queue</span>
-        </button>
+        {#if playlistId && selectedRemovablePlaylistUris.length > 0}
+          <div class="menu-sep" role="separator"></div>
+          <button class="menu-item danger" disabled={batchBusy} onclick={batchRemoveFromPlaylist}>
+            <Icon name="trash" size={16} />
+            <span class="menu-label">Remove {selectedRemovablePlaylistUris.length} songs from this playlist</span>
+          </button>
+        {:else if onRemoveBatchFromQueue || onRemoveFromQueue}
+          <div class="menu-sep" role="separator"></div>
+          <button class="menu-item danger" disabled={batchBusy} onclick={removeSelectedFromQueue}>
+            <Icon name="x" size={16} />
+            <span class="menu-label">Remove {selectedCount} songs from queue</span>
+          </button>
+        {/if}
+      {:else}
+        <div class="menu-split" role="group" aria-label="Queue actions">
+          <button
+            class="menu-item menu-split-primary"
+            role="menuitem"
+            onclick={() => runMenuAction((t) => api.playNext(t, queueSource).catch(() => {}))}
+          >
+            <Icon name="play-next" size={16} /><span class="menu-label">Play next</span>
+          </button>
+          <span class="menu-split-sep" aria-hidden="true"></span>
+          <button
+            class="menu-item menu-split-secondary"
+            role="menuitem"
+            title="Add to end of Up Next"
+            aria-label="Add to queue"
+            onclick={() => runMenuAction((t) => api.addQueue(t, queueSource).catch(() => {}))}
+          >
+            <Icon name="queue-add" size={15} /><span>Queue</span>
+          </button>
+        </div>
+
+        {#if menuHasGroup2}
+          <div class="menu-sep" role="separator"></div>
+          {#if canAddToPlaylist && menuIsTrack}
+            <button class="menu-item" aria-haspopup="menu" aria-expanded={picker.open && picker.source === "menu"} onclick={openPicker}>
+              <Icon name="playlist-add" size={16} /><span class="menu-label">Add to playlist</span>
+              <span class="chev"><Icon name="forward" size={14} /></span>
+            </button>
+          {/if}
+          {#if personalConnected() && menuIsTrack}
+            <button
+              class="menu-item"
+              class:liked={menu.liked === true}
+              role="menuitemcheckbox"
+              aria-checked={menu.liked === true}
+              aria-busy={menu.liked === null || menu.likeBusy}
+              onclick={toggleLiked}
+            >
+              <Icon name={menu.liked ? "heart-f" : "heart"} size={16} />
+              <span class="menu-label">{menu.liked ? "Remove from Liked Songs" : "Add to Liked Songs"}</span>
+            </button>
+          {/if}
+        {/if}
+
+        {#if menuHasGroup3}
+          <div class="menu-sep" role="separator"></div>
+          <button class="menu-item" onclick={() => runMenuAction((t) => openTrackEditor(t, playlistId))}>
+            <Icon name="scissors" size={16} /><span class="menu-label">Edit playback…</span>
+          </button>
+          {#if playlistId && menu.editDefined}
+            <button
+              class="menu-item"
+              role="menuitemcheckbox"
+              aria-checked={menu.editEnabled}
+              disabled={menu.editLoading}
+              onclick={toggleEditedVersion}
+            >
+              <Icon name="waveform" size={16} /><span class="menu-label">Use edited version</span>
+              {#if menu.editEnabled}<span class="mark edit-check"><Icon name="check" size={14} /></span>{/if}
+            </button>
+          {/if}
+          {#if menu.editError}
+            <p class="menu-error" role="alert">{menu.editError}</p>
+          {/if}
+          {#if skipsTracked && menu.track?.id}
+            <button class="menu-item" disabled={menu.skipPending} title={SKIP_HELP} onclick={toggleRowSkip}>
+              <Icon name={rowSkipped(menu.track) ? "restore" : "skipped"} size={16} />
+              <span class="menu-label">{rowSkipped(menu.track) ? "Include in playlist" : "Skip in playlist"}</span>
+            </button>
+          {/if}
+          {#if menu.skipError}
+            <p class="menu-error" role="alert">{menu.skipError}</p>
+          {/if}
+          <button class="menu-item" onclick={() => runMenuAction((t) => openCredits(t))}>
+            <Icon name="credits" size={16} /><span class="menu-label">View credits</span>
+          </button>
+        {/if}
+
+        {#if menuHasGroup4}
+          <div class="menu-sep" role="separator"></div>
+          {#if menuHasGoTo}
+            <button class="menu-item" aria-haspopup="menu" aria-expanded={goToMenu.open} onclick={openGoTo}>
+              <Icon name="goto" size={16} /><span class="menu-label">Go to</span>
+              <span class="chev"><Icon name="forward" size={14} /></span>
+            </button>
+          {/if}
+          {#if menuLink}
+            <CopyLinkItem link={menuLink} close={closeMenus} />
+          {/if}
+        {/if}
+
+        {#if menuIsTrack && playlistId}
+          <div class="menu-sep" role="separator"></div>
+          <button
+            class="menu-item danger"
+            onclick={() => runMenuAction((t) => api.removePlaylistTracks(playlistId, [t.uri]).catch(() => {}))}
+          >
+            <Icon name="trash" size={16} /><span class="menu-label">Remove from this playlist</span>
+          </button>
+        {:else if onRemoveFromQueue}
+          <div class="menu-sep" role="separator"></div>
+          <button
+            class="menu-item danger"
+            onclick={() => { const t = menu.track, idx = menu.index; closeMenus(); if (t) onRemoveFromQueue(t, idx); }}
+          >
+            <Icon name="x" size={16} /><span class="menu-label">Remove from queue</span>
+          </button>
+        {/if}
       {/if}
     </div>
   </Menu>
 {/if}
 
 {#if picker.open}
-  <Menu class="track-submenu submenu" placement={picker} returnTo={picker.trigger} group label="Add to playlist" onclose={() => (picker.open = false)}>
+  <Menu class="track-submenu submenu" placement={picker} anchor={picker.source === "bar" ? picker.trigger : null} returnTo={picker.trigger} group label="Add to playlist" onclose={() => (picker.open = false)}>
     <div class="menu-scroll" use:scrollbar style:max-height="{picker.maxH}px">
       {#each writablePlaylists() as pl (pl.id)}
         <button class="menu-item" title={pl.name} onclick={() => addToPlaylist(pl)}><span class="menu-label">{pl.name}</span></button>

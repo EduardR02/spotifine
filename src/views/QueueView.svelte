@@ -15,6 +15,7 @@
   import Icon from "../components/Icon.svelte";
   import { formatTotalMs } from "../lib/time.js";
   import { occurrenceKeys } from "../lib/occurrence-keys.js";
+  import { planBlockReorderMoves, planCrossUpcomingMoves } from "../lib/track-selection.js";
 
   const queue = $derived(playback.queue);
   const currentIdx = $derived(
@@ -106,6 +107,41 @@
     }
   }
 
+  async function reorderUpcomingBatch(sectionOffset, sectionLen, fromIndices, rawSlot, targetPriority) {
+    const moves = planBlockReorderMoves(sectionLen, fromIndices, rawSlot);
+    for (const { from, to } of moves) {
+      try {
+        await api.moveUpcoming(sectionOffset + from, sectionOffset + to, targetPriority);
+      } catch {
+        break;
+      }
+    }
+  }
+
+  async function handleCrossReorderBatch(sourceOffset, sourceIndices, targetOffset, slot) {
+    if ((sourceOffset === 0) === (targetOffset === 0)) return;
+    const steps = planCrossUpcomingMoves({
+      totalUpcoming: upcomingRows.length,
+      priorityCount,
+      sourceIndices,
+      sourceIsPriority: sourceOffset === 0,
+      targetSlot: slot,
+    });
+    for (const step of steps) {
+      try {
+        await api.moveUpcoming(step.from, step.to, step.targetPriority);
+      } catch {
+        break;
+      }
+    }
+  }
+
+  function removeBatchFromQueue(rows, indices) {
+    const queueIndices = indices.map((i) => rows[i]).filter((qi) => qi != null && qi >= 0);
+    if (!queueIndices.length) return Promise.resolve();
+    return api.removeQueueBatch(queueIndices);
+  }
+
   let saving = $state(false);
   let clearing = $state(false);
 
@@ -190,6 +226,7 @@
           allowAddToPlaylist={true}
           showCachedMark={false}
           showArtistHead={false}
+          selectable={false}
           playTitle="Play or pause"
         />
       </div>
@@ -221,11 +258,15 @@
           showCachedMark={false}
           showArtistHead={false}
           playTitle="Play now"
+          selectPrimary={true}
           onReorder={(from, to) => api.moveUpcoming(from, to).catch(() => {})}
+          onReorderBatch={(indices, slot) => reorderUpcomingBatch(0, priorityTracks.length, indices, slot, true)}
           reorderGroup="queue-upcoming"
           groupOffset={0}
           onCrossReorder={(from, targetOffset, slot) => handleCrossReorder(0, from, targetOffset, slot)}
+          onCrossReorderBatch={(indices, targetOffset, slot) => handleCrossReorderBatch(0, indices, targetOffset, slot)}
           onRemoveFromQueue={(_track, i) => api.removeQueue(priorityRows[i]).catch(() => {})}
+          onRemoveBatchFromQueue={(indices) => removeBatchFromQueue(priorityRows, indices)}
         />
       </div>
     {/if}
@@ -255,11 +296,15 @@
           showCachedMark={false}
           showArtistHead={false}
           playTitle="Play from here"
+          selectPrimary={priorityTracks.length === 0}
           onReorder={(from, to) => api.moveUpcoming(priorityCount + from, priorityCount + to).catch(() => {})}
+          onReorderBatch={(indices, slot) => reorderUpcomingBatch(priorityCount, backgroundTracks.length, indices, slot, false)}
           reorderGroup="queue-upcoming"
           groupOffset={priorityCount}
           onCrossReorder={(from, targetOffset, slot) => handleCrossReorder(priorityCount, from, targetOffset, slot)}
+          onCrossReorderBatch={(indices, targetOffset, slot) => handleCrossReorderBatch(priorityCount, indices, targetOffset, slot)}
           onRemoveFromQueue={(_track, i) => api.removeQueue(backgroundRows[i]).catch(() => {})}
+          onRemoveBatchFromQueue={(indices) => removeBatchFromQueue(backgroundRows, indices)}
         />
       </div>
     {/if}

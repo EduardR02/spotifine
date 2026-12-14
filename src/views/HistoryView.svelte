@@ -1,11 +1,28 @@
 <script>
   import { untrack } from "svelte";
-  import { api, library, ui } from "../lib/state.svelte.js";
+  import {
+    api,
+    library,
+    navigate,
+    navigateArtist,
+    openCredits,
+    presentation,
+    promotePlaylist,
+    session,
+    sessionEpoch,
+    ui,
+    writablePlaylists,
+  } from "../lib/state.svelte.js";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
+  import Menu, { placeAnchoredPopover, placePointPopover, placeSubmenuPopover } from "../components/Menu.svelte";
+  import CopyLinkItem from "../components/CopyLinkItem.svelte";
   import Select from "../components/Select.svelte";
   import SearchField from "../components/SearchField.svelte";
   import ConfirmDialog from "../components/ConfirmDialog.svelte";
+  import { personalConnected, setLiked } from "../lib/personal.svelte.js";
+  import { spotifyLink } from "../lib/spotify-link.js";
+  import { scrollbar } from "../lib/scrollbar.js";
   import { formatTime } from "../lib/time.js";
   import { observeStuck } from "../lib/sticky.js";
   import { createRowWindow, collectIndices } from "../lib/virtual.svelte.js";
@@ -143,6 +160,33 @@
     return KINDS[kind] || "Queue";
   }
 
+  function sourceRoute(context) {
+    if (!context) return null;
+    if (context === "liked") return { name: "liked", id: null };
+    const sep = context.indexOf(":");
+    if (sep <= 0) return null;
+    const kind = context.slice(0, sep);
+    const id = context.slice(sep + 1).trim();
+    if (!id) return null;
+    if (kind === "playlist" || kind === "album" || kind === "artist" || kind === "radio" || kind === "show") {
+      return { name: kind, id };
+    }
+    return null;
+  }
+
+  function openSource(e, entry) {
+    e.stopPropagation();
+    const target = sourceRoute(entry.context);
+    if (!target) return;
+    if (target.name === "artist") {
+      const idx = (entry.track?.artist_ids ?? []).indexOf(target.id);
+      const hint = idx >= 0 ? (entry.track?.artist_names?.[idx] ?? "") : (entry.track?.artist_names?.[0] ?? "");
+      navigateArtist(target.id, hint);
+    } else {
+      navigate(target.name, target.id);
+    }
+  }
+
   function entryAt(index) {
     pagesVersion;
     if (index < 0 || index >= total) return null;
@@ -159,7 +203,7 @@
   const clearLabelled = $derived(pane >= 770);
   const showSummary = $derived(pane >= 700);
   const dense = $derived(pane < 760);
-  const cols = $derived(["88px", "36px", "minmax(0, 1fr)", colSource && "minmax(0, 0.58fr)", colPlayed && "108px"].filter(Boolean).join(" "));
+  const cols = $derived(["88px", "36px", "minmax(0, 1fr)", colSource && "minmax(0, 0.58fr)", colPlayed && "108px", "28px"].filter(Boolean).join(" "));
 
   const visible = $derived.by(() =>
     renderedIndices.map((index) => {
@@ -273,6 +317,170 @@
   }
 
   const replay = (entry) => api.playQueue([entry.track], 0, "history").catch(() => {});
+
+  // Shared context menu state for history rows.
+  const MENU_MAX_H = 296;
+  const MENU_W = 264;
+  const menu = $state({
+    open: false, x: 0, top: null, bottom: null, maxH: 0,
+    track: null, entryKey: null, generation: 0, epoch: -1,
+    anchor: null, returnTo: null, liked: null, likeBusy: false,
+  });
+  let menuEl = $state(null);
+  const picker = $state({ open: false, x: 0, top: null, bottom: null, maxH: 0, track: null, trigger: null });
+  const goToMenu = $state({ open: false, x: 0, top: null, bottom: null, maxH: 0, trigger: null });
+
+  const canAddToPlaylist = $derived(!presentation.name && writablePlaylists().length > 0);
+  const menuIsTrack = $derived(!!menu.track?.uri?.startsWith("spotify:track:"));
+  const menuIsEpisode = $derived(!!menu.track?.uri?.startsWith("spotify:episode:"));
+  const menuLink = $derived(spotifyLink(menuIsEpisode ? "episode" : "track", menu.track?.id || menu.track?.uri));
+  const menuArtists = $derived.by(() => {
+    const track = menu.track;
+    if (!track) return [];
+    const names = track.artist_names ?? [];
+    const ids = track.artist_ids ?? [];
+    const linkable = names.map((name, i) => ({ name, id: ids[i] ?? "" })).filter((a) => a.id && a.name);
+    if (linkable.length) return linkable;
+    return track.artist_id ? [{ name: names[0] ?? "artist", id: track.artist_id }] : [];
+  });
+  const menuHasGoTo = $derived(menuIsTrack || (menuIsEpisode && !!menu.track?.album_id));
+  const menuHasGroup2 = $derived(menuIsTrack && (canAddToPlaylist || personalConnected()));
+  const menuHasGroup3 = $derived(menuIsTrack);
+  const menuHasGroup4 = $derived(menuHasGoTo || !!menuLink);
+
+  function closeMenus(returnFocus = false) {
+    const hadFocus = !!menuEl?.contains(document.activeElement);
+    menu.generation += 1;
+    menu.open = false;
+    picker.open = false;
+    goToMenu.open = false;
+    if (returnFocus && hadFocus) {
+      const target = menu.returnTo ?? menu.anchor;
+      queueMicrotask(() => {
+        if (target?.isConnected) target.focus({ preventScroll: true });
+      });
+    }
+  }
+
+  $effect(() => {
+    session.username; committedQuery; committedSort;
+    if (menu.open || picker.open || goToMenu.open) untrack(closeMenus);
+  });
+  $effect(() => () => { menu.generation += 1; });
+
+  function openMenuWith(placed, anchor, returnTo, entry) {
+    const track = entry?.track;
+    if (!track) return;
+    const generation = ++menu.generation;
+    const epoch = sessionEpoch();
+    Object.assign(menu, placed, {
+      open: true, anchor, returnTo, track, entryKey: entry.key, epoch,
+      liked: null, likeBusy: false,
+    });
+    picker.open = false;
+    goToMenu.open = false;
+    if (personalConnected() && track.uri?.startsWith("spotify:track:")) {
+      api.getTrackPlaylists(track.uri)
+        .then((refs) => {
+          if (menu.open && menu.generation === generation && menu.epoch === sessionEpoch()) {
+            menu.liked = (refs ?? []).some((ref) => ref.id === "liked");
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  function openRowMenuBtn(e, entry) {
+    e.stopPropagation();
+    if (menu.open && menu.entryKey === entry.key && menu.anchor === e.currentTarget) {
+      closeMenus();
+      return;
+    }
+    const placed = placeAnchoredPopover(e.currentTarget.getBoundingClientRect(), MENU_MAX_H, { width: MENU_W });
+    openMenuWith(placed, e.currentTarget, e.currentTarget, entry);
+  }
+
+  function onRowContextMenu(e, entry) {
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.focus?.({ preventScroll: true });
+    const placed = placePointPopover(e.clientX, e.clientY, MENU_MAX_H, { width: MENU_W });
+    openMenuWith(placed, null, e.currentTarget, entry);
+  }
+
+  function onRowKeyDown(e, entry) {
+    if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = e.currentTarget.getBoundingClientRect();
+      const placed = placePointPopover(rect.left + 48, rect.bottom, MENU_MAX_H, { width: MENU_W });
+      openMenuWith(placed, null, e.currentTarget, entry);
+      return;
+    }
+    if (e.key === "Enter" && !e.target?.closest?.("button, a")) {
+      e.preventDefault();
+      replay(entry);
+    }
+  }
+
+  function onRowClick(e, entry) {
+    if (e.target?.closest?.("button, a")) return;
+    replay(entry);
+  }
+
+  async function toggleLiked() {
+    const { track, liked, generation } = menu;
+    if (!track?.uri || liked === null || menu.likeBusy) return;
+    menu.likeBusy = true;
+    try {
+      await setLiked([track.uri], !liked);
+      if (menu.open && menu.generation === generation) menu.liked = !liked;
+    } catch (reason) {
+      ui.error = `Could not ${liked ? "remove from" : "save to"} Liked Songs. ${reason instanceof Error ? reason.message : String(reason ?? "")}`.trim();
+    } finally {
+      if (menu.generation === generation) menu.likeBusy = false;
+    }
+  }
+
+  function openPicker(e) {
+    if (!menu.track) return;
+    goToMenu.open = false;
+    const placed = placeSubmenuPopover(e.currentTarget, 360, { width: 224, preferLeft: true, respectTopbar: true });
+    Object.assign(picker, placed, { open: true, trigger: e.currentTarget, track: menu.track });
+  }
+
+  function openGoTo(e) {
+    if (!menu.track) return;
+    picker.open = false;
+    const count =
+      (menuIsTrack ? 1 : 0) +
+      (menuIsTrack && menu.track?.album_id ? 1 : 0) +
+      (menuIsEpisode && menu.track?.album_id ? 1 : 0) +
+      menuArtists.length;
+    const placed = placeSubmenuPopover(e.currentTarget, Math.max(88, 36 * count + 16), {
+      width: 228, preferLeft: true, respectTopbar: true,
+    });
+    Object.assign(goToMenu, placed, { open: true, trigger: e.currentTarget });
+  }
+
+  async function addToPlaylist(playlist) {
+    if (!picker.track?.uri) return;
+    const uri = picker.track.uri;
+    closeMenus();
+    try {
+      await api.addPlaylistTracks(playlist.id, [uri]);
+      promotePlaylist(playlist.id);
+      api.touchPlaylistActivity(playlist.id).catch(() => {});
+    } catch (reason) {
+      ui.error = `Could not add to ${playlist.name}. ${reason instanceof Error ? reason.message : String(reason ?? "")}`.trim();
+    }
+  }
+
+  function runMenuAction(fn) {
+    const track = menu.track;
+    closeMenus();
+    if (track) fn(track);
+  }
 </script>
 
 {#snippet placeholder(i)}
@@ -285,6 +493,7 @@
     </span>
     {#if colSource}<span class="sk" style="width:{86 - ((i * 13) % 34)}px"></span>{/if}
     {#if colPlayed}<span class="sk" style="width:52px"></span>{/if}
+    <span></span>
   </div>
 {/snippet}
 
@@ -348,6 +557,7 @@
         <span class="hi-track-head">Track</span>
         {#if colSource}<span>Source</span>{/if}
         {#if colPlayed}<span class="hi-played-head">Played</span>{/if}
+        <span></span>
       </div>
     {/if}
   </div>
@@ -384,8 +594,19 @@
               {#if !row.entry}
                 {@render placeholder(row.index)}
               {:else}
+                {@const srcTarget = colSource ? sourceRoute(row.entry.context) : null}
+                {@const srcLabel = colSource ? sourceLabel(row.entry.context) : ""}
                 <div class="hi-row" data-history-key={row.entry.key} class:opens-day={row.opensDay} class:heads-list={row.headsList} class:repeat={row.repeat}>
-                  <button class="hi-main" title={`Play ${row.entry.track.name}`} onclick={() => replay(row.entry)}>
+                  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+                  <div
+                    class="hi-main"
+                    role="row"
+                    tabindex="0"
+                    title={`Play ${row.entry.track.name}`}
+                    onclick={(e) => onRowClick(e, row.entry)}
+                    oncontextmenu={(e) => onRowContextMenu(e, row.entry)}
+                    onkeydown={(e) => onRowKeyDown(e, row.entry)}
+                  >
                     <time class="hi-when" datetime={row.entry.iso}>
                       {#if row.opensDay || !grouped}<span class="hi-day">{row.entry.dayLabel}</span>{/if}
                       <span class="hi-clock tnum">{row.entry.clock}</span>
@@ -398,7 +619,18 @@
                       <strong>{row.entry.track.name}</strong>
                       <span>{row.entry.artists}</span>
                     </span>
-                    {#if colSource}<span class="hi-source">{sourceLabel(row.entry.context)}</span>{/if}
+                    {#if colSource}
+                      {#if srcTarget && srcLabel}
+                        <button
+                          type="button"
+                          class="hi-source hi-source-link"
+                          title={`Open ${srcLabel}`}
+                          onclick={(e) => openSource(e, row.entry)}
+                        >{srcLabel}</button>
+                      {:else}
+                        <span class="hi-source">{srcLabel}</span>
+                      {/if}
+                    {/if}
                     {#if colPlayed}
                       <span class="hi-played" title={row.entry.heardTitle}>
                         <span class="sr-only">{row.entry.completed ? "Played in full, " : "Partial play, "}</span>
@@ -406,7 +638,19 @@
                         <span class="hi-heard tnum">{row.entry.heardTime}</span>
                       </span>
                     {/if}
-                  </button>
+                    <span class="hi-more">
+                      <button
+                        type="button"
+                        title="More options"
+                        aria-label="More options"
+                        aria-haspopup="menu"
+                        aria-expanded={menu.open && menu.entryKey === row.entry.key}
+                        onclick={(e) => openRowMenuBtn(e, row.entry)}
+                      >
+                        <Icon name="more" size={15} />
+                      </button>
+                    </span>
+                  </div>
                 </div>
               {/if}
             </div>
@@ -428,6 +672,124 @@
   onConfirm={clearAll}
   onCancel={() => (confirmClear = false)}
 />
+
+{#if menu.open}
+  <Menu
+    class="track-menu"
+    placement={menu}
+    anchor={menu.anchor}
+    returnTo={menu.returnTo ?? menu.anchor}
+    group
+    bind:element={menuEl}
+    label="Track actions"
+    onclose={closeMenus}
+  >
+    <div class="menu-scroll" use:scrollbar style:max-height="{menu.maxH}px">
+      <div class="menu-split" role="group" aria-label="Queue actions">
+        <button
+          class="menu-item menu-split-primary"
+          role="menuitem"
+          onclick={() => runMenuAction((t) => api.playNext(t, "history").catch(() => {}))}
+        >
+          <Icon name="play-next" size={16} /><span class="menu-label">Play next</span>
+        </button>
+        <span class="menu-split-sep" aria-hidden="true"></span>
+        <button
+          class="menu-item menu-split-secondary"
+          role="menuitem"
+          title="Add to end of Up Next"
+          aria-label="Add to queue"
+          onclick={() => runMenuAction((t) => api.addQueue(t, "history").catch(() => {}))}
+        >
+          <Icon name="queue-add" size={15} /><span>Queue</span>
+        </button>
+      </div>
+
+      {#if menuHasGroup2}
+        <div class="menu-sep" role="separator"></div>
+        {#if canAddToPlaylist && menuIsTrack}
+          <button class="menu-item" aria-haspopup="menu" aria-expanded={picker.open} onclick={openPicker}>
+            <Icon name="playlist-add" size={16} /><span class="menu-label">Add to playlist</span>
+            <span class="chev"><Icon name="forward" size={14} /></span>
+          </button>
+        {/if}
+        {#if personalConnected() && menuIsTrack}
+          <button
+            class="menu-item"
+            class:liked={menu.liked === true}
+            role="menuitemcheckbox"
+            aria-checked={menu.liked === true}
+            aria-busy={menu.liked === null || menu.likeBusy}
+            onclick={toggleLiked}
+          >
+            <Icon name={menu.liked ? "heart-f" : "heart"} size={16} />
+            <span class="menu-label">{menu.liked ? "Remove from Liked Songs" : "Add to Liked Songs"}</span>
+          </button>
+        {/if}
+      {/if}
+
+      {#if menuHasGroup3}
+        <div class="menu-sep" role="separator"></div>
+        <button class="menu-item" onclick={() => runMenuAction((t) => openCredits(t))}>
+          <Icon name="credits" size={16} /><span class="menu-label">View credits</span>
+        </button>
+      {/if}
+
+      {#if menuHasGroup4}
+        <div class="menu-sep" role="separator"></div>
+        {#if menuHasGoTo}
+          <button class="menu-item" aria-haspopup="menu" aria-expanded={goToMenu.open} onclick={openGoTo}>
+            <Icon name="goto" size={16} /><span class="menu-label">Go to</span>
+            <span class="chev"><Icon name="forward" size={14} /></span>
+          </button>
+        {/if}
+        {#if menuLink}
+          <CopyLinkItem link={menuLink} close={closeMenus} />
+        {/if}
+      {/if}
+    </div>
+  </Menu>
+{/if}
+
+{#if picker.open}
+  <Menu class="track-submenu submenu" placement={picker} returnTo={picker.trigger} group label="Add to playlist" onclose={() => (picker.open = false)}>
+    <div class="menu-scroll" use:scrollbar style:max-height="{picker.maxH}px">
+      {#each writablePlaylists() as pl (pl.id)}
+        <button class="menu-item" title={pl.name} onclick={() => addToPlaylist(pl)}><span class="menu-label">{pl.name}</span></button>
+      {/each}
+    </div>
+  </Menu>
+{/if}
+
+{#if goToMenu.open && menu.track}
+  <Menu class="track-submenu submenu" placement={goToMenu} returnTo={goToMenu.trigger} group label="Go to" onclose={() => (goToMenu.open = false)}>
+    <div class="menu-scroll" use:scrollbar style:max-height="{goToMenu.maxH}px">
+      {#if menuIsTrack}
+        <button class="menu-item" onclick={() => runMenuAction((t) => navigate("radio", t.id))}>
+          <Icon name="radio" size={16} /><span class="menu-label">Song radio</span>
+        </button>
+      {/if}
+      {#if menuIsEpisode && menu.track?.album_id}
+        <button class="menu-item" onclick={() => runMenuAction((t) => navigate("show", t.album_id))}>
+          <Icon name="podcast" size={16} /><span class="menu-label">Podcast</span>
+        </button>
+      {/if}
+      {#if menuIsTrack && menu.track?.album_id}
+        <button class="menu-item" title={menu.track.album_name || "Album"} onclick={() => runMenuAction((t) => navigate("album", t.album_id))}>
+          <Icon name="album" size={16} /><span class="menu-label">Album</span>
+        </button>
+      {/if}
+      {#if menuIsTrack && menuArtists.length}
+        <div class="menu-sep" role="separator"></div>
+        {#each menuArtists as artist (artist.id)}
+          <button class="menu-item" title={artist.name} onclick={() => { closeMenus(); navigateArtist(artist.id, artist.name); }}>
+            <Icon name="artist" size={16} /><span class="menu-label">{artist.name}</span>
+          </button>
+        {/each}
+      {/if}
+    </div>
+  </Menu>
+{/if}
 
 <style>
   .history-page { padding-top: var(--s3); --hi-gap: var(--s4); }
@@ -463,6 +825,7 @@
   .hi-main {
     display: grid; grid-template-columns: var(--hi-cols); align-items: center; gap: var(--hi-gap);
     width: 100%; height: var(--row-h); padding: 0 var(--s3); border-radius: var(--r2); text-align: left;
+    cursor: pointer;
     transition: background-color var(--d1) var(--ease);
   }
   .hi-main:hover { background: var(--pool), var(--pool-rest); }
@@ -488,8 +851,30 @@
   .hi-row.repeat .hi-copy strong { color: var(--fg-1); font-weight: var(--w-body); }
   .hi-row.repeat .hi-main:hover .hi-copy strong { color: var(--fg); }
   .hi-row.repeat .hi-art::before { content: ""; position: absolute; left: calc(50% - 0.5px); top: calc((var(--row-h) - 36px) * -1); height: calc(var(--row-h) - 36px); width: 1px; background: var(--line-2); }
-  .hi-source { min-width: 0; font-size: var(--t-12); color: var(--fg-2); transition: color var(--d1) var(--ease); }
+  .hi-source { min-width: 0; font-size: var(--t-12); color: var(--fg-2); text-align: left; transition: color var(--d1) var(--ease); }
   .hi-source:empty::before { content: "—"; color: var(--fg-3); }
+  .hi-source-link {
+    justify-self: start; max-width: 100%;
+    text-decoration: underline transparent 1px; text-underline-offset: 3px;
+    transition: color var(--d1) var(--ease), text-decoration-color var(--d1) var(--ease);
+  }
+  .hi-source-link:hover, :global(:root[data-kbd-nav]) .hi-source-link:focus-visible {
+    color: var(--fg);
+    text-decoration-color: color-mix(in srgb, var(--accent) 72%, transparent);
+  }
+  .hi-more { display: grid; place-items: center; }
+  .hi-more button {
+    display: grid; place-items: center; width: 28px; height: 28px; flex: none;
+    border-radius: var(--rf); color: var(--fg-2); opacity: 0;
+    transition: color var(--d1) var(--ease), opacity var(--d1) var(--ease), background-color var(--d1) var(--ease);
+  }
+  .hi-main:hover .hi-more button,
+  .hi-more button[aria-expanded="true"],
+  :global(:root[data-kbd-nav]) .hi-more button:focus-visible { opacity: 1; }
+  .hi-more button:hover { color: var(--fg); background: var(--hover-2); }
+  .menu-scroll { padding: var(--s1); overflow-y: auto; overscroll-behavior: contain; }
+  :global(.menu.track-menu), :global(.menu.track-submenu) { padding: 0; }
+  :global(.menu.track-menu) { width: 264px; min-width: 0; max-width: calc(100vw - 16px); }
   .hi-played { display: grid; grid-template-columns: 52px minmax(0, 1fr); align-items: center; gap: var(--s3); }
   .hi-rail { display: block; width: 52px; height: 3px; border-radius: var(--rf); background: rgba(255, 255, 255, 0.13); overflow: hidden; }
   .hi-rail i { display: block; min-width: 3px; height: 100%; border-radius: inherit; background-image: var(--accent-grad); background-size: 52px 100%; background-repeat: no-repeat; }

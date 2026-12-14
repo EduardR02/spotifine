@@ -22,6 +22,22 @@
     return { x, top: null, bottom: window.innerHeight - (rect.top - 4), maxH: Math.max(minH, roomAbove) };
   }
 
+  /** Pin a cursor-anchored popover at `(clientX, clientY)` inside the topbar-aware band. */
+  export function placePointPopover(clientX, clientY, desiredH, { width = 264, minH = 132 } = {}) {
+    const band = popoverBand();
+    const maxX = Math.max(8, window.innerWidth - width - 8);
+    const x = clientX + width <= window.innerWidth - 8
+      ? Math.max(8, clientX)
+      : Math.max(8, Math.min(clientX - width, maxX));
+    const y = Math.max(band.top, Math.min(band.bottom, clientY));
+    const roomBelow = band.bottom - y;
+    const roomAbove = y - band.top;
+    if (roomBelow >= desiredH || roomBelow >= roomAbove) {
+      return { x, top: y, bottom: null, maxH: Math.max(minH, roomBelow) };
+    }
+    return { x, top: null, bottom: window.innerHeight - y, maxH: Math.max(minH, roomAbove) };
+  }
+
   /** Place a submenu beside its host `.menu`, flipping horizontally and vertically to stay in view. */
   export function placeSubmenuPopover(triggerEl, desiredH, { width = 220, preferLeft = false, minH = 132, respectTopbar = false } = {}) {
     const host = triggerEl.closest(".menu")?.getBoundingClientRect() ?? triggerEl.getBoundingClientRect();
