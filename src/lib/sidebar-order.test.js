@@ -161,13 +161,25 @@ test("reorderPins reorders pinned playlists and survives reload", () => {
   loadPins("pin-order-user");
   expect(pins.ids).toEqual([idC, idA, idB]);
 
-  // Also syncs with customOrder if customOrder is active.
-  setCustomOrder([`playlist:${idC}`, `playlist:${idA}`, `playlist:${idB}`]);
-  expect(reorderPins(idA, idB, "after")).toBe(true);
-  expect(pins.ids).toEqual([idC, idB, idA]);
-  expect(keys(libraryRailEntries(library, tree, pins.ids, "", [], pins.order))).toEqual([
+  // Pinned order always follows pins.ids even if pins.order has a different order or omits a newly pinned playlist.
+  const idD = "DDDDDDDDDDDDDDDDDDDDDD";
+  setCustomOrder([`playlist:${idA}`, `playlist:${idB}`, `playlist:${idC}`]);
+  togglePin(idD);
+  setLibrary([playlist(idA, 10), playlist(idB, 500), playlist(idC, 900), playlist(idD, 1000)]);
+  const treeWithD = [...tree, leaf({ id: idD })];
+  expect(keys(libraryRailEntries(library, treeWithD, pins.ids, "", [], pins.order))).toEqual([
+    `playlist:${idC}`,
+    `playlist:${idA}`,
+    `playlist:${idB}`,
+    `playlist:${idD}`,
+  ]);
+
+  expect(reorderPins(idA, idD, "after")).toBe(true);
+  expect(pins.ids).toEqual([idC, idB, idD, idA]);
+  expect(keys(libraryRailEntries(library, treeWithD, pins.ids, "", [], pins.order))).toEqual([
     `playlist:${idC}`,
     `playlist:${idB}`,
+    `playlist:${idD}`,
     `playlist:${idA}`,
   ]);
 });

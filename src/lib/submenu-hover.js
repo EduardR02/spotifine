@@ -171,6 +171,19 @@ export function createSubmenuHover({
     startCloseTimer();
   }
 
+  function startOpenTimer(id, trigger, delay) {
+    pendingOpenId = id;
+    pendingTrigger = trigger;
+    openTimer = setTimer(() => {
+      const targetId = pendingOpenId;
+      const targetTrigger = pendingTrigger;
+      openTimer = null;
+      pendingOpenId = null;
+      pendingTrigger = null;
+      if (targetId !== null) commitOpen(targetId, { focus: false, trigger: targetTrigger });
+    }, delay);
+  }
+
   function maybeExtendCorridor(event) {
     if (activeId === null || insideSubmenu || closeTimer === null || !exitPoint) return false;
     const pt = eventPoint(event);
@@ -182,6 +195,14 @@ export function createSubmenuHover({
     if (dist < bestCorridorDist && isInSafeCorridor(exitPoint, pt, rect)) {
       bestCorridorDist = dist;
       startCloseTimer();
+      // Keep a diagonal sweep across another trigger from hijacking the active submenu mid-transit.
+      if (openTimer !== null && pendingOpenId !== null) {
+        const targetId = pendingOpenId;
+        const targetTrigger = pendingTrigger;
+        clearTimer(openTimer);
+        openTimer = null;
+        startOpenTimer(targetId, targetTrigger, switchDelay);
+      }
       return true;
     }
     return false;
@@ -219,16 +240,7 @@ export function createSubmenuHover({
         commitOpen(id, { focus: false, trigger });
         return;
       }
-      pendingOpenId = id;
-      pendingTrigger = trigger;
-      openTimer = setTimer(() => {
-        const targetId = pendingOpenId;
-        const targetTrigger = pendingTrigger;
-        openTimer = null;
-        pendingOpenId = null;
-        pendingTrigger = null;
-        if (targetId !== null) commitOpen(targetId, { focus: false, trigger: targetTrigger });
-      }, delay);
+      startOpenTimer(id, trigger, delay);
     },
 
     leaveTrigger(id, event) {

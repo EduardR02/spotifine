@@ -79,6 +79,16 @@ test("Track Edit cuts map compiled playback <-> source lyric coordinates and tig
   expect(
     nextLyricDelayMs(sparseLines, 0, 8_000, 2, { edit, originalDurationMs, wireDurationMs }),
   ).toBe(3_500);
+
+  // Trailing lyric lines inside an outro cut clamped at the compiled end return null (no 25ms spin).
+  const outroCut = { cuts: [{ start_ms: 50_000, end_ms: 60_000 }], loop_range: null };
+  const outroLines = [
+    { start_time_ms: 45_000, words: "Last audible line" },
+    { start_time_ms: 55_000, words: "Cut outro line" },
+  ];
+  expect(
+    nextLyricDelayMs(outroLines, 0, 50_000, 1, { edit: outroCut, originalDurationMs: 60_000, wireDurationMs: 50_000 }),
+  ).toBeNull();
 });
 
 test("isInterludeText recognizes musical symbols and blank lines while keeping real lyrics", () => {

@@ -1,6 +1,6 @@
 <script>
   import { untrack } from "svelte";
-  import { api, presentation, promotePlaylist } from "../lib/state.svelte.js";
+  import { api, isWritablePlaylist, presentation, promotePlaylist } from "../lib/state.svelte.js";
   import { planPlaylistMerge } from "../lib/playlist-merge.js";
   import { modalDialog } from "./modal-dialog.js";
   import Cover from "./Cover.svelte";
@@ -42,10 +42,10 @@
 
   const remainingCount = $derived(plan ? Math.max(0, plan.urisToAdd.length - addedOffset) : 0);
 
+  let mounted = true;
+  $effect(() => () => { mounted = false; });
+
   async function loadCompletePlaylist(id, signal) {
-    const page = await api.browsePlaylist(id);
-    if (signal.aborted) return null;
-    if (page && Array.isArray(page.tracks) && page.rows_complete === true) return page;
     const fresh = await api.refreshPlaylist(id, signal);
     if (signal.aborted) return null;
     if (fresh && Array.isArray(fresh.tracks) && fresh.rows_complete === true) return fresh;
@@ -56,7 +56,7 @@
     const sourceId = source?.id;
     const targetId = target?.id;
     loadNonce;
-    if (!sourceId || !targetId) return;
+    if (!sourceId || !targetId || sourceId === targetId) return;
 
     const controller = new AbortController();
     untrack(() => {
@@ -77,6 +77,7 @@
         plan = planPlaylistMerge(sourcePage.tracks, targetPage.tracks);
         loading = false;
         queueMicrotask(() => {
+          if (controller.signal.aborted || !mounted) return;
           if (plan?.urisToAdd.length > 0) confirmButton?.focus();
           else doneButton?.focus();
         });
@@ -105,18 +106,24 @@
       writeError = "Playlists cannot be edited in presentation mode.";
       return;
     }
+    if (!isWritablePlaylist(target) || source?.id === target?.id) {
+      writeError = "This playlist cannot be modified.";
+      return;
+    }
     busy = true;
     writeError = "";
     try {
       const uris = plan.urisToAdd;
       for (let i = addedOffset; i < uris.length; i += 100) {
         await api.addPlaylistTracks(target.id, uris.slice(i, i + 100));
+        if (!mounted) return;
         addedOffset = Math.min(uris.length, i + 100);
       }
       promotePlaylist(target.id);
       api.touchPlaylistActivity(target.id).catch(() => {});
       onComplete?.(target.id, uris.length);
     } catch (cause) {
+      if (!mounted) return;
       writeError = cause instanceof Error ? cause.message : String(cause || `Could not add songs to “${target.name}”.`);
       busy = false;
     }

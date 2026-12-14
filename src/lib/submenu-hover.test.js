@@ -333,6 +333,35 @@ describe("createSubmenuHover", () => {
     expect(clock.activeCount).toBe(0);
   });
 
+  test("diagonal corridor traversal across a second trigger defers switching until cursor settles", () => {
+    const clock = makeFakeTimers();
+    const events = [];
+    const submenuRect = { left: 240, right: 460, top: 200, bottom: 560 };
+    const ctrl = createSubmenuHover({
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      onOpen: (id) => events.push(["open", id]),
+      onClose: (id) => events.push(["close", id]),
+      getSubmenuRect: () => submenuRect,
+    });
+
+    ctrl.enterTrigger("picker", { pointerType: "mouse" });
+    ctrl.leaveTrigger("picker", { pointerType: "mouse", clientX: 500, clientY: 220 });
+    ctrl.enterTrigger("goto", { pointerType: "mouse", clientX: 492, clientY: 310 });
+
+    // Moving diagonally across goto toward picker's left-side submenu keeps deferring the switch.
+    clock.advance(40);
+    ctrl.moveInParent({ pointerType: "mouse", clientX: 482, clientY: 330 });
+    clock.advance(40);
+    ctrl.moveInParent({ pointerType: "mouse", clientX: 470, clientY: 350 });
+    expect(ctrl.activeId).toBe("picker");
+
+    // Once the pointer stops moving toward picker's submenu, goto opens after switchDelay.
+    clock.advance(SUBMENU_SWITCH_DELAY);
+    expect(ctrl.activeId).toBe("goto");
+    expect(events).toEqual([["open", "picker"], ["close", "picker"], ["open", "goto"]]);
+  });
+
   test("declined onOpen returning false leaves activeId null", () => {
     const clock = makeFakeTimers();
     const ctrl = createSubmenuHover({

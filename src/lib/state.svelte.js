@@ -1588,11 +1588,6 @@ export function libraryRailEntries(playlists, tree, pinnedIds = [], filter = "",
     return before(l, r);
   };
   const comparePinned = (l, r) => {
-    if (orderIndex.size > 0) {
-      const li = orderIndex.get(rowKey(l));
-      const ri = orderIndex.get(rowKey(r));
-      if (li !== undefined && ri !== undefined) return li - ri;
-    }
     const lp = pinnedRank.get(l.playlist.id) ?? Infinity;
     const rp = pinnedRank.get(r.playlist.id) ?? Infinity;
     return lp !== rp ? lp - rp : before(l, r);

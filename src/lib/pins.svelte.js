@@ -105,7 +105,7 @@ export function resetCustomOrder() {
   write(`sr.library-order:${pins.account}`, pins.order);
 }
 
-/** Reorders pinned playlists within `pins.ids` (and mirrors in `pins.order` if active). */
+/** Reorders pinned playlists within `pins.ids`. */
 export function reorderPins(fromId, toId, place = "before") {
   loadPins();
   if (!pins.account || !fromId || !toId || fromId === toId) return false;
@@ -120,20 +120,6 @@ export function reorderPins(fromId, toId, place = "before") {
   if (!changed) return false;
   pins.ids = next;
   write(`sr.library-pins:${pins.account}`, pins.ids);
-
-  if (pins.order.length > 0 && fromId !== LIKED && toId !== LIKED) {
-    const fromKey = `playlist:${fromId}`;
-    const toKey = `playlist:${toId}`;
-    if (isValidOrderKey(fromKey) && isValidOrderKey(toKey)) {
-      const order = pins.order.filter((key) => key !== fromKey);
-      const orderTargetIdx = order.indexOf(toKey);
-      if (orderTargetIdx >= 0) {
-        order.splice(place === "after" ? orderTargetIdx + 1 : orderTargetIdx, 0, fromKey);
-        pins.order = order;
-        write(`sr.library-order:${pins.account}`, pins.order);
-      }
-    }
-  }
   return true;
 }
 

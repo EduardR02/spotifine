@@ -23,7 +23,7 @@
     libraryKind,
     isWritablePlaylist,
   } from "../lib/state.svelte.js";
-  import { pressLibraryItem, pulseRailTarget, railDrag, trackDrag } from "../lib/dnd.svelte.js";
+  import { cancelRailDrag, pressLibraryItem, pulseRailTarget, railDrag, trackDrag } from "../lib/dnd.svelte.js";
   import { findFolder, folderContents, moveItem, parentOf, playlistIds } from "../lib/library-tree.js";
   import { isFolderOrDescendant, isRailReorderNoop, resolveRailTarget } from "../lib/sidebar-dnd.js";
   import { watchScrollFrame, collectIndices } from "../lib/virtual.svelte.js";
@@ -177,7 +177,7 @@
   }
 
   function openRailMenu(event, playlist) {
-    const hit = contextMenuAnchor(event);
+    const hit = contextMenuAnchor(event, railDrag.active);
     if (hit) railMenu = { playlist, ...hit };
   }
   function openFolderMenu(event, entry) {
@@ -307,7 +307,10 @@
     }
 
     const lastTopLevelKey = findLastTopLevelKey();
-    const lastTopLevelBottomY = railBody ? railBody.getBoundingClientRect().top + railOffsets[railOffsets.length - 1] : 0;
+    const reorderEndOffset = railEntries[railEntries.length - 1]?.kind === "liked"
+      ? railOffsets[railEntries.length - 1]
+      : railOffsets[railOffsets.length - 1];
+    const lastTopLevelBottomY = railBody ? railBody.getBoundingClientRect().top + reorderEndOffset : 0;
 
     return resolveRailTarget(dragged, y, hit, {
       filtered: !!filterQuery.trim(),
@@ -394,7 +397,9 @@
     if (t?.kind !== "reorder" || !railHeights.row) return null;
     let top;
     if (t.atEnd) {
-      top = railOffsets[railOffsets.length - 1];
+      top = railEntries[railEntries.length - 1]?.kind === "liked"
+        ? railOffsets[railEntries.length - 1]
+        : railOffsets[railOffsets.length - 1];
     } else {
       const hoverKey = t.hoverKey ?? t.key;
       const hoverPos = t.hoverPosition ?? t.position;
@@ -404,6 +409,11 @@
     }
     return { top, left: 8 + (t.depth ?? 0) * 16 };
   });
+  $effect(() => {
+    session.username; mode; writable;
+    untrack(() => { cancelRailDrag(); });
+  });
+  $effect(() => () => { cancelRailDrag(); });
   $effect(() => {
     session.username;
     untrack(() => { merging = null; });

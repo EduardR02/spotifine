@@ -70,6 +70,7 @@
 {#if targets.length || inside}
   <button
     class="menu-item"
+    role="menuitem"
     bind:this={button}
     aria-haspopup="menu"
     aria-expanded={!!placement}

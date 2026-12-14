@@ -249,3 +249,22 @@ test("cold-start preview holds Canvas until auth is ready and ignores equal cove
   p.owner.update({ key: "a", cover: { ...coverA }, enabled: true, visible: true, ahead: "b", ready: true });
   expect(p.picture.shown).toBe(settledShown);
 });
+
+test("hiding and restoring panel after video unload (e.g. toggling Lyrics) avoids undecoded black frame and stale previous loop", async () => {
+  const p = await showing("a", "loop-a");
+  expect(p.picture.shown).toMatchObject({ loop: "loop-a", cover: "a", swap: true });
+
+  // Toggle Lyrics on (visible: false) — NowPlayingPanel unmounts <video> so decoded("loop-a") is false.
+  p.play("a", "", { visible: false });
+  // Toggle Lyrics off (visible: true) on the same track — drops to cover until remounted <video> arrives.
+  p.play("a", "", { visible: true });
+  expect(p.picture).toMatchObject({ url: "loop-a", ready: false, haze: "hold", shown: { loop: "", cover: "a", swap: false } });
+  p.owner.arrive("loop-a");
+  expect(p.picture).toMatchObject({ url: "loop-a", ready: true, haze: "video", shown: { loop: "loop-a", cover: "a", swap: true } });
+
+  // Toggle Lyrics on, skip to Track B while in Lyrics, then exit Lyrics — never remounts Track A's loop.
+  p.play("a", "", { visible: false });
+  p.play("b", "", { visible: false });
+  p.play("b", "", { visible: true });
+  expect(p.picture.shown).toEqual({ loop: "", cover: "b", swap: false });
+});

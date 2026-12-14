@@ -138,6 +138,7 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
 
   function update({ key: nextKey, cover: nextCover = null, enabled, visible: seen, ahead: next = "", ready: lookupReady = true }) {
     if (disposed) return;
+    const wasVisible = visible;
     if (!sameCover(cover, nextCover)) cover = nextCover;
     if (nextKey !== key || enabled !== allowed) {
       key = nextKey;
@@ -152,6 +153,20 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
       started = false;
       url = "";
       haze = allowed && key ? "hold" : "cover";
+    }
+    if (visible && !wasVisible) {
+      if (started && url && ready && !decoded(url)) {
+        // Video elements are unloaded while hidden (e.g. toggling Lyrics or closing the panel);
+        // show cover art and hold haze briefly until the remounted video decodes its first frame.
+        ready = false;
+        shown = { loop: "", cover, swap: false };
+        haze = "hold";
+        since = clock.now();
+        until(FRAME_WAIT_MS);
+      } else if (haze === "hold" && (shown.loop || (shown.cover !== null && !sameCover(cover, shown.cover)))) {
+        // Track changed while hidden: never remount the previous track's Canvas loop.
+        shown = { loop: "", cover, swap: false };
+      }
     }
     if (visible && allowed && key && !started) {
       if (canLookup) {

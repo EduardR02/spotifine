@@ -520,7 +520,17 @@
     observer.observe(target);
     return () => observer.disconnect();
   }
-  $effect(() => observeInScroll(headSentinel, (entry) => (headOver = !entry.isIntersecting), { rootMargin: "-56px 0px 0px 0px" }));
+  $effect(() => {
+    const stop = observeInScroll(headSentinel, (entry) => (headOver = !entry.isIntersecting), { rootMargin: "-56px 0px 0px 0px" });
+    if (!stop) {
+      headOver = false;
+      return;
+    }
+    return () => {
+      stop();
+      headOver = false;
+    };
+  });
   $effect(() => {
     if (!open) {
       detailsVisible = false;
@@ -553,7 +563,7 @@
   });
 
   $effect(() => {
-    if (!open || !videoShown) return;
+    if (!open || !videoShown || lyricsActive) return;
     return watchHazeBackdrop((next) => untrack(() => {
       hazeBackdrop = next;
       paintEdgeStrips();
@@ -574,7 +584,7 @@
 
   $effect(() => {
     const root = scrollEl;
-    if (!open || !videoShown || !detailsVisible || !root || !detailsCanvas || !detailsEl) return;
+    if (!open || !videoShown || lyricsActive || !detailsVisible || !root || !detailsCanvas || !detailsEl) return;
     measureDetailsOffset();
     alignDetailsCanvas();
     root.addEventListener("scroll", alignDetailsCanvas, { passive: true });
@@ -586,7 +596,7 @@
   $effect(() => {
     const video = frontEl;
     const canvas = detailsCanvas;
-    const active = open && videoShown && detailsVisible && frame.visible;
+    const active = open && videoShown && !lyricsActive && detailsVisible && frame.visible;
     const playing = canvasPlaying;
     void videoGain;
     void decodedLoops[shown.loop];
@@ -634,7 +644,8 @@
     groups.reduce((sum, g) => sum + (g.contributors?.length ?? 0), 0),
   );
 
-  const tone = $derived(coverTone(heroCover?.src ?? "", heroCover?.id ?? ""));
+  const toneCover = $derived(lyricsActive ? recordCover : heroCover);
+  const tone = $derived(coverTone(toneCover?.src ?? "", toneCover?.id ?? ""));
 
   // Quantize readability adjustments so minor haze fluctuations never restyle the panel.
   const shade = $derived(Math.round(Math.min(1, Math.max(0, (haze.lightBottom - 0.03) / 0.27)) * 20) / 20);

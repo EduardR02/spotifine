@@ -2780,6 +2780,9 @@ fn parse_lyric_time_ms(value: Option<&serde_json::Value>) -> u32 {
 }
 
 fn parse_track_lyrics(payload: &[u8]) -> Result<Option<TrackLyrics>, String> {
+    if payload.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
     let root: serde_json::Value = serde_json::from_slice(payload)
         .map_err(|error| format!("invalid lyrics JSON: {error}"))?;
     if root.get("error").and_then(serde_json::Value::as_bool) == Some(true) {
@@ -6999,8 +7002,10 @@ mod tests {
         assert!(unsynced.is_rtl);
         assert_eq!(unsynced.lines.len(), 2);
 
-        // Error flag, missing lyrics object, and blank-only lines resolve cleanly to Ok(None).
+        // Empty body, error flag, missing lyrics object, and blank-only lines resolve cleanly to Ok(None).
         for empty in [
+            b"".as_slice(),
+            b"   \n\t ".as_slice(),
             br#"{"error":true,"message":"not found"}"#.as_slice(),
             br#"{}"#.as_slice(),
             br#"{"lyrics":{"syncType":"LINE_SYNCED","lines":[]}}"#.as_slice(),

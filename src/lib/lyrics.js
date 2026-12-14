@@ -79,7 +79,6 @@ export function nextLyricDelayMs(
   if (nextIndex < 0 || nextIndex >= lines.length) return null;
 
   const pos = Math.max(0, Number(sourcePosMs) || 0);
-  const nextStartMs = lines[nextIndex].start_time_ms;
   const cuts = normalizeEditCuts(edit, originalDurationMs);
 
   let deltaMediaMs;
@@ -87,9 +86,19 @@ export function nextLyricDelayMs(
     const duration = Math.round(Number(originalDurationMs) || 0);
     const wire = Math.round(Number(wireDurationMs) || 0);
     const currentCompiled = sourceToCompiled(pos, cuts, duration, wire);
-    const nextCompiled = sourceToCompiled(nextStartMs, cuts, duration, wire);
-    deltaMediaMs = Math.max(0, nextCompiled - currentCompiled);
+    // Find the first upcoming line whose compiled timestamp strictly exceeds the current position,
+    // avoiding tight timer spins on lines clamped at the end of a cut/compiled timeline.
+    deltaMediaMs = null;
+    for (let i = nextIndex; i < lines.length; i++) {
+      const candidateCompiled = sourceToCompiled(lines[i].start_time_ms, cuts, duration, wire);
+      if (candidateCompiled > currentCompiled) {
+        deltaMediaMs = candidateCompiled - currentCompiled;
+        break;
+      }
+    }
+    if (deltaMediaMs === null) return null;
   } else {
+    const nextStartMs = lines[nextIndex].start_time_ms;
     deltaMediaMs = Math.max(0, nextStartMs - pos);
   }
 

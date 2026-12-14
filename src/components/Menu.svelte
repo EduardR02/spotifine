@@ -99,6 +99,7 @@
   else if (initialSubmenus) setContext(SUBMENU_HOST, initialSubmenus);
 
   $effect(() => () => {
+    if (!submenu) hoverController?.reset();
     ownSubmenus?.destroy();
   });
 
@@ -256,8 +257,6 @@
   function onMenuPointerMove(event) {
     if (!hoverController || !hoverController.activeId || event.pointerType === "touch") return;
     if (event.target.closest?.('[role="menu"]') !== el) return;
-    const item = event.target.closest?.('[role^="menuitem"], .menu-item');
-    if (item?.getAttribute("aria-haspopup") === "menu") return;
     hoverController.moveInParent(event);
   }
 

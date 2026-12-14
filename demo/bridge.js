@@ -55,6 +55,7 @@ function detailOf(id) {
     tracks: list.rows,
     tracks_total: list.rows.length,
     rows_complete: true,
+    membership_fresh: true,
     excluded_track_ids: [...list.excluded],
   };
 }

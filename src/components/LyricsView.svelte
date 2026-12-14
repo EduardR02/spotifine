@@ -69,7 +69,7 @@
 
   $effect(() => {
     const current = track;
-    if (active && current?.id && current.uri?.startsWith("spotify:track:")) {
+    if (active && playback.auth_state === "ready" && current?.id && current.uri?.startsWith("spotify:track:")) {
       untrack(() => loadTrackLyrics(current));
     }
   });
@@ -102,8 +102,9 @@
 
     let timer = 0;
     const syncAndSchedule = () => {
+      const rawPosMs = currentPositionMs();
       const sourceMs = playbackToLyricMs(
-        currentPositionMs(),
+        rawPosMs,
         edit,
         originalDurationMs,
         wireDurationMs,
@@ -111,6 +112,7 @@
       const idx = activeLyricIndex(list, sourceMs);
       if (idx !== activeIndex) activeIndex = idx;
       if (!visible || !playing) return;
+      if (wireDurationMs > 0 && rawPosMs >= wireDurationMs) return;
       const delay = nextLyricDelayMs(list, idx, sourceMs, speed, {
         edit,
         originalDurationMs,
@@ -703,14 +705,23 @@
 
   @media (prefers-reduced-motion: reduce) {
     .lyric-line,
+    .lyrics-cover-btn,
+    .lyrics-title,
+    .lyrics-pill,
     .lyrics-sync-pill,
     .lyrics-sk-line,
     .interlude-dots.breathing > span {
       animation: none;
       transition: none;
     }
-    .lyric-line.active {
+    .lyric-line.active,
+    .lyrics-cover-btn:not(:disabled):hover,
+    .lyrics-pill:hover {
       transform: none;
+    }
+    .lyrics-sync-pill:hover,
+    .lyrics-sync-pill:active {
+      transform: translateX(-50%);
     }
   }
 </style>

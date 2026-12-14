@@ -91,6 +91,10 @@ export function pressLibraryItem(ctx) {
   hold("library", ctx, e);
 }
 
+export function cancelRailDrag() {
+  if (press?.kind === "library") endDrag(false);
+}
+
 function updateGhostHint(target) {
   if (!ghostHintEl) return;
   let mode = "";
