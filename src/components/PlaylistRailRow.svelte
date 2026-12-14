@@ -9,6 +9,7 @@
      drag; a row that cannot move (a filtered list) passes none. */
   let { playlist, active = false, playing = false, pinned = false, depth = 0, parent = null, onmenu, onpress = null, observeCover } = $props();
   const writable = $derived(isWritablePlaylist(playlist));
+  const mergeTarget = $derived(railDrag.active && railDrag.target?.kind === "merge" && railDrag.target.playlistId === playlist.id);
   const needsCover = $derived(!playlist.cover_url && !playlist.cover_urls?.length);
   const activeTone = $derived(active ? coverTone(playlist.cover_url || playlist.cover_urls, playlist.id) : null);
 </script>
@@ -16,7 +17,10 @@
 <button class="lib-row" class:active class:playing
   class:no-drop={trackDrag.active && (!writable || trackDrag.sourcePlaylistId === playlist.id)}
   class:drag-source={railDrag.item?.kind === "playlist" && railDrag.item.id === playlist.id}
-  data-pid={writable ? playlist.id : undefined} data-parent={parent ?? ""}
+  class:drop-merge={mergeTarget}
+  data-pid={writable ? playlist.id : undefined}
+  data-rail-playlist={playlist.id}
+  data-parent={parent ?? ""}
   use:observeCover={needsCover ? playlist.id : null}
   style:padding-left={`${8 + depth * 16}px`}
   style:--mark={activeTone?.mark ?? null}
@@ -28,7 +32,9 @@
   onkeydown={(event) => onmenu?.(event, playlist)}>
   <Cover src={playlist.cover_url} srcs={playlist.cover_urls ?? []} id={playlist.id} name={playlist.name} size={32} />
   <span class="lib-name">{playlist.name}</span>
-  {#if trackDrag.active && writable}
+  {#if mergeTarget}
+    <span class="lib-merge-badge" aria-hidden="true">+ Add songs</span>
+  {:else if trackDrag.active && writable}
     <span class="lib-drop-hint tnum" aria-hidden="true">
       {#if trackDrag.count > 1}+{trackDrag.count}{:else}<Icon name="plus" size={13} />{/if}
     </span>

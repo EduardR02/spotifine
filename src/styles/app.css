@@ -1991,6 +1991,31 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
   font-family: var(--font-number); font-size: 11px; font-weight: var(--w-bold); line-height: 1;
   box-shadow: var(--bead-edge), 0 0 0 2px rgb(10 12 16 / 0.85), 0 4px 12px rgba(0, 0, 0, 0.55);
 }
+.rail-drag-hint {
+  position: absolute; top: calc(100% + 6px); left: 0; z-index: 3;
+  max-width: 280px; padding: 5px 11px; border-radius: var(--rf);
+  font-family: var(--font-small); font-size: var(--t-11); font-weight: var(--w-semi);
+  color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  opacity: 0; transform: translate3d(0, -4px, 0) scale(0.96);
+  transition: opacity var(--d1) var(--ease), transform var(--d1) var(--ease);
+}
+.rail-drag-hint.visible {
+  opacity: 1; transform: translate3d(0, 0, 0) scale(1);
+}
+.rail-drag-hint[data-mode="merge"] {
+  color: color-mix(in srgb, var(--rose) 84%, #ffffff);
+  box-shadow:
+    var(--lift-overlay),
+    inset 0 0 0 1px color-mix(in srgb, var(--rose-ink) 52%, transparent),
+    var(--catch);
+}
+.rail-drag-hint[data-mode="folder"] {
+  color: color-mix(in srgb, var(--accent) 84%, #ffffff);
+  box-shadow:
+    var(--lift-overlay),
+    inset 0 0 0 1px color-mix(in srgb, var(--accent) 52%, transparent),
+    var(--catch);
+}
 html.dragging-track, html.dragging-track body { cursor: grabbing; }
 html.dragging-track * { cursor: inherit; }
 html.dragging-track .tl-row:hover:not(.current):not(.selected) { background: transparent; }
@@ -2025,6 +2050,36 @@ html.dragging-track .tl-row:hover .c-more-pair button { opacity: 0; }
 .lib-row.no-drop { opacity: 0.45; cursor: not-allowed; }
 .lib-row.no-drop:hover { background: transparent; box-shadow: none; }
 .lib-row.no-drop .lib-drop-hint { color: var(--fg-3); }
+.lib-list.rail-dragging .lib-row:not(.active):not(.drop-merge):hover {
+  background: transparent;
+  box-shadow: none;
+}
+.lib-list.rail-dragging .lib-row:not(.active):not(.drop-merge):hover .lib-name {
+  color: var(--fg-1);
+}
+.lib-row.drop-merge,
+.lib-row.drop-merge:hover {
+  background:
+    linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--rose-ink) 19%, rgba(255, 255, 255, 0.05)),
+      color-mix(in srgb, var(--accent) 12%, rgba(255, 255, 255, 0.04))
+    );
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--rose-ink) 58%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 0 14px -4px color-mix(in srgb, var(--rose-ink) 38%, transparent);
+}
+.lib-row.drop-merge .lib-name { color: var(--fg); }
+.lib-merge-badge {
+  display: inline-flex; align-items: center;
+  height: 20px; padding: 0 7px; border-radius: var(--rf);
+  background: color-mix(in srgb, var(--rose-ink) 22%, rgba(16, 18, 24, 0.74));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--rose-ink) 54%, transparent);
+  color: color-mix(in srgb, var(--rose) 84%, #ffffff);
+  font-family: var(--font-small); font-size: 10.5px; font-weight: var(--w-semi);
+  letter-spacing: 0.01em; white-space: nowrap;
+}
 
 /* ---------------- Accessibility Overrides ---------------- */
 
@@ -2036,7 +2091,7 @@ html.dragging-track .tl-row:hover .c-more-pair button { opacity: 0; }
   .np-hero-copy, .np-details > *, .menu, .sel-list, .login-wait::before,
   .tl-row.selected::before, .tl-row.selected::after, .selection-bar { animation: none; }
   :is(.nav-item.active, .lib-row.active)::before, :is(.nav-item.active, .lib-row.active)::after,
-  .np-video, .np-art, .tl-drag-ghost, .tl-drag-card, .tl-drag-pill, .tl-row { transition: none; }
+  .np-video, .np-art, .tl-drag-ghost, .tl-drag-card, .tl-drag-pill, .rail-drag-hint, .tl-row { transition: none; }
   .topbar-title, .top-result:hover, .card:hover { transform: none; }
   .art > img.fresh { opacity: 1; }
   .tl.reordering .tl-row { transition: background-color var(--d1) var(--ease), opacity var(--d1) var(--ease); }

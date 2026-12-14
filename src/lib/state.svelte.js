@@ -1558,16 +1558,45 @@ export function setLibrary(playlists, { fresh = false, tree } = {}) {
   if (fresh) libraryState.fresh = true;
 }
 
-export function libraryRailEntries(playlists, tree, pinnedIds = [], filter = "", collapsedIds = []) {
+export function libraryRailEntries(playlists, tree, pinnedIds = [], filter = "", collapsedIds = [], customOrder = []) {
   const byId = new Map(playlists.map((p) => [p.id, p]));
   const rank = new Map(playlists.map((p, i) => [p.id, i]));
   const pinned = new Set(pinnedIds);
+  const pinnedRank = new Map(pinnedIds.map((id, i) => [id, i]));
   const collapsed = new Set(collapsedIds);
+  const orderIndex = new Map();
+  if (Array.isArray(customOrder) && customOrder.length > 0) {
+    for (let i = 0; i < customOrder.length; i++) {
+      const key = customOrder[i];
+      if (typeof key === "string" && !orderIndex.has(key)) orderIndex.set(key, i);
+    }
+  }
   const seen = new Set();
   const pinnedRows = [];
   const query = filter.trim().toLocaleLowerCase();
   const matches = (p) => !query || p.name?.toLocaleLowerCase().includes(query);
   const before = (l, r) => (l.at !== r.at ? (r.at > l.at ? 1 : -1) : l.rank === r.rank ? 0 : l.rank < r.rank ? -1 : 1);
+  const rowKey = (row) => (row.kind === "folder" ? `folder:${row.id}` : `playlist:${row.playlist.id}`);
+  const compareRows = (l, r) => {
+    if (orderIndex.size > 0) {
+      const li = orderIndex.get(rowKey(l));
+      const ri = orderIndex.get(rowKey(r));
+      if (li !== undefined && ri !== undefined) return li - ri;
+      if (li === undefined && ri !== undefined) return -1;
+      if (li !== undefined && ri === undefined) return 1;
+    }
+    return before(l, r);
+  };
+  const comparePinned = (l, r) => {
+    if (orderIndex.size > 0) {
+      const li = orderIndex.get(rowKey(l));
+      const ri = orderIndex.get(rowKey(r));
+      if (li !== undefined && ri !== undefined) return li - ri;
+    }
+    const lp = pinnedRank.get(l.playlist.id) ?? Infinity;
+    const rp = pinnedRank.get(r.playlist.id) ?? Infinity;
+    return lp !== rp ? lp - rp : before(l, r);
+  };
 
   function playlistRow(playlist) {
     const id = playlist?.id;
@@ -1587,7 +1616,12 @@ export function libraryRailEntries(playlists, tree, pinnedIds = [], filter = "",
         if (!children.length && (query || node.children?.length)) continue;
         const stamp = Number(node.last_activity);
         let folder = { kind: "folder", id: node.id, name: node.name, children, at: Number.isFinite(stamp) ? stamp : Number.NEGATIVE_INFINITY, rank: Infinity };
-        const lead = children[0];
+        let lead = children[0];
+        if (orderIndex.size > 0) {
+          for (let i = 1; i < children.length; i++) {
+            if (before(children[i], lead) < 0) lead = children[i];
+          }
+        }
         if (lead && before(lead, folder) < 0) folder = { ...folder, at: lead.at, rank: lead.rank };
         rows.push(folder);
       } else if (node.kind === "playlist") {
@@ -1595,7 +1629,7 @@ export function libraryRailEntries(playlists, tree, pinnedIds = [], filter = "",
         if (row) rows.push(row);
       }
     }
-    rows.sort(before);
+    rows.sort(compareRows);
     return rows;
   }
 
@@ -1604,8 +1638,8 @@ export function libraryRailEntries(playlists, tree, pinnedIds = [], filter = "",
     const row = playlistRow(playlist);
     if (row) roots.push(row);
   }
-  roots.sort(before);
-  pinnedRows.sort(before);
+  roots.sort(compareRows);
+  pinnedRows.sort(comparePinned);
   const entries = pinnedRows.map(({ playlist }) => ({ kind: "playlist", playlist, depth: 0, parent: null }));
   const countOf = (rows) => rows.reduce((sum, row) => sum + (row.kind === "folder" ? countOf(row.children) : 1), 0);
   function flatten(rows, depth, parent) {
@@ -1622,8 +1656,24 @@ export function libraryRailEntries(playlists, tree, pinnedIds = [], filter = "",
   }
   flatten(roots, 0, null);
   if (query) {
-    entries.sort((l, r) => (Number(pinned.has(r.playlist.id)) - Number(pinned.has(l.playlist.id))) ||
-      ((rank.get(l.playlist.id) ?? Infinity) - (rank.get(r.playlist.id) ?? Infinity)));
+    entries.sort((l, r) => {
+      const lPin = pinned.has(l.playlist.id);
+      const rPin = pinned.has(r.playlist.id);
+      if (lPin !== rPin) return Number(rPin) - Number(lPin);
+      if (lPin) {
+        const lp = pinnedRank.get(l.playlist.id) ?? Infinity;
+        const rp = pinnedRank.get(r.playlist.id) ?? Infinity;
+        if (lp !== rp) return lp - rp;
+      }
+      if (orderIndex.size > 0) {
+        const li = orderIndex.get(`playlist:${l.playlist.id}`);
+        const ri = orderIndex.get(`playlist:${r.playlist.id}`);
+        if (li !== undefined && ri !== undefined) return li - ri;
+        if (li === undefined && ri !== undefined) return -1;
+        if (li !== undefined && ri === undefined) return 1;
+      }
+      return (rank.get(l.playlist.id) ?? Infinity) - (rank.get(r.playlist.id) ?? Infinity);
+    });
   }
   return entries;
 }
@@ -2240,11 +2290,12 @@ const REFRESHED_ROW_FIELDS = ["cached", "play_count", "unavailable", "unavailabl
 function handlePlaylistRefresh(e) {
   const fresh = e.payload;
   const id = fresh?.id;
-  if (!id || route.name !== "playlist" || route.id !== id) return;
-  if (fresh.membership_fresh === true) {
-    detail.playlistMembershipUnavailable = false;
-    if (playlistRefreshRequests.size && Array.isArray(fresh.tracks)) notifyPlaylistRefresh(id, { page: fresh });
+  if (!id) return;
+  if (fresh.membership_fresh === true && playlistRefreshRequests.size && Array.isArray(fresh.tracks)) {
+    notifyPlaylistRefresh(id, { page: fresh });
   }
+  if (route.name !== "playlist" || route.id !== id) return;
+  if (fresh.membership_fresh === true) detail.playlistMembershipUnavailable = false;
   const open = detail.playlist;
   if (!open) { detail.playlist = fresh; return; }
   detail.playlist = {
@@ -2257,9 +2308,10 @@ function handlePlaylistRefresh(e) {
 
 function handlePlaylistMembershipVerified({ payload }) {
   const { id, snapshot_id } = payload;
-  if (route.name !== "playlist" || route.id !== id || playback.auth_state !== "ready") return;
-  verifiedPlaylist = { seq: browseSeq, id, snapshot_id };
+  if (!id || playback.auth_state !== "ready") return;
   if (playlistRefreshRequests.size) notifyPlaylistRefresh(id, { snapshot: snapshot_id });
+  if (route.name !== "playlist" || route.id !== id) return;
+  verifiedPlaylist = { seq: browseSeq, id, snapshot_id };
   const open = detail.playlist;
   if (open?.id === id && open.snapshot_id === snapshot_id) {
     detail.playlistMembershipUnavailable = false;
@@ -2268,10 +2320,11 @@ function handlePlaylistMembershipVerified({ payload }) {
 }
 
 function handlePlaylistMembershipUnavailable({ payload: { id } }) {
-  if (route.name !== "playlist" || route.id !== id || playback.auth_state !== "ready") return;
+  if (!id || playback.auth_state !== "ready") return;
+  if (playlistRefreshRequests.size) notifyPlaylistRefresh(id, { unavailable: true });
+  if (route.name !== "playlist" || route.id !== id) return;
   verifiedPlaylist = null;
   detail.playlistMembershipUnavailable = true;
-  if (playlistRefreshRequests.size) notifyPlaylistRefresh(id, { unavailable: true });
 }
 
 function refreshedRows(current, incoming) {

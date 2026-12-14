@@ -21,9 +21,11 @@
     moveLibraryItem,
     presentation,
     libraryKind,
+    isWritablePlaylist,
   } from "../lib/state.svelte.js";
-  import { pressLibraryItem, railDrag, trackDrag } from "../lib/dnd.svelte.js";
-  import { findFolder, folderContents, moveItem, playlistIds } from "../lib/library-tree.js";
+  import { pressLibraryItem, pulseRailTarget, railDrag, trackDrag } from "../lib/dnd.svelte.js";
+  import { findFolder, folderContents, moveItem, parentOf, playlistIds } from "../lib/library-tree.js";
+  import { isFolderOrDescendant, isRailReorderNoop, resolveRailTarget } from "../lib/sidebar-dnd.js";
   import { watchScrollFrame, collectIndices } from "../lib/virtual.svelte.js";
   import Icon from "./Icon.svelte";
   import Cover from "./Cover.svelte";
@@ -31,12 +33,22 @@
   import Menu from "./Menu.svelte";
   import SearchField from "./SearchField.svelte";
   import ConfirmDialog from "./ConfirmDialog.svelte";
+  import PlaylistMergeDialog from "./PlaylistMergeDialog.svelte";
   import MoveToFolder from "./MoveToFolder.svelte";
   import PlaylistActions from "./PlaylistActions.svelte";
   import { scrollbar } from "../lib/scrollbar.js";
   import PlaylistRailRow from "./PlaylistRailRow.svelte";
   import GlassRim from "./GlassRim.svelte";
-  import { pins, loadPins, isPinned, openFolder, toggleFolder } from "../lib/pins.svelte.js";
+  import {
+    pins,
+    loadPins,
+    isPinned,
+    openFolder,
+    toggleFolder,
+    reorderPins,
+    reorderRailItem,
+    resetCustomOrder,
+  } from "../lib/pins.svelte.js";
   import { avatar, loadAvatar } from "../lib/avatar.svelte.js";
   import { frost, haze } from "../lib/ambient.svelte.js";
   import { updates, installUpdate, restartUpdate } from "../lib/updates.svelte.js";
@@ -114,7 +126,7 @@
 
   $effect(() => { loadPins(session.username); });
   $effect(() => { loadAvatar(session.username); });
-  const filteredLibrary = $derived(libraryRailEntries(library, libraryState.tree, pins.ids, filterQuery, pins.folders));
+  const filteredLibrary = $derived(libraryRailEntries(library, libraryState.tree, pins.ids, filterQuery, pins.folders, pins.order));
   const writable = $derived(!presentation.name);
   const showLiked = $derived(writable && (!filterQuery.trim() || "liked songs".includes(filterQuery.trim().toLocaleLowerCase())));
 
@@ -152,6 +164,7 @@
 
   let railMenu = $state(null), folderMenu = $state(null), createMenu = $state(null);
   let renaming = $state(null), renameDraft = $state(""), renameField = $state(null), deleting = $state(null);
+  let merging = $state(null);
 
   function contextMenuAnchor(event, blocked = false) {
     const keyboard = event.type === "keydown";
@@ -235,16 +248,166 @@
     }
   }
 
-  function pressRow(event, item) {
-    if (!writable || filterQuery.trim() || renaming || event.target.closest?.("input")) return;
-    pressLibraryItem({
-      event, rowEl: event.currentTarget, item,
-      accepts: (target) => !!moveItem(libraryState.tree, item, target),
-      drop: (target) => moveLibraryItem(item, target),
+  function findLastTopLevelKey() {
+    for (let i = railEntries.length - 1; i >= 0; i--) {
+      const entry = railEntries[i];
+      if ((entry.kind === "playlist" || entry.kind === "folder") && !entry.pinned && (entry.parent ?? null) === null) {
+        return entry.key;
+      }
+    }
+    return null;
+  }
+
+  function resolveRailHit(dragged, item, x, y, lastTarget) {
+    const el = document.elementFromPoint(x, y);
+    if (!el || !libList?.contains(el)) return undefined;
+
+    let hit;
+    if (el.closest(".liked-row")) {
+      hit = { kind: "liked" };
+    } else {
+      const folderBtn = el.closest("[data-folder]");
+      const playlistBtn = folderBtn ? null : el.closest("[data-rail-playlist]");
+      if (folderBtn) {
+        const idx = railIndex.get(`folder:${folderBtn.dataset.folder}`);
+        const entry = idx != null ? railEntries[idx] : null;
+        if (!entry || entry.kind !== "folder") return undefined;
+        const nextEntry = railEntries[idx + 1];
+        const firstChildKey = !entry.collapsed && entry.count > 0 && nextEntry?.parent === entry.id ? nextEntry.key : null;
+        hit = {
+          kind: "folder",
+          id: entry.id,
+          name: entry.name,
+          key: entry.key,
+          parent: entry.parent,
+          depth: entry.depth,
+          collapsed: entry.collapsed,
+          count: entry.count,
+          firstChildKey,
+          rect: folderBtn.getBoundingClientRect(),
+        };
+      } else if (playlistBtn) {
+        const idx = railIndex.get(`playlist:${playlistBtn.dataset.railPlaylist}`);
+        const entry = idx != null ? railEntries[idx] : null;
+        if (!entry || entry.kind !== "playlist") return undefined;
+        hit = {
+          kind: "playlist",
+          id: entry.playlist.id,
+          name: entry.playlist.name,
+          key: entry.key,
+          parent: entry.parent,
+          depth: entry.depth,
+          pinned: entry.pinned,
+          writable: isWritablePlaylist(entry.playlist),
+          rect: playlistBtn.getBoundingClientRect(),
+        };
+      } else {
+        hit = { kind: "empty" };
+      }
+    }
+
+    const lastTopLevelKey = findLastTopLevelKey();
+    const lastTopLevelBottomY = railBody ? railBody.getBoundingClientRect().top + railOffsets[railOffsets.length - 1] : 0;
+
+    return resolveRailTarget(dragged, y, hit, {
+      filtered: !!filterQuery.trim(),
+      canMoveIntoFolder: (folderId) => !!moveItem(libraryState.tree, item, folderId),
+      isInsideDraggedFolder: (candidateId) => dragged.kind === "folder" && isFolderOrDescendant(libraryState.tree, dragged.id, candidateId),
+      isReorderNoop: (targetKey, position, targetParent, targetPinned) =>
+        isRailReorderNoop(railEntries, dragged, targetKey, position, targetParent, targetPinned),
+      lastTarget,
+      lastTopLevelKey,
+      lastTopLevelBottomY,
     });
   }
 
-  const dropRoot = $derived(railDrag.active && railDrag.target === null);
+  function dropRailItem(item, target) {
+    if (!writable || !target) return;
+    if (target.kind === "merge") {
+      const source = library.find((p) => p.id === item.id);
+      const dest = library.find((p) => p.id === target.playlistId);
+      if (source && dest && source.id !== dest.id && libraryKind(source) === "playlist" && isWritablePlaylist(dest)) {
+        merging = { source, target: dest };
+      }
+      return;
+    }
+    if (target.kind === "folder") {
+      const itemKey = `${item.kind}:${item.id}`;
+      const wasCustom = pins.order.length > 0;
+      moveLibraryItem(item, target.folderId);
+      if (wasCustom) {
+        if (target.folderId) {
+          reorderRailItem(filteredLibrary, itemKey, `folder:${target.folderId}`, "after", target.folderId);
+        } else {
+          const lastTop = findLastTopLevelKey();
+          if (lastTop && lastTop !== itemKey) reorderRailItem(filteredLibrary, itemKey, lastTop, "after", null);
+        }
+      }
+      return;
+    }
+    if (target.kind === "reorder") {
+      if (target.pinned && item.kind === "playlist") {
+        const targetId = target.key.startsWith("playlist:") ? target.key.slice(9) : "";
+        if (targetId) reorderPins(item.id, targetId, target.position);
+        return;
+      }
+      const itemKey = `${item.kind}:${item.id}`;
+      const currentParent = parentOf(libraryState.tree, item);
+      reorderRailItem(filteredLibrary, itemKey, target.key, target.position, target.parent);
+      if (currentParent !== target.parent) {
+        moveLibraryItem(item, target.parent);
+      }
+    }
+  }
+
+  function completeMerge(targetId) {
+    merging = null;
+    const row = libList?.querySelector?.(`.lib-row[data-pid="${targetId}"]`);
+    if (row) pulseRailTarget(row);
+  }
+
+  function pressRow(event, item) {
+    if (!writable || renaming || event.target.closest?.("input")) return;
+    if (item.kind === "folder" && filterQuery.trim()) return;
+    const key = `${item.kind}:${item.id}`;
+    const pl = item.kind === "playlist" ? library.find((p) => p.id === item.id) : null;
+    const dragged = {
+      kind: item.kind,
+      id: item.id,
+      key,
+      parent: item.kind === "playlist" && isPinned(item.id) ? null : parentOf(libraryState.tree, item),
+      pinned: item.kind === "playlist" && isPinned(item.id),
+      canMerge: item.kind === "playlist" && libraryKind(pl) === "playlist",
+    };
+    pressLibraryItem({
+      event,
+      rowEl: event.currentTarget,
+      item,
+      resolve: (x, y, lastTarget) => resolveRailHit(dragged, item, x, y, lastTarget),
+      drop: (target) => dropRailItem(item, target),
+    });
+  }
+
+  const dropRoot = $derived(railDrag.active && railDrag.target?.kind === "folder" && railDrag.target.folderId === null);
+  const railInsertLine = $derived.by(() => {
+    const t = railDrag.active ? railDrag.target : null;
+    if (t?.kind !== "reorder" || !railHeights.row) return null;
+    let top;
+    if (t.atEnd) {
+      top = railOffsets[railOffsets.length - 1];
+    } else {
+      const hoverKey = t.hoverKey ?? t.key;
+      const hoverPos = t.hoverPosition ?? t.position;
+      const idx = railIndex.get(hoverKey);
+      if (idx == null) return null;
+      top = hoverPos === "before" ? railOffsets[idx] : railOffsets[idx + 1];
+    }
+    return { top, left: 8 + (t.depth ?? 0) * 16 };
+  });
+  $effect(() => {
+    session.username;
+    untrack(() => { merging = null; });
+  });
   $effect(() => {
     session.username; route.name; route.id; mode; filterQuery;
     untrack(() => { railMenu = folderMenu = createMenu = null; });
@@ -259,7 +422,9 @@
     if (mode === "artists") return filteredArtists.map((artist) => ({ kind: "artist", key: `artist:${artist.id}`, artist }));
     if (mode === "podcasts") return filteredShows.map((show) => ({ kind: "show", key: `show:${show.id}`, show }));
     const entries = filteredLibrary.map((entry) => ({
-      ...entry, key: entry.kind === "folder" ? `folder:${entry.id}` : `playlist:${entry.playlist.id}`,
+      ...entry,
+      key: entry.kind === "folder" ? `folder:${entry.id}` : `playlist:${entry.playlist.id}`,
+      pinned: entry.kind === "playlist" && isPinned(entry.playlist.id),
     }));
     if (showLiked) {
       const liked = { kind: "liked", key: "liked" };
@@ -292,6 +457,9 @@
     keep(`folder:${renaming ?? ""}`, true);
     keep(`folder:${creating?.parent ?? ""}`, true);
     keep(railDrag.item ? `${railDrag.item.kind}:${railDrag.item.id}` : "");
+    if (railDrag.target?.kind === "reorder") keep(railDrag.target.hoverKey ?? railDrag.target.key, true);
+    else if (railDrag.target?.kind === "merge") keep(`playlist:${railDrag.target.playlistId}`);
+    else if (railDrag.target?.kind === "folder" && railDrag.target.folderId) keep(`folder:${railDrag.target.folderId}`);
     return collectIndices(railFirst, railLast, railEntries.length, extra).map((index) => ({ entry: railEntries[index], index }));
   });
 
@@ -518,7 +686,7 @@
 
     {#if creating && !creating.parent}{@render createField(0)}{/if}
 
-    <div class="lib-list" role="group" aria-label="Your library collection" class:fade-top={fadeTop} class:fade-bottom={fadeBottom} class:droppable={trackDrag.active} class:drop-root={dropRoot} bind:this={libList} use:scrollbar oncontextmenu={openListMenu}>
+    <div class="lib-list" role="group" aria-label="Your library collection" class:fade-top={fadeTop} class:fade-bottom={fadeBottom} class:droppable={trackDrag.active} class:rail-dragging={railDrag.active} class:drop-root={dropRoot} bind:this={libList} use:scrollbar oncontextmenu={openListMenu}>
       <div class="rail-probes" aria-hidden="true">
         <span class="lib-row" bind:this={rowProbe}></span>
         <span class="lib-folder" bind:this={folderProbe}></span>
@@ -558,10 +726,11 @@
                   </span>
                 </form>
               {:else}
+                {@const folderDropInto = railDrag.active && railDrag.target?.kind === "folder" && railDrag.target.folderId === entry.id}
                 <button
                   class="lib-folder"
                   class:shut={entry.collapsed}
-                  class:drop-into={railDrag.active && railDrag.target === entry.id}
+                  class:drop-into={folderDropInto}
                   class:drag-source={railDrag.item?.kind === "folder" && railDrag.item.id === entry.id}
                   data-folder={entry.id}
                   style:padding-left={`${8 + entry.depth * 16}px`}
@@ -575,7 +744,11 @@
                 >
                   <span class="lib-chevron"><Icon name="chevron-down" size={12} /></span>
                   <span class="lib-folder-name">{entry.name}</span>
-                  {#if entry.collapsed && entry.count}<span class="lib-count">{entry.count}</span>{/if}
+                  {#if folderDropInto}
+                    <span class="lib-folder-badge" aria-hidden="true">Move in</span>
+                  {:else if entry.collapsed && entry.count}
+                    <span class="lib-count">{entry.count}</span>
+                  {/if}
                 </button>
               {/if}
               {#if creating?.parent === entry.id && !entry.collapsed}{@render createField(entry.depth + 1)}{/if}
@@ -589,6 +762,10 @@
             {/if}
           </div>
         {/each}
+
+        {#if railInsertLine}
+          <div class="rail-insert" style:top="{railInsertLine.top}px" style:left="{railInsertLine.left}px" aria-hidden="true"></div>
+        {/if}
 
         <div style:padding-top={`${railOffsets[railOffsets.length - 1]}px`}>
           {#if mode === "artists"}
@@ -640,6 +817,10 @@
     {#snippet children(close)}
       <button class="menu-item" role="menuitem" onclick={() => { close(); startCreate("playlist"); }}><Icon name="playlist-add" size={16} />Create playlist</button>
       <button class="menu-item" role="menuitem" onclick={() => { close(); startCreate("folder"); }}><Icon name="folder-plus" size={16} />Create folder</button>
+      {#if pins.order.length > 0}
+        <div class="menu-sep" role="separator"></div>
+        <button class="menu-item" role="menuitem" onclick={() => { close(); resetCustomOrder(); }}><Icon name="restore" size={16} />Reset to recent order</button>
+      {/if}
     {/snippet}
   </Menu>
 {/if}
@@ -670,6 +851,15 @@
   />
 {/if}
 
+{#if merging}
+  <PlaylistMergeDialog
+    source={merging.source}
+    target={merging.target}
+    onComplete={completeMerge}
+    onCancel={() => (merging = null)}
+  />
+{/if}
+
 <style>
   .rail-body { position: relative; overflow-anchor: none; }
   .rail-item { left: 0; right: 0; }
@@ -689,10 +879,38 @@
   .lib-folder.shut .lib-chevron { transform: rotate(-90deg); }
   .lib-folder-name { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .lib-folder .lib-count { flex: none; }
-  .lib-folder.drop-into { color: var(--fg); background: var(--raise-2); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 50%, transparent); }
+  .lib-folder.drop-into {
+    color: var(--fg);
+    background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 18%, rgba(255, 255, 255, 0.05)), rgba(255, 255, 255, 0.03));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 56%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  }
   .lib-folder.drop-into .lib-chevron { color: var(--accent); }
+  .lib-folder-badge {
+    flex: none;
+    display: inline-flex; align-items: center;
+    height: 18px; padding: 0 7px; border-radius: var(--rf);
+    background: color-mix(in srgb, var(--accent) 22%, rgba(16, 18, 24, 0.72));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 50%, transparent);
+    color: color-mix(in srgb, var(--accent) 82%, #ffffff);
+    font-family: var(--font-small); font-size: 10px; font-weight: var(--w-semi);
+    letter-spacing: 0.01em; white-space: nowrap;
+  }
   .lib-folder.drag-source { opacity: 0.4; }
+  .lib-list.rail-dragging .lib-folder:hover:not(.drop-into) { color: var(--fg-2); background: transparent; }
   .lib-list.drop-root { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent); border-radius: var(--r2); }
+  .rail-insert {
+    position: absolute; right: 6px; height: 2px; margin-top: -1px;
+    border-radius: var(--rf);
+    background: var(--accent);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 68%, transparent);
+    pointer-events: none; z-index: 8;
+  }
+  .rail-insert::before {
+    content: ""; position: absolute; left: -3px; top: 50%;
+    width: 6px; height: 6px; margin-top: -3px; border-radius: 50%;
+    background: color-mix(in srgb, var(--accent) 84%, #ffffff);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 78%, transparent);
+  }
   .lib-folder-rename { display: flex; align-items: center; height: 30px; }
   .lib-folder-rename .field { width: 100%; }
   .lib-pin { display: grid; place-items: center; color: var(--fg-3); }

@@ -4,6 +4,7 @@
  */
 import { api, isWritablePlaylist, library, promotePlaylist, ui } from "./state.svelte.js";
 import { isBlockMoveNoop } from "./track-selection.js";
+import { sameRailTarget } from "./sidebar-dnd.js";
 
 export const trackDrag = $state({
   active: false,
@@ -49,6 +50,8 @@ let pointerX = 0;
 let pointerY = 0;
 let ghostWrap = null;
 let pillEl = null;
+let ghostHintEl = null;
+let ghostHintSig = "";
 let originRect = null;
 let layer = null;
 let rafId = 0;
@@ -88,22 +91,27 @@ export function pressLibraryItem(ctx) {
   hold("library", ctx, e);
 }
 
-function railHit(x, y) {
-  const el = document.elementFromPoint(x, y);
-  if (!el?.closest?.(".lib-list")) return undefined;
-  const heading = el.closest("[data-folder]");
-  if (heading) return heading.dataset.folder;
-  const row = el.closest("[data-parent]");
-  return row ? row.dataset.parent || null : null;
-}
-
-function railTargetAt(held, x, y) {
-  const target = railHit(x, y);
-  if (target === undefined) return undefined;
-  if (held.railTarget && target === held.railTarget.raw) return held.railTarget.value;
-  const value = held.ctx.accepts(target) ? target : undefined;
-  held.railTarget = { raw: target, value };
-  return value;
+function updateGhostHint(target) {
+  if (!ghostHintEl) return;
+  let mode = "";
+  let text = "";
+  if (target?.kind === "merge") {
+    mode = "merge";
+    text = `Add songs to “${target.playlistName}”`;
+  } else if (target?.kind === "folder") {
+    mode = "folder";
+    text = target.folderId ? `Move into “${target.folderName}”` : "Move to top level";
+  }
+  const sig = `${mode}\u0000${text}`;
+  if (sig === ghostHintSig) return;
+  ghostHintSig = sig;
+  if (mode) {
+    ghostHintEl.dataset.mode = mode;
+    ghostHintEl.textContent = text;
+    ghostHintEl.classList.add("visible");
+  } else {
+    ghostHintEl.classList.remove("visible");
+  }
 }
 
 function releaseListeners() {
@@ -248,6 +256,15 @@ function buildGhost(rowEl, count = 1) {
     card.appendChild(badge);
   }
 
+  ghostHintEl = null;
+  ghostHintSig = "";
+  if (press.kind === "library") {
+    const hint = document.createElement("div");
+    hint.className = "rail-drag-hint glass-overlay";
+    card.appendChild(hint);
+    ghostHintEl = hint;
+  }
+
   wrap.appendChild(card);
   layer.appendChild(wrap);
   pillEl = card;
@@ -367,8 +384,10 @@ function frame(now) {
   }
 
   if (press.kind === "library") {
-    const target = railTargetAt(press, pointerX, pointerY);
-    if (railDrag.target !== target) railDrag.target = target;
+    const target = press.ctx.resolve(pointerX, pointerY, press.railTarget);
+    press.railTarget = target;
+    if (!sameRailTarget(railDrag.target, target)) railDrag.target = target;
+    updateGhostHint(target);
   } else {
     const { zoneEl, slot, dropRow, dropQueue } = hitTest(pointerX, pointerY);
     if (trackDrag.listEl !== zoneEl) trackDrag.listEl = zoneEl;
@@ -394,7 +413,7 @@ function endDrag(commit) {
     const wasActive = railDrag.active;
     let moved = false;
     if (commit && wasActive) {
-      const target = railTargetAt(p, pointerX, pointerY);
+      const target = p.ctx.resolve(pointerX, pointerY, p.railTarget);
       if (target !== undefined) { p.ctx.drop(target); moved = true; }
     }
     Object.assign(railDrag, { active: false, item: null, target: undefined });
@@ -549,6 +568,10 @@ function pulseAccent(el) {
   } catch { /* animations unsupported */ }
 }
 
+export function pulseRailTarget(rowEl) {
+  if (rowEl?.isConnected) pulse(rowEl);
+}
+
 function pulse(rowEl) {
   try {
     rowEl.animate(
@@ -562,8 +585,12 @@ function retireGhost(mode) {
   if (!ghostWrap) return;
   const wrap = ghostWrap;
   const pill = pillEl;
+  const hint = ghostHintEl;
   ghostWrap = null;
   pillEl = null;
+  ghostHintEl = null;
+  ghostHintSig = "";
+  if (hint) hint.classList.remove("visible");
 
   if (mode === "return" && originRect) {
     const flight = "220ms cubic-bezier(0.2, 0, 0, 1)";
