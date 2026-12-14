@@ -307,6 +307,36 @@ const commands = {
     return url ? { url: new URL(url, document.baseURI).href, type: "video_looping" } : null;
   },
   browse_track_credits: ({ id }) => creditsFor(id) ?? Promise.reject("No credits for this track."),
+  browse_track_lyrics: ({ id }) => {
+    const uri = id?.startsWith("spotify:track:") ? id : `spotify:track:${id}`;
+    const track = known.get(uri);
+    const duration = track?.duration_ms ?? 210_000;
+    const verses = [
+      "Late-night signal drifting through the glass",
+      "Watching every silver headlight pass",
+      "All the quiet rooms begin to hum",
+      "Counting every beat before it comes",
+      "♪",
+      "Leave the static fading on the floor",
+      "Every chorus opens up a door",
+      "Golden weather waiting past the bend",
+      "Spin the record back and start again",
+      "♪",
+      "Hold the shimmer while the colours bloom",
+      "Soft reflection filling up the room",
+      "Nothing left to chase beyond the sound",
+      "Just the gentle rhythm coming round",
+    ];
+    const start = Math.min(8_000, Math.round(duration * 0.04));
+    const end = Math.max(start + 10_000, Math.round(duration * 0.88));
+    const step = Math.round((end - start) / verses.length);
+    return {
+      sync_type: "LINE_SYNCED",
+      provider: "Musixmatch",
+      is_rtl: false,
+      lines: verses.map((words, index) => ({ start_time_ms: start + index * step, words })),
+    };
+  },
   get_track_playlists: ({ uri }) => {
     const refs = likedUris.has(uri) ? [{ id: "liked", name: "Liked Songs" }] : [];
     for (const list of lists.values()) {

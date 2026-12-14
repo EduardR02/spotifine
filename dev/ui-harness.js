@@ -625,6 +625,47 @@ function trackCreditsPayload(id) {
   };
 }
 
+function trackLyricsPayload(id) {
+  const n = Number(String(id).replace(/\D/g, "")) || 0;
+  if (n % 7 === 6) return null;
+  if (n % 7 === 5) {
+    return {
+      sync_type: "UNSYNCED",
+      provider: "Musixmatch",
+      is_rtl: false,
+      lines: [
+        { start_time_ms: 0, words: "Midnight hums along the avenue" },
+        { start_time_ms: 0, words: "Streetlights painting glass in silver blue" },
+        { start_time_ms: 0, words: "Hold the quiet till the morning breaks" },
+        { start_time_ms: 0, words: "Every shadow bends and slowly wakes" },
+      ],
+    };
+  }
+  return {
+    sync_type: "LINE_SYNCED",
+    provider: "Musixmatch",
+    is_rtl: false,
+    lines: [
+      { start_time_ms: 4_000, words: "City lights dissolve into the rain" },
+      { start_time_ms: 11_500, words: "Footsteps echo down an empty lane" },
+      { start_time_ms: 19_200, words: "Half a melody still hangs in the air" },
+      { start_time_ms: 27_000, words: "Like a photograph we left somewhere" },
+      { start_time_ms: 35_000, words: "♪" },
+      { start_time_ms: 44_500, words: "Turn the dial until the static clears" },
+      { start_time_ms: 52_800, words: "Every chorus carrying the years" },
+      { start_time_ms: 61_000, words: "We were chasing colour through the dark" },
+      { start_time_ms: 69_400, words: "Waiting for a quiet little spark" },
+      { start_time_ms: 78_200, words: "Hold on to the cadence in the room" },
+      { start_time_ms: 87_000, words: "Let the bassline carry us past noon" },
+      { start_time_ms: 96_500, words: "♪" },
+      { start_time_ms: 108_000, words: "Slowly now the harbour lights come round" },
+      { start_time_ms: 118_000, words: "Every heavy thought is settling down" },
+      { start_time_ms: 129_000, words: "Nothing left to hurry, nowhere left to run" },
+      { start_time_ms: 141_000, words: "Just the steady shimmer of the rising sun" },
+    ],
+  };
+}
+
 const settings = {
   audio_cache_limit_mb: 1024, animated_canvas: true, devices_enabled: true,
   launch_at_login: false, start_minimized: false, minimize_to_tray: false, normalisation: false,
@@ -1188,6 +1229,7 @@ const mock = {
         emit("session", { auth_state: "logged_out", username: "", error: "" }); emitState(); return null;
       case "browse_followed_artists": return clone(followedArtists);
       case "browse_track_credits": return clone(trackCreditsPayload(args.id ?? args.trackId ?? "t0"));
+      case "browse_track_lyrics": return clone(trackLyricsPayload(args.id ?? args.trackId ?? "t0"));
       case "get_cache_stats": return { entries: 0, bytes: 0 };
       default: return null;
     }

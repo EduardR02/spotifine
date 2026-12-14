@@ -13,7 +13,6 @@
     playheadHeartbeat,
     playbackIdentity,
     ui,
-    setNowPlayingOpen,
     nowSaved,
     lookupSavedIn,
     invalidateSavedIn,
@@ -31,7 +30,12 @@
   import { formatTime } from "../lib/time.js";
   import { morphLayout } from "../lib/layout.js";
   import { frost, haze } from "../lib/ambient.svelte.js";
-  import { panel as nowPlayingPanel, nowPlayingShown } from "../lib/panel.svelte.js";
+  import {
+    panel as nowPlayingPanel,
+    nowPlayingShown,
+    toggleNowPlayingPanel,
+    togglePanelLyrics,
+  } from "../lib/panel.svelte.js";
   import { scrollbar } from "../lib/scrollbar.js";
   import { CONTROL_OPTIONS, readControlProfiles, writeControlProfiles } from "../lib/player-bar-controls.js";
   import { listen } from "@tauri-apps/api/event";
@@ -43,7 +47,21 @@
   let barMenu = $state(null);
   const current = $derived(playback.current_index >= 0 ? (playback.queue[playback.current_index] ?? null) : null);
   const isEpisode = $derived(!!current?.uri?.startsWith("spotify:episode:"));
-  const hasMark = $derived(controls.library && !!current && (nowSaved.refs.length > 0 || !!current.uri?.startsWith("spotify:track:")));
+  const isTrack = $derived(!!current?.uri?.startsWith("spotify:track:"));
+  const lyricsActive = $derived(nowPlayingShown() && nowPlayingPanel.lyrics && isTrack);
+  const lyricsDisabled = $derived(!current || isEpisode || !nowPlayingPanel.fits);
+  const lyricsTitle = $derived(
+    !nowPlayingPanel.fits
+      ? "Lyrics need a wider window"
+      : !current
+        ? "Nothing playing"
+        : isEpisode
+          ? "Lyrics aren't available for podcasts"
+          : lyricsActive
+            ? "Hide lyrics"
+            : "Lyrics",
+  );
+  const hasMark = $derived(controls.library && !!current && (nowSaved.refs.length > 0 || isTrack));
   const hasNow = $derived(controls.metadata || controls.artwork || hasMark);
 
   function openBarMenu(event) {
@@ -520,13 +538,26 @@
         {/if}
       {/if}
       <DevicePicker />
+      {#if controls.lyrics}
+        <button
+          class="btn-round p-lyrics"
+          class:on={lyricsActive}
+          aria-label="Lyrics"
+          aria-pressed={lyricsActive}
+          disabled={lyricsDisabled}
+          title={lyricsTitle}
+          onclick={() => togglePanelLyrics(morphLayout)}
+        >
+          <Icon name="lyrics" size={18} />
+        </button>
+      {/if}
       <button
         class="btn-round p-panel"
         class:on={nowPlayingShown()}
         aria-pressed={nowPlayingShown()}
         disabled={!nowPlayingPanel.fits}
         title={nowPlayingPanel.fits ? "Now playing details" : "Now playing needs a wider window"}
-        onclick={() => morphLayout(() => setNowPlayingOpen(!ui.nowPlayingOpen))}
+        onclick={() => toggleNowPlayingPanel(morphLayout)}
       >
         <Icon name="panel" size={18} />
       </button>
@@ -566,8 +597,8 @@
 
 {#if barMenu}
   <Menu at={barMenu.at} returnTo={playerBar} label="Player bar controls" onclose={() => (barMenu = null)}>
-    {#each CONTROL_OPTIONS as option, i (option.key)}
-      {#if i === 2}<div class="menu-sep" role="separator"></div>{/if}
+    {#each CONTROL_OPTIONS as option (option.key)}
+      {#if option.key === "artwork"}<div class="menu-sep" role="separator"></div>{/if}
       <button class="menu-item" role="menuitemcheckbox" aria-checked={controls[option.key]} onclick={() => toggleControl(option.key)}>
         <Icon name={option.icon} size={16} /><span class="menu-label">{option.label}</span>
         <span class="mark control-check">{#if controls[option.key]}<Icon name="check" size={14} />{/if}</span>
@@ -594,6 +625,8 @@
   .p-speed:hover:not(:disabled), .p-speed[aria-expanded="true"] { color: var(--fg); background: var(--hover-2); }
   .p-speed.on, .p-speed.on:hover:not(:disabled) { color: var(--accent); }
   .p-panel.on, .p-panel.on:hover:not(:disabled) { color: var(--fg); }
+  .p-lyrics { position: relative; }
+  .p-lyrics.on::after { content: ""; position: absolute; bottom: 1px; left: 50%; margin-left: -1.5px; width: 3px; height: 3px; border-radius: 50%; background: var(--accent); }
   .p-speed.on::after { content: ""; position: absolute; bottom: 1px; left: 50%; margin-left: -1.5px; width: 3px; height: 3px; border-radius: 50%; background: var(--accent); }
   :global(.menu.speed-menu) { padding: var(--s3) var(--s3) var(--s1); width: 280px; border: 0; border-radius: var(--r3); color: var(--fg-1); }
   .speed-slider { display: flex; }

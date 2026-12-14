@@ -14,10 +14,11 @@
   import ArtistLinks from "./ArtistLinks.svelte";
   import Icon from "./Icon.svelte";
   import WindowControls from "./WindowControls.svelte";
+  import LyricsView from "./LyricsView.svelte";
   import { drawsWindowControls, frame } from "../lib/window-frame.svelte.js";
   import { coverTone } from "../lib/covertone.svelte.js";
   import { haze, watchHazeBackdrop, transparency } from "../lib/ambient.svelte.js";
-  import { panel as panelState } from "../lib/panel.svelte.js";
+  import { panel as panelState, setPanelLyrics } from "../lib/panel.svelte.js";
   import { formatTime } from "../lib/time.js";
   import { scrollbar } from "../lib/scrollbar.js";
   import { createCanvasOwner } from "../lib/canvas.js";
@@ -60,10 +61,11 @@
   let headSentinel = $state(null);
 
   const videoShown = $derived(Boolean(shown.loop));
-  const canSwap = $derived(Boolean(current) && shown.swap);
+  const lyricsActive = $derived(open && panelState.lyrics && isTrack);
+  const canSwap = $derived(Boolean(current) && shown.swap && !lyricsActive);
 
   $effect(() => {
-    ui.immersive = open && videoShown;
+    ui.immersive = open && videoShown && !lyricsActive;
   });
   $effect(() => () => {
     ui.immersive = false;
@@ -93,7 +95,7 @@
         }, CROSSFADE_MS) : 0;
       }
       shown = next;
-      haze.awaiting = open && picture.haze === "hold";
+      haze.awaiting = open && !lyricsActive && picture.haze === "hold";
     },
   });
   $effect(() => {
@@ -101,7 +103,7 @@
       key: canvasTrackKey,
       cover: recordCover,
       enabled: appSettings.animated_canvas && !frame.reducedMotion,
-      visible: open && frame.visible,
+      visible: open && frame.visible && !lyricsActive,
       ahead: aheadKey,
       ready: playback.ready === true && playback.auth_state === "ready",
     };
@@ -115,7 +117,7 @@
   let leavingUnder = $state(false);
   let leaveTimer = 0;
   $effect(() => () => clearTimeout(leaveTimer));
-  const sources = $derived(open ? [...new Set([leaving, shown.loop, canvasUrl, warmUrl])].filter(Boolean) : []);
+  const sources = $derived(open && !lyricsActive ? [...new Set([leaving, shown.loop, canvasUrl, warmUrl])].filter(Boolean) : []);
 
   // Unload removed video elements immediately to release hardware decoders.
   function holdLoop(node, source) {
@@ -160,7 +162,7 @@
     if (current?.album_id) navigate(isEpisode ? "show" : "album", current.album_id);
   }
 
-  const canvasPlaying = $derived(open && videoShown && frame.visible && ui.windowFocused && playback.playing);
+  const canvasPlaying = $derived(open && !lyricsActive && videoShown && frame.visible && ui.windowFocused && playback.playing);
 
   $effect(() => {
     const front = frontEl;
@@ -176,7 +178,7 @@
 
   $effect(() => {
     const readyEl = frontEl && decodedLoops[shown.loop] === frontEl ? frontEl : null;
-    haze.video = open && hazeSource === "video" && canvasUrl && shown.loop === canvasUrl ? readyEl : null;
+    haze.video = open && !lyricsActive && hazeSource === "video" && canvasUrl && shown.loop === canvasUrl ? readyEl : null;
   });
 
   const placeLoop = createPanelVideoPlacer();
@@ -403,7 +405,7 @@
   // Panel geometry follows the viewport and shell grid, not the current media.
   function measureCanvas() {
     const panel = panelEl;
-    if (!open || !panel || !stageEl) {
+    if (!open || !panel) {
       if (!open) haze.anchor = null;
       panelMetrics = null;
       return;
@@ -423,7 +425,8 @@
         panel.style.setProperty("--np-h", `${cssHeight}px`);
       }
     }
-    placeCanvas(boxChanged);
+    if (stageEl) placeCanvas(boxChanged);
+    else if (panelMetrics) applyCanvasFit(null, panelMetrics, boxChanged);
   }
 
   function placeCanvas(boxChanged = false) {
@@ -482,7 +485,7 @@
 
   $effect(() => {
     const panel = panelEl;
-    if (!open || !panel || !stageEl) return;
+    if (!open || !panel) return;
     const measure = () => untrack(measureCanvas);
     const observer = new ResizeObserver(measure);
     observer.observe(panel);
@@ -496,6 +499,7 @@
     open;
     panelEl;
     stageEl;
+    lyricsActive;
     frame.dpr;
     panelState.resizing;
     untrack(measureCanvas);
@@ -619,7 +623,7 @@
 
   $effect(() => {
     const track = current;
-    if (open && frame.visible && isTrack) untrack(() => loadTrackCredits(track));
+    if (open && frame.visible && isTrack && !lyricsActive) untrack(() => loadTrackCredits(track));
   });
 
   const PANEL_GROUPS = 3;
@@ -645,9 +649,10 @@
 
 <aside
   class="np-panel"
-  class:video={videoShown}
+  class:video={videoShown && !lyricsActive}
+  class:lyrics={lyricsActive}
   bind:this={panelEl}
-  aria-label="Now playing details"
+  aria-label={lyricsActive ? "Lyrics" : "Now playing details"}
   hidden={!open}
   style:--tone-glow={open && frame.visible ? tone.glow : undefined}
   style:--np-shade={shade}
@@ -655,6 +660,13 @@
   style:--video-gain={videoGain}
 >
   {#if current}
+    {#if lyricsActive}
+      <LyricsView
+        track={current}
+        active={lyricsActive && frame.visible}
+        onShowArtwork={() => setPanelLyrics(false)}
+      />
+    {:else}
     <div class="np-stage" bind:this={stageEl} aria-hidden="true">
       {#each sources as source (source)}
         <video
@@ -783,6 +795,7 @@
         </div>
       {/if}
     </div>
+    {/if}
   {:else}
     <div class="np-empty">
       <p>Nothing playing</p>
@@ -790,8 +803,17 @@
     </div>
   {/if}
 
-  <header class="np-head" class:glass-strip={headOver} data-tauri-drag-region="deep">
-    {#if canSwap}
+  <header class="np-head" class:glass-strip={headOver && !lyricsActive} data-tauri-drag-region="deep">
+    {#if lyricsActive}
+      <button
+        class="np-swap glass-plate"
+        type="button"
+        title="Show artwork"
+        onclick={() => setPanelLyrics(false)}
+      >
+        <Icon name="album" size={12} />Artwork
+      </button>
+    {:else if canSwap}
       <button
         class="np-swap glass-plate"
         type="button"

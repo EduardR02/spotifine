@@ -2,6 +2,7 @@ export const CONTROLS_KEY = "sr.player-bar-controls";
 
 export const CONTROL_OPTIONS = [
   { key: "speed", label: "Speed controls", icon: "clock" },
+  { key: "lyrics", label: "Lyrics button", icon: "lyrics" },
   { key: "mute", label: "Mute button", icon: "volume" },
   { key: "artwork", label: "Cover artwork", icon: "album" },
   { key: "metadata", label: "Title and artist", icon: "artist" },
@@ -11,6 +12,7 @@ export const CONTROL_OPTIONS = [
 function normalizeProfile(saved) {
   return {
     speed: saved?.speed !== false,
+    lyrics: saved?.lyrics !== false,
     mute: saved?.mute !== false,
     artwork: saved?.artwork !== false,
     metadata: saved?.metadata !== false,

@@ -1,4 +1,14 @@
 <script module>
+  export const SUBMENU_HOST = Symbol("submenu-host");
+
+  /** Focus the first enabled menuitem belonging directly to `node`. */
+  export function focusFirstMenuItem(node) {
+    if (!node) return;
+    const item = [...node.querySelectorAll('[role^="menuitem"]:not(:disabled)')]
+      .find((el) => el.closest('[role="menu"]') === node);
+    item?.focus({ preventScroll: true });
+  }
+
   /** Viewport band below the sticky topbar where fixed popovers remain clickable. */
   export function popoverBand() {
     const bar = document.querySelector(".topbar");
@@ -58,7 +68,8 @@
 </script>
 
 <script>
-  import { untrack } from "svelte";
+  import { setContext, untrack } from "svelte";
+  import { createSubmenuHover } from "../lib/submenu-hover.js";
 
   /** Top-layer glass menu anchored to a trigger, point, or explicit placement. */
   let {
@@ -71,16 +82,32 @@
     class: extra = "",
     placement = null,
     group = false,
+    submenu = false,
+    autofocus = true,
+    submenus = null,
+    onpointerenter = null,
+    onpointerleave = null,
     element = $bindable(null),
     onclose,
     children,
   } = $props();
+
+  const initialSubmenus = untrack(() => submenus);
+  const ownSubmenus = untrack(() => (group && !submenu && !initialSubmenus ? createSubmenuHover() : null));
+  const hoverController = $derived(submenus ?? ownSubmenus);
+  if (ownSubmenus) setContext(SUBMENU_HOST, ownSubmenus);
+  else if (initialSubmenus) setContext(SUBMENU_HOST, initialSubmenus);
+
+  $effect(() => () => {
+    ownSubmenus?.destroy();
+  });
 
   const el = $derived(element);
   let left = $state(0);
   let top = $state(0);
 
   function close(returnFocus = false) {
+    hoverController?.reset();
     const hadFocus = !!el?.contains(document.activeElement);
     const target = returnTo ?? anchor;
     // Hand focus back before onclose lets a virtualized host drop its anchor.
@@ -138,7 +165,11 @@
     for (const item of node.querySelectorAll(".menu-item:not([role])")) item.setAttribute("role", "menuitem");
     node.showPopover();
     untrack(place);
-    queueMicrotask(() => items()[0]?.focus());
+    if (untrack(() => autofocus)) {
+      queueMicrotask(() => {
+        if (el === node && node.isConnected) items()[0]?.focus({ preventScroll: true });
+      });
+    }
     const trigger = untrack(() => anchor);
     const onDown = (event) => {
       if (node.contains(event.target) || trigger?.contains(event.target)) return;
@@ -176,20 +207,28 @@
     if (event.defaultPrevented) return;
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       const split = document.activeElement?.closest?.(".menu-split");
-      if (!split || split.closest('[role="menu"]') !== el) return;
-      const siblings = [...split.querySelectorAll('[role^="menuitem"]:not(:disabled)')];
-      if (siblings.length < 2) return;
-      const idx = siblings.indexOf(document.activeElement);
-      if (idx < 0) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const next = event.key === "ArrowRight"
-        ? (idx + 1) % siblings.length
-        : (idx - 1 + siblings.length) % siblings.length;
-      siblings[next]?.focus();
+      if (split && split.closest('[role="menu"]') === el) {
+        const siblings = [...split.querySelectorAll('[role^="menuitem"]:not(:disabled)')];
+        if (siblings.length < 2) return;
+        const idx = siblings.indexOf(document.activeElement);
+        if (idx < 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const next = event.key === "ArrowRight"
+          ? (idx + 1) % siblings.length
+          : (idx - 1 + siblings.length) % siblings.length;
+        siblings[next]?.focus();
+        return;
+      }
+      if (submenu && event.key === "ArrowLeft") {
+        event.preventDefault();
+        event.stopPropagation();
+        close(true);
+      }
       return;
     }
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    hoverController?.close();
     event.preventDefault();
     event.stopPropagation();
     const list = items();
@@ -204,6 +243,31 @@
       : (rowIdx <= 0 ? groups.length - 1 : rowIdx - 1);
     groups[nextRow]?.[0]?.focus();
   }
+
+  function onMenuPointerOver(event) {
+    if (!hoverController || event.pointerType === "touch") return;
+    if (event.target.closest?.('[role="menu"]') !== el) return;
+    const item = event.target.closest?.('[role^="menuitem"], .menu-item');
+    if (!item || item.closest?.('[role="menu"]') !== el) return;
+    if (item.getAttribute("aria-haspopup") === "menu") return;
+    hoverController.enterSibling(event);
+  }
+
+  function onMenuPointerMove(event) {
+    if (!hoverController || !hoverController.activeId || event.pointerType === "touch") return;
+    if (event.target.closest?.('[role="menu"]') !== el) return;
+    const item = event.target.closest?.('[role^="menuitem"], .menu-item');
+    if (item?.getAttribute("aria-haspopup") === "menu") return;
+    hoverController.moveInParent(event);
+  }
+
+  function onMenuPointerDown(event) {
+    if (!hoverController || !hoverController.activeId) return;
+    if (event.target.closest?.('[role="menu"]') !== el) return;
+    const item = event.target.closest?.('[role^="menuitem"], .menu-item');
+    if (item?.getAttribute("aria-haspopup") === "menu") return;
+    hoverController.close();
+  }
 </script>
 
 <div
@@ -217,6 +281,11 @@
   style:top={placement ? (placement.top === null ? null : `${placement.top}px`) : `${top}px`}
   style:bottom={placement?.bottom == null ? null : `${placement.bottom}px`}
   onkeydown={onKeyDown}
+  onpointerdown={onMenuPointerDown}
+  onpointerover={onMenuPointerOver}
+  onpointermove={onMenuPointerMove}
+  onpointerenter={onpointerenter}
+  onpointerleave={onpointerleave}
 >
   {@render children?.(close)}
 </div>

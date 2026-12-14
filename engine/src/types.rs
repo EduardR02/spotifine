@@ -824,6 +824,22 @@ pub struct Canvas {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
+pub struct LyricLine {
+    pub start_time_ms: u32,
+    pub words: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TrackLyrics {
+    pub sync_type: String,
+    pub lines: Vec<LyricLine>,
+    pub provider: String,
+    pub is_rtl: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct Show {
     pub id: String,
     pub uri: String,

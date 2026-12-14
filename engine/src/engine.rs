@@ -1791,6 +1791,7 @@ impl Engine {
         self.auth_running = false;
         self.generation = self.generation.wrapping_add(1);
         crate::browse::clear_canvas_cache();
+        crate::browse::clear_lyrics_cache();
         self.enter_needs_login();
         if let Err(error) = self.clear_cached_credentials() {
             eprintln!("could not clear cached Spotify credentials: {error}");

@@ -272,6 +272,7 @@ pub fn run() {
         commands::browse_episode,
         commands::browse_profile,
         commands::browse_track_credits,
+        commands::browse_track_lyrics,
         commands::browse_canvas,
         commands::browse_followed_artists,
         commands::browse_saved_shows,

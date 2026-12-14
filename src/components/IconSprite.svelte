@@ -43,6 +43,7 @@
 <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7"/></symbol>
 <symbol id="i-library" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M3.6 21v-8.2M8.4 21V5.8M13.2 21V9.2"/><path d="M17.4 8.6l3.4 11.4"/></symbol>
 <symbol id="i-panel" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></symbol>
+<symbol id="i-lyrics" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="15.4" cy="8.6" r="4.2"/><path d="m12.5 5.7 5.8 5.8"/><path d="M11.6 10.2 5.3 16.8a1.35 1.35 0 0 0 1.9 1.9l6.6-6.3"/></symbol>
 <symbol id="i-repeat-one" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2.6 3.6 3.4L17 9.4"/><path d="M3.4 11v-1a4 4 0 0 1 4-4h13.2"/><path d="m7 21.4-3.6-3.4L7 14.6"/><path d="M20.6 13v1a4 4 0 0 1-4 4H3.4"/><path d="M11.2 10.4h1.2v4"/></symbol>
 <symbol id="i-chevron-up" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></symbol>
 <symbol id="i-chevron-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></symbol>

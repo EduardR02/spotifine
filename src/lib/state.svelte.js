@@ -47,6 +47,7 @@ const artistMemory = createLruCache({ max: 15, maxAgeMs: DETAIL_MEMORY_AGE_MS })
 const artistNameHints = createLruCache({ max: HISTORY_MAX });
 const cataloguePageCache = createLruCache({ max: 64 });
 const creditsCache = createLruCache({ max: 128 });
+const lyricsCache = createLruCache({ max: 128 });
 const likedFirstPage = createLruCache({ max: 1, maxAgeMs: 30_000 });
 const playlistRecommendationsCache = createLruCache({ max: 64 });
 /** Kept artist payload shown immediately on revisit while background refresh runs. */
@@ -952,6 +953,58 @@ export function loadTrackCredits(track) {
   loadCreditsInto(trackCredits, id, () => ++panelCreditsSeq, (s) => s === panelCreditsSeq);
 }
 
+/* ---------------- Lyrics ---------------- */
+
+export const trackLyrics = $state({ id: null, loading: false, loaded: false, data: null, error: null });
+let lyricsSeq = 0;
+
+function readTrackLyrics(id) {
+  const epoch = searchSessionEpoch;
+  return lyricsCache.load(id, () =>
+    api.browseTrackLyrics(id).then((data) => {
+      if (epoch !== searchSessionEpoch) throw new Error("The Spotify session changed.");
+      return data ?? null;
+    }),
+  );
+}
+
+export function loadTrackLyrics(track, { force = false } = {}) {
+  const id = track?.id?.trim?.() ?? "";
+  if (!id || !track?.uri?.startsWith("spotify:track:")) {
+    lyricsSeq += 1;
+    Object.assign(trackLyrics, { id: null, loading: false, loaded: false, data: null, error: null });
+    return;
+  }
+  if (force) lyricsCache.delete(id);
+  if (!force && trackLyrics.id === id && (trackLyrics.loading || (trackLyrics.loaded && !trackLyrics.error))) return;
+  const seq = ++lyricsSeq;
+  trackLyrics.id = id;
+  trackLyrics.error = null;
+  const cached = lyricsCache.get(id);
+  if (cached !== undefined) {
+    trackLyrics.data = cached;
+    trackLyrics.loading = false;
+    trackLyrics.loaded = true;
+    return;
+  }
+  trackLyrics.data = null;
+  trackLyrics.loading = true;
+  trackLyrics.loaded = false;
+  readTrackLyrics(id)
+    .then((data) => {
+      if (seq !== lyricsSeq) return;
+      trackLyrics.data = data ?? null;
+      trackLyrics.loading = false;
+      trackLyrics.loaded = true;
+    })
+    .catch((error) => {
+      if (seq !== lyricsSeq) return;
+      trackLyrics.loading = false;
+      trackLyrics.loaded = false;
+      trackLyrics.error = String(error || "Could not load lyrics.");
+    });
+}
+
 export function openCredits(track) {
   const id = track?.id?.trim?.() ?? "";
   credits.open = true;
@@ -993,7 +1046,7 @@ function resetSearchForSession() {
 }
 
 const sessionCaches = [
-  albumMemory, artistMemory, cataloguePageCache, creditsCache, likedFirstPage, playlistRecommendationsCache,
+  albumMemory, artistMemory, cataloguePageCache, creditsCache, lyricsCache, likedFirstPage, playlistRecommendationsCache,
 ];
 const disconnectCaches = [cataloguePageCache, likedFirstPage, playlistRecommendationsCache];
 
@@ -1039,6 +1092,8 @@ function observeSearchSession(payload) {
       artistAwaitingRefresh = null;
       panelCreditsSeq += 1;
       Object.assign(trackCredits, { id: null, loading: false, data: null, error: null });
+      lyricsSeq += 1;
+      Object.assign(trackLyrics, { id: null, loading: false, loaded: false, data: null, error: null });
       closeCredits();
       ui.error = null;
       browseSeq += 1;
@@ -2045,6 +2100,7 @@ export const api = {
   touchPlaylistActivity: (id) => invoke("touch_playlist_activity", { id }),
   getTrackPlaylists: (uri) => sessionInvoke("get_track_playlists", { uri }),
   browseTrackCredits: (id) => sessionInvoke("browse_track_credits", { id }),
+  browseTrackLyrics: (id) => sessionInvoke("browse_track_lyrics", { id }),
   getCacheStats: () => invoke("get_cache_stats"),
   clearCache: (kind) => invoke("clear_cache", { kind }),
   setAudioCacheLimit: (mb) => mutateAppSettings("audio_cache_limit_mb", "set_audio_cache_limit", { mb }),

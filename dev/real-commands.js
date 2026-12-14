@@ -43,6 +43,7 @@ export const READ_COMMANDS = new Set([
   "browse_artist_catalogue",
   "browse_liked_songs",
   "browse_track_credits",
+  "browse_track_lyrics",
   "browse_canvas",
   "browse_followed_artists",
   // Engine: the collection service's saved podcasts, read-only.

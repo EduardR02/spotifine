@@ -1565,7 +1565,9 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   transition: background-color var(--d1) var(--ease), color var(--d1) var(--ease);
 }
-.menu-item:hover:not(:disabled), :root[data-kbd-nav] .menu-item:focus-visible { background: rgba(255, 255, 255, 0.08); color: var(--fg); outline: none; }
+.menu-item:hover:not(:disabled),
+.menu-item[aria-expanded="true"],
+:root[data-kbd-nav] .menu-item:focus-visible { background: rgba(255, 255, 255, 0.08); color: var(--fg); outline: none; }
 .menu-item:hover:not(:disabled) { background: var(--pool), var(--pool-rest); }
 :root[data-kbd-nav] .menu-item:hover:not(:disabled):focus-visible { background: rgba(255, 255, 255, 0.08); }
 .menu-item .hint { margin-left: auto; flex: none; font-family: var(--font-mono); font-size: 10px; color: var(--fg-2); }
@@ -1574,11 +1576,14 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
 .menu-item.failed, .menu-item.failed:hover, :root[data-kbd-nav] .menu-item.failed:focus-visible { color: var(--love); }
 .menu-item > .icon:first-child { color: var(--fg-3); transition: color var(--d1) var(--ease), opacity var(--d1) var(--ease); }
 .menu-item:hover:not(:disabled) > .icon:first-child,
+.menu-item[aria-expanded="true"] > .icon:first-child,
 :root[data-kbd-nav] .menu-item:focus-visible > .icon:first-child,
 .menu-item:is(.danger, .done, .failed) > .icon:first-child { color: inherit; }
 .menu-item.liked > .icon:first-child, .menu-item.liked:hover > .icon:first-child, :root[data-kbd-nav] .menu-item.liked:focus-visible > .icon:first-child { color: var(--rose-ink); }
 .menu-item[aria-busy="true"] > .icon:first-child { opacity: 0.45; }
-.menu-item :is(.mark, .chev) { margin-left: auto; flex: none; display: grid; place-items: center; color: var(--fg-3); }
+.menu-item :is(.mark, .chev) { margin-left: auto; flex: none; display: grid; place-items: center; color: var(--fg-3); transition: color var(--d1) var(--ease); }
+.menu-item:is(:hover:not(:disabled), [aria-expanded="true"]) .chev,
+:root[data-kbd-nav] .menu-item:focus-visible .chev { color: var(--fg-1); }
 .menu-item.danger:hover:not(:disabled), :root[data-kbd-nav] .menu-item.danger:focus-visible { background: var(--danger-wash); color: var(--love); }
 .menu-sep { height: 1px; margin: var(--s1) var(--s3); background: rgba(255, 255, 255, 0.08); }
 .menu-header {

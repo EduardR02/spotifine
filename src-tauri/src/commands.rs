@@ -36,7 +36,8 @@ use crate::types::{
     LoopRange, PlaybackEvent, PlaybackState, Playlist, PlaylistDetail, PlaylistRead,
     PlaylistRecommendations, PlaylistRows, PlaylistUnchanged, PositionHeartbeat, RadioDetail,
     SearchResult, Show, ShowDetail, SongwriterPlaylist, TimeRange, Track, TrackCredits,
-    TrackEditDefinition, TrackEditStatus, TrackPlaylistRef, UserProfile, METADATA_BATCH_SIZE,
+    TrackEditDefinition, TrackEditStatus, TrackLyrics, TrackPlaylistRef, UserProfile,
+    METADATA_BATCH_SIZE,
 };
 use parking_lot::Mutex;
 use renderer_engine::{browse, collection, edits, follow};
@@ -912,6 +913,15 @@ pub async fn browse_track_credits(
 ) -> Result<TrackCredits, String> {
     let session = client.session().await?;
     browse::track_credits_browse(&session, &id).await
+}
+
+#[tauri::command]
+pub async fn browse_track_lyrics(
+    client: State<'_, Arc<EngineHost>>,
+    id: String,
+) -> Result<Option<TrackLyrics>, String> {
+    let session = client.session().await?;
+    browse::track_lyrics_browse(&session, &id).await
 }
 
 #[tauri::command]

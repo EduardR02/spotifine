@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use bytes::Bytes;
-use http::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+use http::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use librespot_core::cache::Cache;
@@ -27,12 +27,13 @@ use crate::types::{
     ArtistCataloguePage, ArtistDetail as ArtistBrowse, ArtistImage, ArtistOverview,
     ArtistPick, ArtistPickItem, ArtistReleaseCounts, ArtistReleasePage, ArtistReleases,
     ArtistTopCity, Canvas, Contributor as CreditArtist, CreditGroup as CreditRole,
-    EpisodeDetail as EpisodeRef, LikedSongsPage, LikedUrisPage, Playlist as PlaylistRef,
+    EpisodeDetail as EpisodeRef, LikedSongsPage, LikedUrisPage, LyricLine, Playlist as PlaylistRef,
     PlaylistDetail as PlaylistBrowse, PlaylistMembership, PlaylistRead,
     PlaylistRecommendations, PlaylistUnchanged, RadioDetail as RadioBrowse,
     RootlistNode as LibraryNode, SearchResult as SearchBrowse, SearchTop as SearchTopRef,
     Show as ShowRef, ShowBrowse, SongwriterPlaylist, Track as TrackRef, TrackCredits,
-    UserProfile, cover_urls_from_tracks, sanitize_playlist_description, METADATA_BATCH_SIZE,
+    TrackLyrics, UserProfile, cover_urls_from_tracks, sanitize_playlist_description,
+    METADATA_BATCH_SIZE,
 };
 
 /// Public artwork base; every cover URL is `{COVER_BASE}{40-hex-file-id}`.
@@ -388,6 +389,22 @@ static CANVAS_CACHE: LazyLock<Mutex<BoundedCache<String, Option<Canvas>>>> =
 /// Explicit logout/session reset hook. Canvas is not persisted across users.
 pub fn clear_canvas_cache() {
     if let Ok(mut cache) = CANVAS_CACHE.lock() {
+        cache.clear();
+    }
+}
+
+/// Process-memory-only lyrics lookup cache (including 404/empty misses); never persisted across sessions.
+const LYRICS_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const LYRICS_CACHE_MAX: usize = 128;
+
+static LYRICS_CACHE: LazyLock<Mutex<BoundedCache<String, Option<TrackLyrics>>>> =
+    LazyLock::new(|| Mutex::new(BoundedCache::new(LYRICS_CACHE_MAX, |_| Some(LYRICS_CACHE_TTL))));
+
+static LYRICS_SINGLEFLIGHT: LazyLock<Singleflight<String>> = LazyLock::new(Singleflight::new);
+
+/// Explicit logout/session reset hook. Lyrics are not persisted across users.
+pub fn clear_lyrics_cache() {
+    if let Ok(mut cache) = LYRICS_CACHE.lock() {
         cache.clear();
     }
 }
@@ -2737,6 +2754,136 @@ pub async fn enable_account_canvas(session: &Session) -> Result<bool, String> {
     session.set_user_attribute(CANVAS_DISABLED, "0");
     clear_canvas_cache();
     Ok(true)
+}
+
+fn normalize_lyrics_track_id(id: &str) -> Result<String, String> {
+    let trimmed = id.trim();
+    let suffix = trimmed.strip_prefix("spotify:track:").unwrap_or(trimmed);
+    if !is_base62_id(suffix) {
+        return Err("Lyrics lookup requires a Spotify track id".to_owned());
+    }
+    Ok(suffix.to_owned())
+}
+
+fn parse_lyric_time_ms(value: Option<&serde_json::Value>) -> u32 {
+    let Some(value) = value else {
+        return 0;
+    };
+    let parsed = match value {
+        serde_json::Value::Number(num) => num
+            .as_u64()
+            .or_else(|| num.as_f64().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n.round() as u64)),
+        serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    };
+    parsed.map(|ms| ms.min(u64::from(u32::MAX)) as u32).unwrap_or(0)
+}
+
+fn parse_track_lyrics(payload: &[u8]) -> Result<Option<TrackLyrics>, String> {
+    let root: serde_json::Value = serde_json::from_slice(payload)
+        .map_err(|error| format!("invalid lyrics JSON: {error}"))?;
+    if root.get("error").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Ok(None);
+    }
+    let Some(lyrics) = root.get("lyrics").and_then(serde_json::Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(raw_lines) = lyrics.get("lines").and_then(serde_json::Value::as_array) else {
+        return Ok(None);
+    };
+    let sync_type = match lyrics.get("syncType").and_then(serde_json::Value::as_str) {
+        Some(kind) if kind.eq_ignore_ascii_case("LINE_SYNCED") => "LINE_SYNCED",
+        _ => "UNSYNCED",
+    };
+    let mut lines: Vec<LyricLine> = raw_lines
+        .iter()
+        .filter_map(|entry| {
+            let obj = entry.as_object()?;
+            let words = obj
+                .get("words")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let start_time_ms = parse_lyric_time_ms(obj.get("startTimeMs"));
+            Some(LyricLine { start_time_ms, words })
+        })
+        .collect();
+    if sync_type == "LINE_SYNCED" {
+        lines.sort_by_key(|line| line.start_time_ms);
+    }
+    while lines.last().is_some_and(|line| line.words.is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() || lines.iter().all(|line| line.words.is_empty()) {
+        return Ok(None);
+    }
+    let provider = lyrics
+        .get("providerDisplayName")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            lyrics
+                .get("provider")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_default()
+        .to_owned();
+    let is_rtl = lyrics
+        .get("isRtlLanguage")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Ok(Some(TrackLyrics {
+        sync_type: sync_type.to_owned(),
+        lines,
+        provider,
+        is_rtl,
+    }))
+}
+
+/// Authenticated, on-demand lyrics lookup via Spotify's `color-lyrics` v2 endpoint.
+pub async fn track_lyrics_browse(session: &Session, id: &str) -> Result<Option<TrackLyrics>, String> {
+    let track_id = normalize_lyrics_track_id(id)?;
+    if let Some(value) = LYRICS_CACHE.lock().ok().and_then(|mut cache| cache.get(&track_id)) {
+        return Ok(value);
+    }
+    let inflight = LYRICS_SINGLEFLIGHT.acquire(&track_id, "lyrics lookup unavailable")?;
+    let _guard = inflight.lock().await;
+    if let Some(value) = LYRICS_CACHE.lock().ok().and_then(|mut cache| cache.get(&track_id)) {
+        return Ok(value);
+    }
+
+    let endpoint = format!(
+        "/color-lyrics/v2/track/{track_id}?format=json&vocalRemoval=false&market=from_token"
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("app-platform"),
+        HeaderValue::from_static("WebPlayer"),
+    );
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+
+    let response = spclient_read(|| async {
+        session
+            .spclient()
+            .request_as_json(&Method::GET, &endpoint, Some(headers.clone()), None)
+            .await
+    })
+    .await;
+
+    let result = match response {
+        Ok(body) => parse_track_lyrics(&body)?,
+        Err(error) if error.kind == ErrorKind::NotFound || http_status_of(&error) == Some(404) => None,
+        Err(error) => return Err(format!("Lyrics request failed: {error}")),
+    };
+
+    if let Ok(mut cache) = LYRICS_CACHE.lock() {
+        cache.insert(track_id, result.clone());
+    }
+    Ok(result)
 }
 
 const INITIAL_ARTIST_RELEASES: usize = 12;
@@ -6792,5 +6939,74 @@ mod tests {
         std::fs::remove_file(playback_path).unwrap();
         assert!(cached().held_marks(&cache, &file_index).is_empty());
         assert!(!cached().rows_with_marks(Some(&cache), &file_index)[0].cached);
+    }
+
+    #[test]
+    fn track_lyrics_id_normalization_and_parsing() {
+        assert_eq!(
+            normalize_lyrics_track_id("spotify:track:1BxfuPKGuaTgP7aM0Bbdwr").unwrap(),
+            "1BxfuPKGuaTgP7aM0Bbdwr"
+        );
+        assert_eq!(
+            normalize_lyrics_track_id("  1BxfuPKGuaTgP7aM0Bbdwr  ").unwrap(),
+            "1BxfuPKGuaTgP7aM0Bbdwr"
+        );
+        for bad in ["", "short", "spotify:episode:1BxfuPKGuaTgP7aM0Bbdwr", "1BxfuPKGuaTgP7aM0Bbdw/"] {
+            assert!(normalize_lyrics_track_id(bad).is_err(), "expected error for {bad:?}");
+        }
+
+        // Line-synced JSON with both string and numeric startTimeMs, unsorted order, musical interlude, and trailing blank line.
+        let synced_body = br#"{
+            "lyrics": {
+                "syncType": "LINE_SYNCED",
+                "lines": [
+                    {"startTimeMs": 22500, "words": "Second line"},
+                    {"startTimeMs": "12000", "words": "  First line  "},
+                    {"startTimeMs": "31000", "words": "\u266a"},
+                    {"startTimeMs": "42000", "words": "   "}
+                ],
+                "provider": "MusixMatch",
+                "providerDisplayName": "Musixmatch",
+                "isRtlLanguage": false
+            }
+        }"#;
+        let synced = parse_track_lyrics(synced_body).unwrap().unwrap();
+        assert_eq!(synced.sync_type, "LINE_SYNCED");
+        assert_eq!(synced.provider, "Musixmatch");
+        assert!(!synced.is_rtl);
+        assert_eq!(synced.lines, vec![
+            LyricLine { start_time_ms: 12_000, words: "First line".into() },
+            LyricLine { start_time_ms: 22_500, words: "Second line".into() },
+            LyricLine { start_time_ms: 31_000, words: "♪".into() },
+        ]);
+
+        // Unsynced JSON with RTL flag and provider fallback when providerDisplayName is empty.
+        let unsynced_body = br#"{
+            "lyrics": {
+                "syncType": "UNSYNCED",
+                "lines": [
+                    {"startTimeMs": "0", "words": "Line one"},
+                    {"startTimeMs": "0", "words": "Line two"}
+                ],
+                "provider": "LyricFind",
+                "providerDisplayName": "   ",
+                "isRtlLanguage": true
+            }
+        }"#;
+        let unsynced = parse_track_lyrics(unsynced_body).unwrap().unwrap();
+        assert_eq!(unsynced.sync_type, "UNSYNCED");
+        assert_eq!(unsynced.provider, "LyricFind");
+        assert!(unsynced.is_rtl);
+        assert_eq!(unsynced.lines.len(), 2);
+
+        // Error flag, missing lyrics object, and blank-only lines resolve cleanly to Ok(None).
+        for empty in [
+            br#"{"error":true,"message":"not found"}"#.as_slice(),
+            br#"{}"#.as_slice(),
+            br#"{"lyrics":{"syncType":"LINE_SYNCED","lines":[]}}"#.as_slice(),
+            br#"{"lyrics":{"syncType":"LINE_SYNCED","lines":[{"startTimeMs":"0","words":"  "}]}}"#.as_slice(),
+        ] {
+            assert_eq!(parse_track_lyrics(empty).unwrap(), None);
+        }
     }
 }

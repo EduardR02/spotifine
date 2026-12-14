@@ -304,6 +304,7 @@ export async function createRealMode(h) {
       if (!track.id || !track.uri?.startsWith("spotify:track:")) continue;
       fill("browse_canvas", { id: track.id });
       fill("browse_track_credits", { id: track.id });
+      fill("browse_track_lyrics", { id: track.id });
       fill("get_track_playlists", { uri: track.uri });
     }
     const now = current();

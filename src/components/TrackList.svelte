@@ -20,7 +20,8 @@
   } from "../lib/state.svelte.js";
   import Icon from "./Icon.svelte";
   import Cover from "./Cover.svelte";
-  import Menu, { placeAnchoredPopover, placePointPopover, placeSubmenuPopover } from "./Menu.svelte";
+  import Menu, { focusFirstMenuItem, placeAnchoredPopover, placePointPopover, placeSubmenuPopover } from "./Menu.svelte";
+  import { createSubmenuHover } from "../lib/submenu-hover.js";
   import CopyLinkItem from "./CopyLinkItem.svelte";
   import ArtistLinks from "./ArtistLinks.svelte";
   import { personalConnected, setLiked } from "../lib/personal.svelte.js";
@@ -266,8 +267,31 @@
   });
   let menuRow = null; // Plain row object for identity checks against $state.raw tracks.
   let menuEl = $state(null);
-  const picker = $state({ open: false, x: 0, top: null, bottom: null, maxH: 0, uris: [], trigger: null, source: "menu" });
-  const goToMenu = $state({ open: false, x: 0, top: null, bottom: null, maxH: 0, trigger: null });
+  let pickerEl = $state(null);
+  let goToEl = $state(null);
+  const picker = $state({ open: false, x: 0, top: null, bottom: null, maxH: 0, uris: [], trigger: null, source: "menu", autofocus: true });
+  const goToMenu = $state({ open: false, x: 0, top: null, bottom: null, maxH: 0, trigger: null, autofocus: true });
+
+  const submenus = createSubmenuHover({
+    onOpen(id, { focus, trigger }) {
+      if (id === "picker") return openPicker(trigger, focus);
+      if (id === "goto") return openGoTo(trigger, focus);
+      return false;
+    },
+    onClose(id) {
+      if (id === "picker" && picker.source === "menu") picker.open = false;
+      if (id === "goto") goToMenu.open = false;
+    },
+    onFocus(id) {
+      if (id === "picker") focusFirstMenuItem(pickerEl);
+      if (id === "goto") focusFirstMenuItem(goToEl);
+    },
+    getSubmenuRect(id) {
+      if (id === "picker") return pickerEl?.getBoundingClientRect() ?? null;
+      if (id === "goto") return goToEl?.getBoundingClientRect() ?? null;
+      return null;
+    },
+  });
 
   const menuIsTrack = $derived(!!menu.track?.uri?.startsWith("spotify:track:"));
   const menuIsEpisode = $derived(!!menu.track?.uri?.startsWith("spotify:episode:"));
@@ -280,6 +304,7 @@
 
   function closeMenus(returnFocus = false) {
     const menuHadFocus = !!menuEl?.contains(document.activeElement);
+    submenus.reset();
     menu.generation += 1;
     menu.open = false;
     picker.open = false;
@@ -303,7 +328,7 @@
     if (menu.open || picker.open || goToMenu.open) untrack(closeMenus);
   });
 
-  $effect(() => () => { menu.generation += 1; });
+  $effect(() => () => { menu.generation += 1; submenus.destroy(); });
 
   const currentRow = $derived.by(() => {
     if (projectedCurrent !== null) return projectedCurrent;
@@ -346,6 +371,7 @@
       editDefined: false, editEnabled: false,
     });
     menuRow = track;
+    submenus.reset();
     picker.open = false;
     goToMenu.open = false;
     const isTrack = !!track?.uri?.startsWith("spotify:track:");
@@ -385,6 +411,7 @@
       editDefined: false, editEnabled: false, editLoading: false,
     });
     menuRow = track;
+    submenus.reset();
     picker.open = false;
     goToMenu.open = false;
   }
@@ -500,14 +527,16 @@
     if (menuTargetCurrent(generation, sourcePlaylist, track, index)) closeMenus();
   }
 
-  function openPicker(e) {
+  function openPicker(trigger, autofocus = true) {
+    if (!trigger) return false;
     const uris = menu.mode === "batch"
       ? selectedTrackUris
       : (menu.track?.uri ? [menu.track.uri] : []);
-    if (!uris.length) return;
+    if (!uris.length) return false;
     goToMenu.open = false;
-    const placed = placeSubmenuPopover(e.currentTarget, 360, { width: 224, preferLeft: true, respectTopbar: true });
-    Object.assign(picker, placed, { open: true, trigger: e.currentTarget, uris, source: "menu" });
+    const placed = placeSubmenuPopover(trigger, 360, { width: 224, preferLeft: true, respectTopbar: true });
+    Object.assign(picker, placed, { open: true, trigger, uris, source: "menu", autofocus });
+    return true;
   }
 
   function openBarPicker(e) {
@@ -516,24 +545,26 @@
       return;
     }
     if (!selectedTrackUris.length) return;
+    submenus.reset();
     menu.open = false;
     goToMenu.open = false;
     const placed = placeAnchoredPopover(e.currentTarget.getBoundingClientRect(), 320, { width: 224, align: "start" });
-    Object.assign(picker, placed, { open: true, trigger: e.currentTarget, uris: selectedTrackUris, source: "bar" });
+    Object.assign(picker, placed, { open: true, trigger: e.currentTarget, uris: selectedTrackUris, source: "bar", autofocus: true });
   }
 
-  function openGoTo(e) {
-    if (!menu.track) return;
+  function openGoTo(trigger, autofocus = true) {
+    if (!trigger || !menu.track) return false;
     picker.open = false;
     const count =
       (menuIsTrack ? 1 : 0) +
       (menuIsTrack && menu.track?.album_id ? 1 : 0) +
       (menuIsEpisode && menu.track?.album_id ? 1 : 0) +
       menuArtists.length;
-    const placed = placeSubmenuPopover(e.currentTarget, Math.max(88, 36 * count + 16), {
+    const placed = placeSubmenuPopover(trigger, Math.max(88, 36 * count + 16), {
       width: 228, preferLeft: true, respectTopbar: true,
     });
-    Object.assign(goToMenu, placed, { open: true, trigger: e.currentTarget });
+    Object.assign(goToMenu, placed, { open: true, trigger, autofocus });
+    return true;
   }
 
   const menuArtists = $derived.by(() => {
@@ -1181,6 +1212,7 @@
     anchor={menu.anchor}
     returnTo={menu.returnTo ?? menu.anchor}
     group
+    {submenus}
     bind:element={menuEl}
     label={menu.mode === "batch" ? `${selectedCount} selected songs actions` : "Track actions"}
     onclose={closeMenus}
@@ -1216,7 +1248,15 @@
         {#if (canAddToPlaylist || personalConnected()) && selectedTrackUris.length > 0}
           <div class="menu-sep" role="separator"></div>
           {#if canAddToPlaylist}
-            <button class="menu-item" aria-haspopup="menu" aria-expanded={picker.open && picker.source === "menu"} onclick={openPicker}>
+            <button
+              class="menu-item"
+              aria-haspopup="menu"
+              aria-expanded={picker.open && picker.source === "menu"}
+              onpointerenter={(e) => submenus.enterTrigger("picker", e)}
+              onpointerleave={(e) => submenus.leaveTrigger("picker", e)}
+              onclick={(e) => submenus.openClick("picker", e.currentTarget)}
+              onkeydown={(e) => submenus.onTriggerKeyDown("picker", e)}
+            >
               <Icon name="playlist-add" size={16} /><span class="menu-label">Add to playlist</span>
               <span class="chev"><Icon name="forward" size={14} /></span>
             </button>
@@ -1278,7 +1318,15 @@
         {#if menuHasGroup2}
           <div class="menu-sep" role="separator"></div>
           {#if canAddToPlaylist && menuIsTrack}
-            <button class="menu-item" aria-haspopup="menu" aria-expanded={picker.open && picker.source === "menu"} onclick={openPicker}>
+            <button
+              class="menu-item"
+              aria-haspopup="menu"
+              aria-expanded={picker.open && picker.source === "menu"}
+              onpointerenter={(e) => submenus.enterTrigger("picker", e)}
+              onpointerleave={(e) => submenus.leaveTrigger("picker", e)}
+              onclick={(e) => submenus.openClick("picker", e.currentTarget)}
+              onkeydown={(e) => submenus.onTriggerKeyDown("picker", e)}
+            >
               <Icon name="playlist-add" size={16} /><span class="menu-label">Add to playlist</span>
               <span class="chev"><Icon name="forward" size={14} /></span>
             </button>
@@ -1335,7 +1383,15 @@
         {#if menuHasGroup4}
           <div class="menu-sep" role="separator"></div>
           {#if menuHasGoTo}
-            <button class="menu-item" aria-haspopup="menu" aria-expanded={goToMenu.open} onclick={openGoTo}>
+            <button
+              class="menu-item"
+              aria-haspopup="menu"
+              aria-expanded={goToMenu.open}
+              onpointerenter={(e) => submenus.enterTrigger("goto", e)}
+              onpointerleave={(e) => submenus.leaveTrigger("goto", e)}
+              onclick={(e) => submenus.openClick("goto", e.currentTarget)}
+              onkeydown={(e) => submenus.onTriggerKeyDown("goto", e)}
+            >
               <Icon name="goto" size={16} /><span class="menu-label">Go to</span>
               <span class="chev"><Icon name="forward" size={14} /></span>
             </button>
@@ -1368,7 +1424,23 @@
 {/if}
 
 {#if picker.open}
-  <Menu class="track-submenu submenu" placement={picker} anchor={picker.source === "bar" ? picker.trigger : null} returnTo={picker.trigger} group label="Add to playlist" onclose={() => (picker.open = false)}>
+  <Menu
+    class="track-submenu submenu"
+    placement={picker}
+    anchor={picker.source === "bar" ? picker.trigger : null}
+    returnTo={picker.trigger}
+    group
+    submenu={picker.source === "menu"}
+    autofocus={picker.autofocus}
+    bind:element={pickerEl}
+    label="Add to playlist"
+    onpointerenter={picker.source === "menu" ? (e) => submenus.enterSubmenu("picker", e) : undefined}
+    onpointerleave={picker.source === "menu" ? (e) => submenus.leaveSubmenu("picker", e) : undefined}
+    onclose={() => {
+      picker.open = false;
+      if (picker.source === "menu") submenus.notifyClosed("picker");
+    }}
+  >
     <div class="menu-scroll" use:scrollbar style:max-height="{picker.maxH}px">
       {#each writablePlaylists() as pl (pl.id)}
         <button class="menu-item" title={pl.name} onclick={() => addToPlaylist(pl)}><span class="menu-label">{pl.name}</span></button>
@@ -1378,7 +1450,22 @@
 {/if}
 
 {#if goToMenu.open && menu.track}
-  <Menu class="track-submenu submenu" placement={goToMenu} returnTo={goToMenu.trigger} group label="Go to" onclose={() => (goToMenu.open = false)}>
+  <Menu
+    class="track-submenu submenu"
+    placement={goToMenu}
+    returnTo={goToMenu.trigger}
+    group
+    submenu
+    autofocus={goToMenu.autofocus}
+    bind:element={goToEl}
+    label="Go to"
+    onpointerenter={(e) => submenus.enterSubmenu("goto", e)}
+    onpointerleave={(e) => submenus.leaveSubmenu("goto", e)}
+    onclose={() => {
+      goToMenu.open = false;
+      submenus.notifyClosed("goto");
+    }}
+  >
     <div class="menu-scroll" use:scrollbar style:max-height="{goToMenu.maxH}px">
       {#if menuIsTrack}
         <button class="menu-item" onclick={() => runMenuAction((t) => navigate("radio", t.id))}>
