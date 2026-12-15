@@ -38,7 +38,7 @@ jobs:
           read -r id attempt tag < <(jq -r '[.id, .run_attempt, .head_branch] | @tsv' <<< "$run")
           jobs=$(gh api "$api/actions/runs/$id/jobs?per_page=100")
           failed=$(jq -c '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")]' <<< "$jobs")
-          if ! jq -e 'length > 0 and all(.[]; .conclusion == "cancelled" and (.name | startswith("macos / ")) and (.runner_name // "") == "" and (.steps | length) == 0)' <<< "$failed" >/dev/null; then
+          if ! jq -e 'length > 0 and all(.[]; (.conclusion == "cancelled" or .conclusion == "failure") and (.name | startswith("macos / ")) and (.runner_name // "") == "" and (.steps | length) == 0)' <<< "$failed" >/dev/null; then
             echo "Release $tag needs investigation, not an automatic runner retry."
             exit 0
           fi
