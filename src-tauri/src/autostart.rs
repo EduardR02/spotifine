@@ -58,11 +58,11 @@ mod tests {
     #[test]
     fn spaced_unicode_startup_executable_is_one_native_command_line_argument() {
         #[link(name = "shell32")]
-        extern "system" {
+        unsafe extern "system" {
             fn CommandLineToArgvW(command: *const u16, count: *mut i32) -> *mut *mut u16;
         }
         #[link(name = "kernel32")]
-        extern "system" {
+        unsafe extern "system" {
             fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
         }
         struct Arguments(*mut *mut u16);

@@ -3,7 +3,7 @@ name = "spotifine"
 version = "0.4.0"
 description = "Spotifine, Spotify without the bloat"
 authors = ["you"]
-edition = "2021"
+edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -55,7 +55,7 @@ renderer-engine = { path = "../engine" }
 tauri = { version = "2", features = ["tray-icon"] }
 windows = { version = "0.44", features = ["Foundation", "Media", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT"] }
 auto-launch = "=0.5.0"
-zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(not(windows))'.dependencies]
 tauri-plugin-autostart = "2"

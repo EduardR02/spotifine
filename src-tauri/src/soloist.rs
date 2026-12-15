@@ -763,7 +763,10 @@ pub fn extract_binary_from_archive(
         let entry = archive
             .by_index(i)
             .map_err(|e| format!("could not read archive entry: {e}"))?;
-        let name = entry.name().rsplit(['/', '\\']).next().unwrap_or("");
+        let entry_name = entry
+            .name()
+            .map_err(|e| format!("could not read archive entry name: {e}"))?;
+        let name = entry_name.rsplit(['/', '\\']).next().unwrap_or("");
         if name.eq_ignore_ascii_case(binary_name) && !entry.is_dir() {
             found = Some(i);
             break;

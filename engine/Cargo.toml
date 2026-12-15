@@ -2,7 +2,6 @@
 # In-process playback engine library linked directly by the Tauri shell.
 name = "renderer-engine"
 edition = "2024"
-rust-version = "1.85"
 publish = false
 
 [lib]

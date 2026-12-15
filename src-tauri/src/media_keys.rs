@@ -753,7 +753,7 @@ mod tests {
         // A hidden, independent HWND: no running app, Spotify account or
         // visible window is needed to inspect the actual SMTC metadata.
         #[link(name = "user32")]
-        extern "system" {
+        unsafe extern "system" {
             fn CreateWindowExW(
                 extended_style: u32, class: *const u16, title: *const u16, style: u32,
                 x: i32, y: i32, width: i32, height: i32,

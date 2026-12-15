@@ -960,16 +960,16 @@ pub fn flush_app_settings() -> Result<(), String> {
         return Ok(());
     }
     let _disk = SETTINGS_DISK_LOCK.lock();
-    let (snapshot, gen) = {
+    let (snapshot, generation) = {
         let guard = SETTINGS.lock();
-        let gen = SETTINGS_GEN.load(Ordering::Acquire);
-        if gen == SETTINGS_PERSISTED_GEN.load(Ordering::Acquire) {
+        let generation = SETTINGS_GEN.load(Ordering::Acquire);
+        if generation == SETTINGS_PERSISTED_GEN.load(Ordering::Acquire) {
             return Ok(());
         }
-        (guard.clone(), gen)
+        (guard.clone(), generation)
     };
     write_settings_file(&snapshot)?;
-    SETTINGS_PERSISTED_GEN.store(gen, Ordering::Release);
+    SETTINGS_PERSISTED_GEN.store(generation, Ordering::Release);
     Ok(())
 }
 
