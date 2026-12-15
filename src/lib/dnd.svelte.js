@@ -267,7 +267,7 @@ function buildGhost(rowEl, count = 1) {
   ghostHintSig = "";
   if (press.kind === "library") {
     const hint = document.createElement("div");
-    hint.className = "rail-drag-hint";
+    hint.className = "rail-drag-hint glass-overlay";
     card.appendChild(hint);
     ghostHintEl = hint;
   }

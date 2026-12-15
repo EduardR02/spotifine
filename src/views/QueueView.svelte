@@ -195,7 +195,7 @@
     {#if hasVisibleRows}
       <div class="q-head-actions">
         {#if canSavePlaylist}
-          <button class="pill sm glass" disabled={saving} onclick={saveQueueAsPlaylist}>
+          <button class="pill sm" disabled={saving} onclick={saveQueueAsPlaylist}>
             <Icon name="playlist-add" size={14} />{saving ? "Saving…" : "Save as playlist"}
           </button>
         {/if}
@@ -318,7 +318,7 @@
       <p class="h">The queue is empty.</p>
       <p class="sub">Play a song or add one from any track menu.</p>
       <div class="actions">
-        <button class="pill glass" onclick={() => navigate("library")}>
+        <button class="pill" onclick={() => navigate("library")}>
           <Icon name="library" size={14} />Go to your library
         </button>
       </div>
@@ -349,39 +349,18 @@
   .q-section-title-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .q-section-count {
     flex: none;
-    display: inline-flex; align-items: center; justify-content: center;
-    min-width: 20px; height: 18px; padding: 0 6px; border-radius: var(--rf);
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.03));
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.14);
-    font-family: var(--font-number); font-size: 10.5px; line-height: 1;
-    font-weight: var(--w-med); letter-spacing: 0; text-transform: none; color: var(--fg-2);
+    font-family: var(--font-number); font-size: var(--t-11); font-weight: var(--w-med);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0; text-transform: none; color: var(--fg-3);
   }
   .q-clear-link {
     flex: none;
-    display: inline-flex; align-items: center; justify-content: center;
-    height: 24px; padding: 0 10px; border-radius: var(--rf);
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.03));
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.14);
-    font-family: var(--font-small); font-size: var(--t-11); font-weight: var(--w-med);
-    color: var(--fg-1);
-    transition: color var(--d1) var(--ease), background var(--d1) var(--ease), box-shadow var(--d1) var(--ease);
+    font-size: var(--t-12); color: var(--fg-2); border-radius: var(--r1);
+    transition: color var(--d1) var(--ease);
   }
-  .q-clear-link:hover {
-    color: var(--love);
-    background: linear-gradient(
-      180deg,
-      color-mix(in srgb, var(--love) 20%, rgba(255, 255, 255, 0.05)),
-      color-mix(in srgb, var(--love) 10%, transparent)
-    );
-    box-shadow:
-      inset 0 0 0 1px color-mix(in srgb, var(--love) 40%, transparent),
-      inset 0 1px 0 rgba(255, 255, 255, 0.12);
-  }
+  .q-clear-link:hover { color: var(--love); }
   .q-shuffle-note {
     flex: none; display: inline-flex; align-items: center; gap: 5px;
-    height: 22px; padding: 0 9px; border-radius: var(--rf);
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.025));
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.12);
-    font-family: var(--font-small); font-size: var(--t-11); color: var(--fg-2);
+    font-family: var(--font-small); font-size: var(--t-11); color: var(--fg-3);
   }
 </style>

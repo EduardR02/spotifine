@@ -253,7 +253,7 @@
         <span class="lyrics-empty-icon" aria-hidden="true"><Icon name="lyrics" size={26} /></span>
         <p class="lyrics-empty-title">Couldn't load lyrics</p>
         <p class="lyrics-empty-sub">Check your connection and try again.</p>
-        <button class="pill glass lyrics-pill" type="button" onclick={() => loadTrackLyrics(track, { force: true })}>
+        <button class="pill lyrics-pill" type="button" onclick={() => loadTrackLyrics(track, { force: true })}>
           <Icon name="refresh" size={13} />Retry
         </button>
       </div>
@@ -262,7 +262,7 @@
         <span class="lyrics-empty-icon" aria-hidden="true"><Icon name="lyrics" size={26} /></span>
         <p class="lyrics-empty-title">No lyrics available for this song</p>
         <p class="lyrics-empty-sub">This track doesn't have lyrics on Spotify yet.</p>
-        <button class="pill glass lyrics-pill" type="button" onclick={onShowArtwork}>
+        <button class="pill lyrics-pill" type="button" onclick={onShowArtwork}>
           Show artwork
         </button>
       </div>
@@ -426,11 +426,9 @@
     height: 24px;
     padding: 0 11px;
     border-radius: var(--rf);
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.10), rgba(255, 255, 255, 0.04));
-    box-shadow:
-      inset 0 0 0 1px rgba(255, 255, 255, 0.14),
-      inset 0 1px 0 rgba(255, 255, 255, 0.18);
-    color: var(--fg-1);
+    background: rgba(255, 255, 255, 0.045);
+    box-shadow: inset 0 0 0 1px var(--line);
+    color: var(--fg-2);
     font-family: var(--font-small);
     font-size: var(--t-11);
     letter-spacing: 0.01em;
@@ -596,19 +594,14 @@
     height: 32px;
     padding: 0 14px 0 12px;
     border-radius: var(--rf);
-    background:
-      linear-gradient(180deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.06)),
-      var(--tint-plate);
+    background: var(--tint-plate);
     color: var(--fg);
     font-family: var(--font-small);
     font-size: var(--t-11);
     font-weight: var(--w-semi);
     letter-spacing: 0.03em;
     cursor: pointer;
-    box-shadow:
-      inset 0 0 0 1px rgba(255, 255, 255, 0.22),
-      inset 0 1px 0 rgba(255, 255, 255, 0.30),
-      0 10px 28px -6px rgba(0, 0, 0, 0.68);
+    box-shadow: var(--lift-raised), var(--catch);
     animation: sync-pill-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
     transition:
       transform var(--d1) var(--ease),
@@ -617,28 +610,20 @@
       color var(--d1) var(--ease);
   }
   .lyrics-sync-pill:hover {
-    color: #ffffff;
-    background:
-      linear-gradient(180deg, rgba(255, 255, 255, 0.23), rgba(255, 255, 255, 0.10)),
-      var(--tint-plate);
-    box-shadow:
-      inset 0 0 0 1px rgba(255, 255, 255, 0.32),
-      inset 0 1px 0 rgba(255, 255, 255, 0.40),
-      0 12px 30px -6px rgba(0, 0, 0, 0.72);
+    color: var(--fg);
+    background: linear-gradient(var(--raise-2) 0 0), var(--tint-plate);
     transform: translateX(-50%) translateY(-1px);
   }
   .lyrics-sync-pill:active {
-    background:
-      linear-gradient(180deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.05)),
-      var(--tint-plate);
+    background: linear-gradient(var(--raise-1) 0 0), var(--tint-plate);
     transform: translateX(-50%) translateY(0);
   }
   .sync-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--fg);
-    box-shadow: 0 0 8px rgba(255, 255, 255, 0.55);
+    background: var(--accent);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 55%, transparent);
   }
 
   @keyframes sync-pill-in {
@@ -692,10 +677,8 @@
     height: 52px;
     margin-bottom: var(--s2);
     border-radius: var(--rf);
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.10), rgba(255, 255, 255, 0.04));
-    box-shadow:
-      inset 0 0 0 1px rgba(255, 255, 255, 0.14),
-      inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.045);
+    box-shadow: inset 0 0 0 1px var(--line);
     color: var(--fg-2);
   }
   .lyrics-empty-title {

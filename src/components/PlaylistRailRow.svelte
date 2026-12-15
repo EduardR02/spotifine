@@ -33,9 +33,7 @@
   onkeydown={(event) => onmenu?.(event, playlist)}>
   <Cover src={playlist.cover_url} srcs={playlist.cover_urls ?? []} id={playlist.id} name={playlist.name} size={32} />
   <span class="lib-name">{playlist.name}</span>
-  {#if mergeTarget}
-    <span class="lib-merge-badge" aria-hidden="true">+ Add songs</span>
-  {:else if canDropHere}
+  {#if canDropHere}
     <span class="lib-drop-hint tnum" aria-hidden="true">
       {#if trackDrag.count > 1}+{trackDrag.count}{:else}<Icon name="plus" size={13} />{/if}
     </span>

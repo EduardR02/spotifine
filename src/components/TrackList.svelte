@@ -1070,6 +1070,7 @@
   class:head-stuck={headStuck}
   class:dense
   class:reordering={engaged}
+  class:multi-sel={selectedCount >= 2}
   data-selectable={selectable && tracks.length > 0 ? "true" : undefined}
   data-select-primary={selectable && selectPrimary && tracks.length > 0 ? "true" : undefined}
   style="overflow-anchor: none"

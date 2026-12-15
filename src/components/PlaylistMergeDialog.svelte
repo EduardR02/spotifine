@@ -239,8 +239,8 @@
     z-index: 2;
     background: linear-gradient(
       90deg,
-      rgba(255, 255, 255, 0.36),
-      color-mix(in srgb, var(--rose) 38%, rgba(255, 255, 255, 0.18)) 52%,
+      color-mix(in srgb, var(--rose) 55%, transparent),
+      color-mix(in srgb, var(--rose) 22%, transparent) 60%,
       transparent
     );
   }
@@ -252,11 +252,8 @@
     margin-bottom: var(--s5);
     padding: 8px 10px;
     border-radius: var(--r3);
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.028));
-    box-shadow:
-      inset 0 0 0 1px rgba(255, 255, 255, 0.11),
-      inset 0 1px 0 rgba(255, 255, 255, 0.16),
-      0 6px 18px -8px rgba(0, 0, 0, 0.45);
+    background: var(--raise-1);
+    box-shadow: inset 0 0 0 1px var(--line), var(--catch);
   }
   .merge-pl {
     display: flex;
@@ -289,11 +286,9 @@
     width: 24px;
     height: 24px;
     border-radius: var(--rf);
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.05));
-    box-shadow:
-      inset 0 0 0 1px rgba(255, 255, 255, 0.18),
-      inset 0 1px 0 rgba(255, 255, 255, 0.24);
-    color: var(--fg-1);
+    background: rgba(255, 255, 255, 0.045);
+    box-shadow: inset 0 0 0 1px var(--line-2);
+    color: var(--fg-2);
     flex: none;
   }
   .merge-loading {
@@ -322,10 +317,8 @@
     padding: 10px 12px;
     list-style: none;
     border-radius: var(--r3);
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.022));
-    box-shadow:
-      inset 0 0 0 1px rgba(255, 255, 255, 0.09),
-      inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.03);
+    box-shadow: inset 0 0 0 1px var(--line), var(--catch);
   }
   .merge-notes li {
     display: flex;
