@@ -21,8 +21,8 @@ use librespot_playback::{NUM_CHANNELS, SAMPLE_RATE};
 use crate::types::{AudioOutputDevice, TrackEdit};
 use tokio::sync::mpsc;
 
-use crate::resample::Resampler;
-use crate::time_stretch::{AudioPipeline, PipelineConfig};
+use renderer_dsp::resample::Resampler;
+use renderer_dsp::time_stretch::{AudioPipeline, PipelineConfig};
 use crate::spotify_listening::Consumption;
 
 static LISTENING: Mutex<Option<(u64, Arc<Consumption>)>> = Mutex::new(None);

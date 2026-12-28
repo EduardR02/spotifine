@@ -2,7 +2,7 @@
 # `cargo build --release` at the repo root builds the application.
 [workspace]
 resolver = "3"
-members = ["engine", "src-tauri"]
+members = ["dsp", "engine", "src-tauri"]
 exclude = ["vendor/librespot-audio", "vendor/librespot-playback"]
 
 # FileId does not identify songs versus episodes. These pinned 0.8.0 patches

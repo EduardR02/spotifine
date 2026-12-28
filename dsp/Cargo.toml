@@ -1,0 +1,19 @@
+[package]
+# Sample-domain playback math: edits, time stretching and resampling. Separate
+# from the engine because this is the only code whose tests need an optimized
+# build; the rest compiles unoptimized for tests (see `profile.test`).
+name = "renderer-dsp"
+edition = "2024"
+publish = false
+
+[lib]
+name = "renderer_dsp"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+librespot-playback = { version = "=0.8.0", default-features = false, features = ["native-tls"] }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "flac"] }

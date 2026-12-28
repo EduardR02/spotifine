@@ -17,7 +17,7 @@ Common checks:
 
 ```text
 bun run build
-cargo test --locked -p renderer-engine -p librespot-audio -p spotifine -- --test-threads=1
+cargo test --locked -p renderer-dsp -p renderer-engine -p librespot-audio -p spotifine -- --test-threads=1
 bun test
 bun tauri build
 ```

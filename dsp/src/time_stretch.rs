@@ -1,7 +1,7 @@
 use std::sync::LazyLock;
 
 use librespot_playback::{NUM_CHANNELS, SAMPLE_RATE};
-use crate::types::{TimeRange, TrackEdit};
+use crate::{TimeRange, TrackEdit};
 
 const CHANNELS: usize = NUM_CHANNELS as usize;
 const OLA_WINDOW_MS: i64 = 20;
@@ -1129,7 +1129,7 @@ fn full_search(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::LoopRange;
+    use crate::LoopRange;
 
     fn stereo_tone(frames: usize, frequency: f32, right_scale: f32) -> Vec<f32> {
         let mut samples = Vec::with_capacity(frames * CHANNELS);

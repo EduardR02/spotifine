@@ -14,10 +14,8 @@ pub mod playback_settings;
 mod playlist_queue;
 #[cfg(any(windows, target_os = "macos"))]
 mod output_device;
-mod resample;
 mod spotify_listening;
 mod spotify_reporting;
-mod time_stretch;
 pub mod types;
 mod waveform;
 

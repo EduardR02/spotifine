@@ -72,7 +72,7 @@ jobs:
         run: |
           tar -xpf desktop-inputs.tar
           test -s build/index.html
-          cargo test --locked -p renderer-engine -p librespot-audio -p spotifine -- --test-threads=1
+          cargo test --locked -p renderer-dsp -p renderer-engine -p librespot-audio -p spotifine -- --test-threads=1
 
   package:
     name: Build Tauri shell and bundles
