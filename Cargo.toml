@@ -22,14 +22,22 @@ lto = true
 codegen-units = 1
 strip = true
 
-# The engine is DSP: one WSOLA search is hundreds of thousands of multiply-
-# accumulates, and a second of audio needs dozens of them. An unoptimised build
-# runs that roughly two orders of magnitude slower than the binary that ships,
-# which turned `cargo test` into a minutes-long CPU storm on a laptop.
+# Dependencies and the sample math (`renderer-dsp`, librespot) stay optimized:
+# unoptimized, one WSOLA search is orders of magnitude slower. The two large
+# crates are almost all control flow, whose tests gain nothing from it, so they
+# skip the optimizer and compile in seconds after an edit. Assertions and
+# overflow checks are on throughout.
 #
-# Optimising the test profile changes nothing about what the tests prove:
-# `debug-assertions` and `overflow-checks` default to on here exactly as they do
-# in `dev`, so every assertion and every arithmetic check still fires. Only the
-# arithmetic between them gets compiled properly.
+# Debug info for everything cost more than codegen itself. Line tables for our
+# own code keep file and line numbers in a failing test's backtrace.
 [profile.test]
 opt-level = 2
+debug = false
+
+[profile.test.package.renderer-engine]
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.test.package.spotifine]
+opt-level = 0
+debug = "line-tables-only"
