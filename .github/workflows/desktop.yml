@@ -21,38 +21,11 @@ defaults:
     shell: bash
 
 jobs:
-  prepare:
-    name: Build frontend
-    runs-on: ${{ inputs.runner }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.5
-      - name: Verify release version
-        if: github.ref_type == 'tag'
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          bun -e 'const v = require("./package.json").version; if (process.env.RELEASE_TAG !== `v${v}` || !/^\d+\.\d+\.\d+$/.test(v) || require("./src-tauri/tauri.conf.json").version !== v || Bun.TOML.parse(await Bun.file("src-tauri/Cargo.toml").text()).package.version !== v) throw Error(`Release tag ${process.env.RELEASE_TAG} must match all app versions`)'
-      - name: Test and build frontend
-        run: |
-          bun install --frozen-lockfile
-          bun test
-          bun run build
-          test -s build/index.html
-          tar -cf desktop-inputs.tar build
-      - uses: actions/upload-artifact@v7
-        with:
-          name: desktop-inputs-${{ inputs.platform }}
-          path: desktop-inputs.tar
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 3
-
+  # macOS runs its tests in the bundle job instead: each extra Mac job is
+  # another wait, often a long one, for GitHub to find a free machine.
   test:
+    if: inputs.platform != 'macos'
     name: Test native crates
-    needs: prepare
     runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v7
@@ -69,7 +42,7 @@ jobs:
           save-if: ${{ inputs.seed-cache }}
       - uses: actions/download-artifact@v8
         with:
-          name: desktop-inputs-${{ inputs.platform }}
+          name: desktop-inputs
       - name: Test playback engine, audio cache and shell
         run: |
           tar -xpf desktop-inputs.tar
@@ -78,7 +51,6 @@ jobs:
 
   package:
     name: Build Tauri shell and bundles
-    needs: prepare
     runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v7
@@ -98,7 +70,13 @@ jobs:
           save-if: ${{ inputs.seed-cache }}
       - uses: actions/download-artifact@v8
         with:
-          name: desktop-inputs-${{ inputs.platform }}
+          name: desktop-inputs
+      - name: Test playback engine, audio cache and shell
+        if: runner.os == 'macOS'
+        run: |
+          tar -xpf desktop-inputs.tar
+          test -s build/index.html
+          cargo test --locked -p renderer-dsp -p renderer-engine -p librespot-audio -p spotifine -- --test-threads=1
       - name: Build from staged frontend
         env:
           SEED_CACHE: ${{ inputs.seed-cache }}

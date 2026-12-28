@@ -24,10 +24,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  desktop:
+  # Platform-neutral output, so one job serves every platform. It needs a
+  # case-insensitive file system for the staged-output test.
+  frontend:
     # Version-bump commits (`Release v...`) touch Cargo.toml/Cargo.lock and are
     # pushed together with their tag; skip the duplicate `main` run.
     if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || !startsWith(github.event.head_commit.message, 'Release v') }}
+    name: Build frontend
+    permissions:
+      contents: read
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Verify release version
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          bun -e 'const v = require("./package.json").version; if (process.env.RELEASE_TAG !== `v${v}` || !/^\d+\.\d+\.\d+$/.test(v) || require("./src-tauri/tauri.conf.json").version !== v || Bun.TOML.parse(await Bun.file("src-tauri/Cargo.toml").text()).package.version !== v) throw Error(`Release tag ${process.env.RELEASE_TAG} must match all app versions`)'
+      - name: Test and build frontend
+        run: |
+          bun install --frozen-lockfile
+          bun test
+          bun run build
+          test -s build/index.html
+          tar -cf desktop-inputs.tar build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-inputs
+          path: desktop-inputs.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  desktop:
+    needs: frontend
     name: ${{ matrix.platform }}
     strategy:
       fail-fast: false

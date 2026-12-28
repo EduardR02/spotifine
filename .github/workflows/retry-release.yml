@@ -64,7 +64,7 @@ jobs:
           live=$(jq -c '[.artifacts[] | select(.expired | not) | .name]' <<< "$artifacts")
           if jq -e --argjson live "$live" '
             [ .jobs[] | select(.conclusion == "success") | .name
-              | if . == "macos / Build frontend" then "desktop-inputs-macos"
+              | if . == "Build frontend" then "desktop-inputs"
                 elif . == "macos / Build Tauri shell and bundles" then "spotifine-macos"
                 elif . == "windows / Build Tauri shell and bundles" then "spotifine-windows"
                 else empty end ] - $live | length > 0' <<< "$jobs" >/dev/null; then
