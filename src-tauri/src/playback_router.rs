@@ -4683,7 +4683,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn local_only_receiver_activates_then_waits_for_cloud_before_queue_transfer() {
         let (core, host) = fixture(3, true).await;
         *host.activation.lock() = Ok(());
@@ -4726,7 +4726,7 @@ mod tests {
         assert!(core.snapshot().is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn activation_visibility_deadline_preserves_local_playback() {
         let (core, host) = fixture(2, true).await;
         *host.activation.lock() = Ok(());

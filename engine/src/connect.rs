@@ -638,13 +638,11 @@ mod tests {
     async fn connect_discovery_timeout_is_an_empty_result() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = Endpoint { address: listener.local_addr().unwrap(), path: "/zc".into() };
-        let server = tokio::spawn(async move {
-            let (_socket, _) = listener.accept().await.unwrap();
-            std::future::pending::<()>().await;
-        });
-        let receivers = inspect_receivers(vec![endpoint]).await;
-        server.abort();
-        assert!(receivers.is_empty());
+        let probe = tokio::spawn(inspect_receivers(vec![endpoint]));
+        let _silent_receiver = listener.accept().await.unwrap();
+        // The probe is waiting for an answer that never comes: skip to its deadline.
+        tokio::time::pause();
+        assert!(probe.await.unwrap().is_empty());
     }
 
     async fn discovery_receiver(body: &str) -> (Endpoint, tokio::task::JoinHandle<()>) {

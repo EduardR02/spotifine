@@ -1299,9 +1299,10 @@ mod tests {
     #[test]
     fn paging_chronological_sorts_and_filters() {
         let dir = TempDir::new();
-        let mut history = open_history(dir.path());
+        let history = open_history(dir.path());
         for index in 0..250 {
-            record(&mut history, &format!("track-{index:03}"));
+            let id = format!("track-{index:03}");
+            push_row(&mut lock_core(&history.core), &id, &id, &["Artist"], index);
         }
 
         let reader = history.reader();
