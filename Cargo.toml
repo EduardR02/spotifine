@@ -22,6 +22,15 @@ lto = true
 codegen-units = 1
 strip = true
 
+# For trying a change in the installed app (`bun run build:local`): optimized
+# like a release, but incremental and without LTO. (`lto = false` would still
+# run it within each crate.)
+[profile.local]
+inherits = "release"
+lto = "off"
+codegen-units = 256
+incremental = true
+
 # Dependencies and the sample math (`renderer-dsp`, librespot) stay optimized:
 # unoptimized, one WSOLA search is orders of magnitude slower. The two large
 # crates are almost all control flow, whose tests gain nothing from it, so they

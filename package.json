@@ -8,6 +8,7 @@
     "build": "vite build",
     "dev:demo": "vite --config demo/vite.config.js",
     "build:demo": "vite build --config demo/vite.config.js",
+    "build:local": "tauri build --config dev/tauri-local.conf.json -- --profile local",
     "test": "bun test",
     "preview": "vite preview",
     "tauri": "tauri"
