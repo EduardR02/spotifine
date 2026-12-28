@@ -1,6 +1,5 @@
-- **Time-synced lyrics** in the Now Playing panel with click-to-seek, Track Edit and playback-speed sync, and a hideable Lyrics button on the right of the player bar.
-- **Two-tier queue**: **Play next** inserts tracks immediately after the current song, **Queue** appends to Up Next ahead of the remaining playlist/album/shuffle, and the Queue page now supports drag-to-reorder even while shuffled, **Save as playlist**, **Clear queue**, and dropping tracks onto Queue in the sidebar.
-- **Multi-select and right-click context menus** across playlists, albums, queue, and listening history — with Shift/Ctrl selection, a floating Liquid Crystal selection bar, multi-track drag-and-drop, decluttered split queue / `Go to` menus, and hover-opened submenus.
-- **Sidebar playlist drag-reordering and merging**: drag playlists or folders between rows to keep a custom sidebar order, or drop a playlist onto another writable playlist to copy its songs with automatic duplicate skipping.
-- **Soloist local history & freshness-aware shuffle**: plays on Spotify Soloist now record to local Listening History, and an opt-in **Freshness-aware shuffle** toggle in Settings reduces recent repeats while keeping shuffle random.
-- **Optional audio output picker & per-device volume memory** for the built-in engine in Settings and the device menu, preserving playback state without auto-play or auto-pause.
+- **Fixed wrong songs at track ends on Spotify Soloist**: skipping near the end of a song could leave it in Soloist's hidden queue, so later track ends briefly (or fully) played a stale song. Spotifine now clears those leftovers before starting the next song.
+- **Skipping from your phone or another device** now moves Spotifine's queue forward on Soloist.
+- **Soloist streaming quality in Settings**: choose Normal, High, Very high, or Lossless without opening the Spotify app. **Volume normalization** now works for Soloist too, and Settings shows the quality that's actually streaming.
+- **Pressing play right after launch** now waits for your saved queue instead of failing.
+- **Playlist fixes**: new playlists get their name right away, and renaming one updates the sidebar and the open page immediately.
