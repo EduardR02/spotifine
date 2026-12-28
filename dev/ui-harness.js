@@ -669,7 +669,7 @@ function trackLyricsPayload(id) {
 const settings = {
   audio_cache_limit_mb: 1024, animated_canvas: true, devices_enabled: true,
   launch_at_login: false, start_minimized: false, minimize_to_tray: false, normalisation: false,
-  spotify_listening_enabled: true, playback_backend: "builtin", freshness_shuffle: false,
+  spotify_listening_enabled: true, playback_backend: "builtin", soloist_quality: "auto", freshness_shuffle: false,
   audio_output_device: null, remember_device_volume: false, device_volumes: {},
 };
 const localAudioOutputs = [
@@ -683,7 +683,7 @@ const resolveLocalAudioKey = (selected) => {
 const soloistStatus = {
   supported: true, enabled: false, installed: false, version: "",
   has_api_key: false, state: "off", logged_in: false, is_active: false,
-  device_name: "Spotifine", error: "",
+  device_name: "Spotifine", stream_quality: "", error: "",
 };
 const personalStatus = {
   client_id: "00000000000000000000000000000000", connected: true, account_id: "eduard",
@@ -899,6 +899,9 @@ const mock = {
       case "set_normalisation":
       case "set_freshness_shuffle":
         settings[cmd.slice(4)] = Boolean(args.enabled);
+        return clone(settings);
+      case "set_soloist_quality":
+        settings.soloist_quality = args.quality;
         return clone(settings);
       case "list_audio_output_devices":
         return clone(localAudioOutputs);

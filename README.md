@@ -51,7 +51,7 @@ Spotifine can play music through two different engines, switchable anytime in
   [librespot](https://github.com/librespot-org/librespot)). Works right away
   with no extra setup, and because Spotifine decodes the audio itself, it
   supports playback speed (0.5×–4×), cutting or looping parts of a song, and
-  Spotifine's own volume normalization toggle.
+  volume normalization.
 - **Spotify Soloist:** Spotify's own official playback engine. It supports
   **Lossless** audio (up to 24-bit/44.1 kHz FLAC), which the built-in engine
   cannot do. It is also the fallback if Spotify blocks `librespot` playback on
@@ -62,9 +62,8 @@ Spotifine can play music through two different engines, switchable anytime in
 Spotifine keeps control of your queue, shuffle, skipped playlist tracks, and
 **Resume queue** on both engines. Because Soloist
 handles decoding and output itself, playback speed and song cuts/loops only work
-on the built-in engine, and Soloist's audio quality (320 kbps vs Lossless) and
-volume normalization follow your official Spotify app's Spotify Connect
-settings. Soloist also reports plays to Spotify directly as an official Connect
+on the built-in engine. You pick Soloist's streaming quality (up to Lossless) and
+volume normalization in Spotifine's Settings. Soloist also reports plays to Spotify directly as an official Connect
 device; Spotifine turns off its own Spotify reporting while Soloist is active so
 plays aren't counted twice.
 

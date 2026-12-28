@@ -9,6 +9,7 @@ mod personal_api;
 mod playback_router;
 mod presentation;
 mod soloist;
+mod soloist_quality;
 #[cfg(windows)]
 mod tray;
 mod types;
@@ -290,6 +291,7 @@ pub fn run() {
         commands::login,
         commands::logout,
         commands::set_normalisation,
+        commands::set_soloist_quality,
         commands::set_freshness_shuffle,
         commands::list_audio_output_devices,
         commands::set_audio_output_device,
@@ -478,6 +480,8 @@ pub fn run() {
                     }
                 }
             });
+
+            tauri::async_runtime::spawn(soloist_quality::watch(host.clone(), soloist.clone()));
 
             let soloist_backend = startup_settings.playback_backend == "soloist";
 

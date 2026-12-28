@@ -44,6 +44,14 @@
     { value: "soloist", label: "Spotify Soloist (Lossless)" },
   ];
 
+  const SOLOIST_QUALITIES = [
+    { value: "auto", label: "Set in Spotify app" },
+    { value: "normal", label: "Normal (96 kbps)" },
+    { value: "high", label: "High (160 kbps)" },
+    { value: "very_high", label: "Very high (320 kbps)" },
+    { value: "lossless", label: "Lossless" },
+  ];
+
   let soloistKey = $state("");
   let soloistKeyVisible = $state(false);
   let soloistBusy = $state("");
@@ -289,7 +297,7 @@
       field: "normalisation",
       title: "Volume normalization",
       description: soloistActive
-        ? "Built-in engine only — Soloist uses your Spotify app's Normalize volume setting."
+        ? "Match loudness across tracks. Saved with Spotify for this device."
         : "Match loudness across tracks using Spotify's loudness tags, without compression. Briefly reconnects playback.",
       fallback: "Could not update volume normalization.",
       apply: (v) => api.setNormalisation(v),
@@ -553,7 +561,7 @@
           <div class="k">Audio backend</div>
           <div class="d">
             {#if soloistActive}
-              Official Spotify engine with up to Lossless audio. Audio quality and volume normalization follow your Spotify app's Connect settings.
+              Official Spotify engine with up to Lossless audio.
             {:else}
               320 kbps via librespot. Supports playback speed, song cuts/loops, and volume normalization. Switch to Soloist for Lossless audio or blocked accounts.
             {/if}
@@ -572,6 +580,22 @@
       </div>
 
       {#if soloistActive}
+        <div class="set-row">
+          <div>
+            <div class="k">Streaming quality</div>
+            <div class="d">Lossless needs a Spotify plan that includes it. Songs already cached can keep the quality they were saved in.</div>
+            {#if settingErrors.soloistQuality}<div class="inline-error" role="alert">{settingErrors.soloistQuality}</div>{/if}
+          </div>
+          <div class="set-ctl">
+            <Select
+              label="Streaming quality"
+              options={SOLOIST_QUALITIES}
+              value={requestedSettings.soloistQuality ?? appSettings?.soloist_quality ?? "auto"}
+              disabled={!settingsState.loaded || !!settingBusy || !!presentation.name}
+              onchange={(quality) => updateSetting("soloistQuality", quality, api.setSoloistQuality, "Could not change the streaming quality.")}
+            />
+          </div>
+        </div>
         {#if soloistNeedsSetup}
           <ol class="setup">
             <li>
@@ -647,6 +671,7 @@
                 {:else if soloistState === "setup_required"}API key required
                 {:else if soloistState === "error"}Could not start Spotify Soloist
                 {:else}Standby{/if}
+                {#if soloistState === "ready" && soloist.status?.stream_quality} · Streaming {soloist.status.stream_quality}{/if}
                 {#if soloist.status?.version}<span class="soloist-version"> · {soloist.status.version}</span>{/if}
               </span>
             </div>

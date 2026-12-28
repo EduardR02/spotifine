@@ -3,8 +3,9 @@
 //! - Playlist edits POST `ListChanges` to `/playlist/v2/playlist/{id}/changes`
 //!   against the current `base_revision` (reviewed removals additionally require
 //!   it to match the previewed snapshot).
-//! - Create POSTs `ListUpdateRequest` to `/playlist/v2/playlist`, then ADDs the
-//!   URI at the top of `/playlist/v2/user/{user}/rootlist/changes` (`add_first`).
+//! - Create POSTs an `OpList` whose `UPDATE_LIST_ATTRIBUTES` op carries the name to
+//!   `/playlist/v2/playlist`, then ADDs the URI at the top of
+//!   `/playlist/v2/user/{user}/rootlist/changes` (`add_first`).
 //! - Follow/unfollow are rootlist ADD (`add_first`) / REM (`items_as_key`) ops.
 //! - Folders are `spotify:start-group:{16-hex}:{form-name}` / `spotify:end-group:{16-hex}`
 //!   pairs edited positionally against a single-revision rootlist snapshot.
@@ -104,6 +105,13 @@ fn rename_op(name: &str) -> p4::Op {
     update.new_attributes = protobuf::MessageField::some(partial);
     op.update_list_attributes = protobuf::MessageField::some(update);
     op
+}
+
+/// The create body: the ops that make an empty list into the wanted one.
+fn create_request(name: &str) -> p4::OpList {
+    let mut request = p4::OpList::new();
+    request.ops.push(rename_op(name));
+    request
 }
 
 fn clamp_index(index: usize) -> i32 {
@@ -550,11 +558,7 @@ fn validate_track_uris(uris: &[String]) -> Result<(), String> {
 
 pub async fn create_playlist(session: &Session, name: &str) -> Result<Playlist, String> {
     let name = require_name("playlist", name)?;
-    let mut request = p4::ListUpdateRequest::new();
-    let mut attributes = p4::ListAttributes::new();
-    attributes.name = Some(name.to_owned());
-    request.attributes = protobuf::MessageField::some(attributes);
-    request.info = protobuf::MessageField::some(change_info(session));
+    let request = create_request(name);
     let body = session
         .spclient()
         .request_with_protobuf(&Method::POST, "/playlist/v2/playlist", None, &request)
@@ -825,6 +829,9 @@ mod tests {
         let partial = update.new_attributes.unwrap();
         assert_eq!(partial.values.unwrap().name.as_deref(), Some("Road Trip"));
         assert!(partial.no_value.is_empty());
+
+        let create = p4::OpList::parse_from_bytes(&create_request("Road Trip").write_to_bytes().unwrap()).unwrap();
+        assert_eq!(create.ops, [rename_op("Road Trip")], "the name travels in the create itself");
 
         let base = vec![0xde, 0xad, 0xbe, 0xef];
         let changes = list_changes(&base, vec![add_tracks_op(&[t1])]);

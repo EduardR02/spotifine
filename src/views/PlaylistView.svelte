@@ -37,6 +37,7 @@
     ui,
     session,
     sessionEpoch,
+    renamePlaylist,
     retryDetail,
     loadPlaylistRecommendations,
     removePlaylistRecommendation,
@@ -672,7 +673,7 @@
     rename.saving = true;
     rename.error = "";
     try {
-      await api.renamePlaylist(id, n);
+      await renamePlaylist(id, n);
       if (isTarget(id, started) && rename.id === id) Object.assign(rename, { open: false, id: null });
     } catch (error) {
       if (isTarget(id, started) && rename.id === id) {

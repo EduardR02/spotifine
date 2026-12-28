@@ -29,6 +29,7 @@ use crate::personal_api::{
 use crate::playback_router::{Action as PlaybackAction, DeviceDiscovery, PlaybackRouter};
 use crate::presentation;
 use crate::soloist::{SoloistManager, SoloistStatus, SoloistUpdateOutcome};
+use crate::soloist_quality::{self, SoloistQuality};
 use crate::types::{
     default_history_page_size, AlbumDetail, AppState as AppStateSnapshot, Artist,
     ArtistCataloguePage, ArtistDetail, AudioOutputDevice, CacheStats, Canvas, EpisodeDetail,
@@ -1298,11 +1299,21 @@ pub async fn login(client: State<'_, Arc<EngineHost>>) -> Result<(), String> {
 #[tauri::command]
 pub async fn set_normalisation(
     client: State<'_, Arc<EngineHost>>,
+    soloist: State<'_, Arc<SoloistManager>>,
     enabled: bool,
 ) -> Result<AppSettings, String> {
-    let settings = update_app_settings_async(move |settings| settings.normalisation = enabled).await?;
+    let settings = soloist_quality::change(&client, &soloist, move |settings| settings.normalisation = enabled).await?;
     client.set_normalisation(enabled).await?;
     Ok(settings)
+}
+
+#[tauri::command]
+pub async fn set_soloist_quality(
+    client: State<'_, Arc<EngineHost>>,
+    soloist: State<'_, Arc<SoloistManager>>,
+    quality: SoloistQuality,
+) -> Result<AppSettings, String> {
+    soloist_quality::change(&client, &soloist, move |settings| settings.soloist_quality = quality).await
 }
 
 #[tauri::command]

@@ -177,6 +177,9 @@ pub struct SoloistStatus {
     pub logged_in: bool,
     pub is_active: bool,
     pub device_name: String,
+    /// What the current track streams as, such as "Lossless 24-bit"; empty when
+    /// the installed build does not report it.
+    pub stream_quality: String,
     pub error: String,
 }
 
@@ -192,6 +195,7 @@ impl SoloistStatus {
             logged_in: false,
             is_active: false,
             device_name: DEFAULT_DEVICE_NAME.to_owned(),
+            stream_quality: String::new(),
             error: String::new(),
         }
     }
@@ -207,6 +211,8 @@ pub enum SoloistCommand {
     Play,
     PlayUri(String),
     Pause,
+    /// Moves to the front of Soloist's own queue, consuming that entry.
+    SkipNext,
     Seek(u32),
     SetVolume(u8),
     SetShuffle(bool),
@@ -214,6 +220,8 @@ pub enum SoloistCommand {
     SetRepeat(String),
     AddToQueue(String),
     GetAuthState,
+    /// Asks for the whole queue; the broadcasts stop at ten entries.
+    GetQueue,
 }
 
 /// Encodes one high-level command into the exact JSON text frame(s) expected by
@@ -225,6 +233,9 @@ pub fn encode_commands(command: &SoloistCommand) -> Vec<String> {
             vec![json!({"type": "command", "command": "play", "uri": uri}).to_string()]
         }
         SoloistCommand::Pause => vec![json!({"type": "command", "command": "pause"}).to_string()],
+        SoloistCommand::SkipNext => {
+            vec![json!({"type": "command", "command": "skip_next"}).to_string()]
+        }
         SoloistCommand::Seek(position_ms) => vec![json!({
             "type": "command",
             "command": "seek",
@@ -271,6 +282,9 @@ pub fn encode_commands(command: &SoloistCommand) -> Vec<String> {
         .to_string()],
         SoloistCommand::GetAuthState => {
             vec![json!({"type": "command", "command": "get_auth_state"}).to_string()]
+        }
+        SoloistCommand::GetQueue => {
+            vec![json!({"type": "command", "command": "get_queue", "limit": 0}).to_string()]
         }
     }
 }
@@ -328,10 +342,6 @@ pub struct SoloistEntity {
 }
 
 impl SoloistEntity {
-    pub fn is_empty(&self) -> bool {
-        self.uri.is_empty()
-    }
-
     #[cfg(test)]
     pub fn to_track(&self) -> Option<Track> {
         if self.uri.is_empty() {
@@ -367,6 +377,7 @@ pub struct SoloistSnapshot {
     pub is_active: bool,
     pub shuffle: bool,
     pub repeat: String,
+    pub stream_quality: String,
 }
 
 /// Parsed inbound WebSocket events from Soloist (plus internal disconnect notice).
@@ -401,8 +412,9 @@ pub enum SoloistEvent {
         shuffle: bool,
         repeat: String,
     },
+    /// URIs waiting in Soloist's own queue, without context or autoplay rows.
     QueueChanged {
-        upcoming: Vec<SoloistEntity>,
+        queued: Vec<String>,
     },
     CommandResult {
         command: String,
@@ -561,6 +573,28 @@ fn parse_position(value: Option<&Value>) -> SoloistPosition {
     }
 }
 
+fn stream_quality(value: Option<&Value>) -> String {
+    let tier = match value.and_then(|q| q.get("tier")).and_then(Value::as_str) {
+        Some("low") => "Low",
+        Some("normal") => "Normal",
+        Some("high") => "High",
+        Some("very_high") => "Very high",
+        Some("lossless") => "Lossless",
+        _ => return String::new(),
+    };
+    match value.and_then(|q| q.get("source_bit_depth")).and_then(Value::as_u64) {
+        Some(bits) if tier == "Lossless" => format!("{tier} {bits}-bit"),
+        _ => tier.to_owned(),
+    }
+}
+
+/// The Connect device id in Soloist's sign-in line, which its API never gives.
+fn ready_device_id(line: &str) -> Option<&str> {
+    let (_, ready) = line.split_once(": ready, device_name=")?;
+    let (_, id) = ready.rsplit_once(" device_id=")?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(id)
+}
+
 fn normalize_repeat(raw: Option<&str>) -> String {
     match raw {
         Some("track") => "track".to_owned(),
@@ -616,6 +650,7 @@ pub fn parse_event(text: &str) -> Option<SoloistEvent> {
                 repeat: normalize_repeat(
                     options.and_then(|o| o.get("repeat")).and_then(Value::as_str),
                 ),
+                stream_quality: stream_quality(value.get("audio_quality")),
             }))
         }
         "track_changed" => Some(SoloistEvent::TrackChanged {
@@ -665,18 +700,16 @@ pub fn parse_event(text: &str) -> Option<SoloistEvent> {
             })
         }
         "queue_changed" => {
-            let upcoming = value
+            let queued = value
                 .get("upcoming")
                 .and_then(Value::as_array)
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .map(|entry| parse_entity(entry.get("item").or(Some(entry))))
-                        .filter(|entity| !entity.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            Some(SoloistEvent::QueueChanged { upcoming })
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry.get("source").and_then(Value::as_str) == Some("queue"))
+                .filter_map(|entry| entry.get("item")?.get("uri")?.as_str())
+                .map(str::to_owned)
+                .collect();
+            Some(SoloistEvent::QueueChanged { queued })
         }
         "command_result" => Some(SoloistEvent::CommandResult {
             command: value
@@ -1012,6 +1045,7 @@ pub struct SoloistManager {
     binary_install: Arc<AsyncMutex<()>>,
     cache_limit_mb: AtomicU64,
     initial_volume: AtomicU8,
+    connect_device: watch::Sender<Option<String>>,
 }
 
 impl SoloistManager {
@@ -1047,6 +1081,7 @@ impl SoloistManager {
             binary_install: Arc::new(AsyncMutex::new(())),
             cache_limit_mb: AtomicU64::new(cache_limit_mb),
             initial_volume: AtomicU8::new(100),
+            connect_device: watch::Sender::new(None),
         })
     }
 
@@ -1069,6 +1104,15 @@ impl SoloistManager {
     pub fn set_initial_volume(&self, volume: u8) {
         self.initial_volume
             .store(volume.min(100), Ordering::Relaxed);
+    }
+
+    /// The running Soloist's Connect id, once it has signed in.
+    pub fn connect_device_id(&self) -> Option<String> {
+        self.connect_device.borrow().clone()
+    }
+
+    pub fn watch_connect_device(&self) -> watch::Receiver<Option<String>> {
+        self.connect_device.subscribe()
     }
 
     pub fn is_connected(&self) -> bool {
@@ -1415,6 +1459,7 @@ impl SoloistManager {
         self.update_status(|s| {
             s.logged_in = false;
             s.is_active = false;
+            s.stream_quality.clear();
         });
         let _ = self.events_tx.send(SessionEvent {
             session_id: ctl.session_id,
@@ -1634,6 +1679,7 @@ impl SoloistManager {
                         return;
                     }
                 };
+                self.connect_device.send_replace(None);
                 let pipes = (child.stdout.take(), child.stderr.take());
                 ctl.child = Some(child);
                 pipes
@@ -1654,12 +1700,16 @@ impl SoloistManager {
                 });
             }
             if let Some(stdout) = stdout {
+                let connect_device = self.connect_device.clone();
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(stdout).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
                             log::info(&format!("soloist: {trimmed}"));
+                            if let Some(id) = ready_device_id(trimmed) {
+                                connect_device.send_replace(Some(id.to_owned()));
+                            }
                         }
                     }
                 });
@@ -1786,6 +1836,7 @@ impl SoloistManager {
     }
 
     async fn kill_child(&self) {
+        self.connect_device.send_replace(None);
         let child = {
             let mut ctl = self.control.lock();
             // Never take a live child out of reach of synchronous shutdown
@@ -1901,15 +1952,26 @@ impl SoloistManager {
                     match incoming {
                         Some(Ok(Message::Text(text))) => {
                             if let Some(event) = parse_event(&text) {
-                                let ctl = self.control.lock();
-                                if ctl.stopping() {
-                                    return;
+                                // Entries can outlive the session that queued them.
+                                let logged_in = matches!(event, SoloistEvent::AuthState { logged_in: true, .. });
+                                {
+                                    let ctl = self.control.lock();
+                                    if ctl.stopping() {
+                                        return;
+                                    }
+                                    self.apply_event_to_status(&event);
+                                    let _ = self.events_tx.send(SessionEvent {
+                                        session_id: ctl.session_id,
+                                        event,
+                                    });
                                 }
-                                self.apply_event_to_status(&event);
-                                let _ = self.events_tx.send(SessionEvent {
-                                    session_id: ctl.session_id,
-                                    event,
-                                });
+                                if logged_in {
+                                    for frame in encode_commands(&SoloistCommand::GetQueue) {
+                                        if write.send(Message::Text(frame.into())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
@@ -1959,6 +2021,7 @@ impl SoloistManager {
                 self.update_status(|s| {
                     s.logged_in = true;
                     s.is_active = snapshot.is_active;
+                    s.stream_quality.clone_from(&snapshot.stream_quality);
                     s.state = "ready".to_owned();
                     s.error.clear();
                 });
@@ -2169,6 +2232,30 @@ mod tests {
     }
 
     #[test]
+    fn queue_events_keep_only_soloists_own_queue() {
+        let event = parse_event(r#"{"type":"queue_changed","previous":[],"upcoming":[
+            {"uid":"1","source":"queue","item":{"uri":"spotify:track:a"}},
+            {"uid":"2","source":"context","item":{"uri":"spotify:track:b"}},
+            {"uid":"3","source":"autoplay","item":{"uri":"spotify:track:c"}}]}"#);
+        assert_eq!(event, Some(SoloistEvent::QueueChanged { queued: vec!["spotify:track:a".into()] }));
+        assert_eq!(encode_commands(&SoloistCommand::SkipNext), [r#"{"command":"skip_next","type":"command"}"#]);
+    }
+
+    #[test]
+    fn reads_the_stream_quality_and_the_connect_device_id() {
+        let quality = |json: &str| stream_quality(Some(&serde_json::from_str(json).unwrap()));
+        assert_eq!(quality(r#"{"tier":"lossless","source_bit_depth":24}"#), "Lossless 24-bit");
+        assert_eq!(quality(r#"{"tier":"very_high","source_bit_depth":null}"#), "Very high");
+        assert_eq!(quality(r#"{"tier":"unknown"}"#), "");
+        assert_eq!(stream_quality(None), "");
+        assert_eq!(
+            ready_device_id("2026-12-25 19:06:42.622: ready, device_name=My device_id=x device_id=01234567-89ab-cdef-0123-456789abcdef"),
+            Some("01234567-89ab-cdef-0123-456789abcdef"),
+        );
+        assert_eq!(ready_device_id("2026-12-25 19:06:42.622: became active device"), None);
+    }
+
+    #[test]
     fn clamps_cache_size_and_validates_api_key() {
         assert_eq!(clamp_cache_size_mb(0), 0);
         assert_eq!(clamp_cache_size_mb(1), 100);
@@ -2256,7 +2343,7 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                if count >= 4 {
+                if count >= 5 {
                     break;
                 }
             }
@@ -2315,12 +2402,13 @@ mod tests {
 
         let frames = received.lock().clone();
         assert_eq!(frames[0]["command"], "get_auth_state");
-        assert_eq!(frames[1]["command"], "play");
-        assert_eq!(frames[1]["uri"], "spotify:track:abc123");
-        assert_eq!(frames[2]["command"], "set_repeat_context");
-        assert_eq!(frames[2]["enabled"], false);
-        assert_eq!(frames[3]["command"], "set_repeat_track");
-        assert_eq!(frames[3]["enabled"], true);
+        assert_eq!(frames[1]["command"], "get_queue", "signing in reads what an earlier session left queued");
+        assert_eq!(frames[2]["command"], "play");
+        assert_eq!(frames[2]["uri"], "spotify:track:abc123");
+        assert_eq!(frames[3]["command"], "set_repeat_context");
+        assert_eq!(frames[3]["enabled"], false);
+        assert_eq!(frames[4]["command"], "set_repeat_track");
+        assert_eq!(frames[4]["enabled"], true);
 
         let _ = std::fs::remove_dir_all(&root);
     }

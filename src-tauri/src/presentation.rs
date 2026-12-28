@@ -59,6 +59,7 @@ const REFUSED: &[&str] = &[
     "set_remember_device_volume",
     "set_devices_enabled",
     "set_playback_backend",
+    "set_soloist_quality",
     "soloist_set_api_key",
     "soloist_clear_api_key",
     "soloist_install_or_update",

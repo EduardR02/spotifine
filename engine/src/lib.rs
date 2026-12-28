@@ -10,6 +10,7 @@ pub mod edits;
 mod engine;
 pub mod follow;
 mod history;
+pub mod playback_settings;
 mod playlist_queue;
 #[cfg(any(windows, target_os = "macos"))]
 mod output_device;

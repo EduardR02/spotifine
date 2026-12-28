@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::soloist_quality::SoloistQuality;
 use crate::types::{
     align_artist_ids, cover_urls_from_tracks, sanitize_playlist_description, CacheStats, CacheUsage,
     LibraryNodeDetail, PlaybackState, Playlist, PlaylistDetail, Track,
@@ -40,9 +41,9 @@ pub struct AppSettings {
     pub start_minimized: bool,
     pub minimize_to_tray: bool,
     pub animated_canvas: bool,
-    /// Track-gain volume normalisation in the engine. Also handed to the live
+    /// Volume normalisation, on both playback engines. Also handed to the live
     /// engine over the protocol on change, so only the *initial* value comes
-    /// from here.
+    /// from here; Soloist's is stored with Spotify for its device.
     pub normalisation: bool,
     /// Spotify listening-history and personalization reports. Local history is
     /// independent; disabling this does not make Spotify requests anonymous.
@@ -56,6 +57,8 @@ pub struct AppSettings {
     /// Local playback backend: `"builtin"` (in-process librespot) or `"soloist"`
     /// (official Spotify Soloist daemon with lossless playback).
     pub playback_backend: String,
+    /// Streaming quality for Soloist, stored with Spotify for its device.
+    pub soloist_quality: SoloistQuality,
     /// Prefer songs not played recently near the front of a shuffled queue.
     pub freshness_shuffle: bool,
     /// Optional pinned local OS audio output device name (`None` = System default).
@@ -79,6 +82,7 @@ impl Default for AppSettings {
             personal_client_id: String::new(),
             devices_enabled: true,
             playback_backend: "builtin".to_owned(),
+            soloist_quality: SoloistQuality::Auto,
             freshness_shuffle: false,
             audio_output_device: None,
             remember_device_volume: false,

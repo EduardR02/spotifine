@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use renderer_engine::{EngineCommand, EngineConfig, EngineEvent, EngineHandle, ExternalHistoryEvent, Session};
-use tokio::sync::{broadcast, mpsc as tokio_mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc as tokio_mpsc, oneshot, watch, Notify};
 
 use crate::app::{
     clear_playback_snapshot, engine_state_dir, load_app_settings, load_playback_snapshot,
@@ -425,6 +425,7 @@ pub struct EngineHost {
     preview_active: AtomicBool,
     restore_pending: Mutex<Option<RestorePlan>>,
     startup_restore_load: Arc<StartupRestoreLoad>,
+    startup_restore_settled: Notify,
     playlist_install: Mutex<Option<PlaylistInstall>>,
     next_install_id: AtomicU64,
     edit_generation: AtomicU64,
@@ -482,6 +483,7 @@ impl EngineHost {
             preview_active: AtomicBool::new(false),
             restore_pending: Mutex::new(None),
             startup_restore_load: Arc::clone(&startup_restore_load),
+            startup_restore_settled: Notify::new(),
             playlist_install: Mutex::new(None),
             next_install_id: AtomicU64::new(1),
             edit_generation: AtomicU64::new(0),
@@ -642,6 +644,22 @@ impl EngineHost {
             .is_some_and(|plan| plan.preview_lease_id.is_none())
     }
 
+    /// Waits until the engine holds the queue the startup preview shows, or
+    /// there is none to restore. Before that the engine's queue is empty, and
+    /// the restore would replace anything installed in it.
+    pub async fn startup_restore_settled(&self) {
+        self.wait_for_startup_restore().await;
+        loop {
+            let settled = self.startup_restore_settled.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            if !self.restore_is_pending() {
+                return;
+            }
+            settled.await;
+        }
+    }
+
     /// Claims the one-shot startup restore on the first `ready` state.
     pub fn begin_startup_restore(&self, state: &PlaybackState) -> Option<RestoreSnapshot> {
         if state.auth_state != "ready" {
@@ -667,6 +685,7 @@ impl EngineHost {
             return None;
         }
         *pending = None;
+        self.startup_restore_settled.notify_waiters();
         let state = self
             .observed_state
             .lock()
@@ -1450,6 +1469,7 @@ impl EngineHost {
             let mut pending = self.restore_pending.lock();
             let mut last_state = self.last_state.lock();
             *pending = None;
+            self.startup_restore_settled.notify_waiters();
             *last_state = None;
             *self.observed_state.lock() = None;
             self.has_authenticated_state.store(false, Ordering::Release);
@@ -1992,6 +2012,7 @@ mod tests {
                 preview_lease_id: None,
             })),
             startup_restore_load: Arc::new(StartupRestoreLoad::already_done()),
+            startup_restore_settled: Notify::new(),
             playlist_install: Mutex::new(None),
             next_install_id: AtomicU64::new(1),
             edit_generation: AtomicU64::new(0),
@@ -2015,6 +2036,14 @@ mod tests {
         assert_eq!(target.upcoming.as_ref(), &[1]);
         // Does not overwrite an already-populated or ready state.
         assert!(!host.apply_startup_playback_preview(&mut target));
+        // The preview is only on screen until the restore settles.
+        rt.block_on(async {
+            let mut settled = std::pin::pin!(host.startup_restore_settled());
+            assert!(tokio::time::timeout(Duration::from_millis(20), &mut settled).await.is_err());
+            host.clear_session_restore();
+            tokio::time::timeout(Duration::from_secs(5), settled).await.expect("settling wakes the waiter");
+            host.startup_restore_settled().await;
+        });
         rt.block_on(host.handle.shutdown());
         let _ = std::fs::remove_dir_all(&dir);
     }

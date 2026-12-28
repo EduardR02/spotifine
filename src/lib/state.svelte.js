@@ -1708,6 +1708,15 @@ function applyPlaylistSummary(summary) {
   return true;
 }
 
+/** Renames a playlist and shows the new name in the library and the open page. */
+export async function renamePlaylist(id, name) {
+  const epoch = searchSessionEpoch;
+  await api.renamePlaylist(id, name);
+  if (epoch !== searchSessionEpoch) return;
+  applyPlaylistSummary({ id, name });
+  if (detail.playlist?.id === id) detail.playlist = { ...detail.playlist, name };
+}
+
 const editFailed = (what, error) => {
   ui.error = `${what} ${error instanceof Error ? error.message : String(error ?? "")}`.trim();
 };
@@ -2150,6 +2159,7 @@ export const api = {
   clearCache: (kind) => invoke("clear_cache", { kind }),
   setAudioCacheLimit: (mb) => mutateAppSettings("audio_cache_limit_mb", "set_audio_cache_limit", { mb }),
   setNormalisation: (enabled) => mutateAppSettings("normalisation", "set_normalisation", { enabled: !!enabled }),
+  setSoloistQuality: (quality) => mutateAppSettings("soloist_quality", "set_soloist_quality", { quality }),
   setFreshnessShuffle: (enabled) => mutateAppSettings("freshness_shuffle", "set_freshness_shuffle", { enabled: !!enabled }),
   listAudioOutputDevices: () => invoke("list_audio_output_devices"),
   setAudioOutputDevice: (device) => mutateAppSettings("audio_output_device", "set_audio_output_device", { device: device || null }),

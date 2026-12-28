@@ -13,7 +13,7 @@ beforeAll(() => {
 });
 afterAll(() => mock.restore());
 const {
-  library, libraryState, setLibrary, ui,
+  detail, library, libraryState, setLibrary, ui, renamePlaylist,
   createLibraryFolder, renameLibraryFolder, deleteLibraryFolder, moveLibraryItem, removeFromLibrary,
 } = await import("./state.svelte.js");
 
@@ -74,6 +74,25 @@ test("create waits for the account's id; delete takes the folder's playlists wit
   expect(calls[1]).toEqual(["delete_folder", { id: "box" }]);
   expect(libraryState.tree).toEqual([leaf("a")]);
   expect(library.map((row) => row.id)).toEqual(["a", "c"]);
+});
+
+test("a landed rename shows in the library and the open playlist without a reload", async () => {
+  const tracks = [{ id: "t" }];
+  detail.playlist = { ...playlist("a"), tracks };
+  await renamePlaylist("a", "Road Trip");
+  expect(calls).toEqual([["rename_playlist", { id: "a", name: "Road Trip" }]]);
+  expect(library.find((row) => row.id === "a").name).toBe("Road Trip");
+  expect(detail.playlist.name).toBe("Road Trip");
+  expect(detail.playlist.tracks).toBe(tracks);
+
+  await renamePlaylist("b", "Other");
+  expect(detail.playlist.name).toBe("Road Trip");
+
+  answer = () => Promise.reject(new Error("offline"));
+  await expect(renamePlaylist("a", "Nope")).rejects.toThrow("offline");
+  expect(library.find((row) => row.id === "a").name).toBe("Road Trip");
+  expect(detail.playlist.name).toBe("Road Trip");
+  detail.playlist = null;
 });
 
 test("removing a playlist from the library is instant and is undone if the write fails", async () => {

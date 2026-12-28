@@ -61,9 +61,15 @@ const SOLOIST_BUILTIN_ONLY: &str = "Playback speed and song edits require the Bu
 const SOLOIST_PREQUEUE_LEAD_MS: u32 = 20_000;
 const SOLOIST_START_TIMEOUT: Duration = Duration::from_secs(20);
 const SOLOIST_END_SLACK_MS: u32 = 6_000;
+/// How long a command given while Spotify signs in waits for the saved queue.
+const STARTUP_RESTORE_WAIT: Duration = Duration::from_secs(20);
 const SOLOIST_HANDOFF_GRACE: Duration = Duration::from_millis(1_500);
+/// How soon after going idle Soloist reports the parked track when another
+/// controller skipped past the end of its queue.
+const SOLOIST_SKIP_SETTLE: Duration = Duration::from_secs(1);
 const FOREIGN_QUEUE: &str = "This queue belongs to the Spotify app on that device; edit it there, or play something from here";
 const MOVED_AWAY: &str = "Spotify playback moved away from the selected device; reselect a device or This computer";
+const SIGNING_IN: &str = "Spotify is still signing in. Try again in a moment.";
 const RELEASED: &str = "The selected output was released";
 const DEVICES_OFF: &str = "Spotify devices are turned off in Settings";
 
@@ -121,6 +127,8 @@ pub(crate) trait Host: Sync {
     fn activate_connect_device(&self, device_id: &str) -> impl Future<Output = Result<(), String>> + Send;
     /// Applies `op` to the engine queue, then reads the engine back.
     fn engine(&self, op: Option<EngineOp<'_>>) -> impl Future<Output = Result<EngineView, String>> + Send;
+    /// Resolves once the engine holds the queue shown since launch.
+    fn startup_restored(&self) -> impl Future<Output = Result<(), String>> + Send;
     fn exclusions(&self, context: &str) -> impl Future<Output = Result<Vec<String>, String>> + Send;
     fn pause_engine(&self) -> impl Future<Output = Result<(), String>> + Send;
     fn save_soloist_cursor(&self, index: usize, position_ms: u32) -> impl Future<Output = Result<(), String>> + Send;
@@ -646,6 +654,8 @@ struct SoloistLocal {
     tick_backoff_until: Option<Instant>,
     /// EOF or a playhead reset arrived before the daemon identified its next item.
     boundary_at: Option<Instant>,
+    /// When Soloist went idle in the middle of a playing track.
+    idled_at: Option<Instant>,
     /// Last repeat mode synced to Soloist (`"track"` or `"off"`).
     synced_repeat: Option<&'static str>,
     /// Whether initial shuffle=false and volume have been synced once.
@@ -679,6 +689,7 @@ impl SoloistLocal {
             start: None,
             tick_backoff_until: None,
             boundary_at: None,
+            idled_at: None,
             synced_repeat: None,
             synced_session: false,
             repeat_current_on_eof: false,
@@ -774,6 +785,7 @@ impl SoloistLocal {
         self.start = None;
         self.tick_backoff_until = None;
         self.boundary_at = None;
+        self.idled_at = None;
         self.synced_session = false;
         self.synced_repeat = None;
         (changed, history_ev)
@@ -904,6 +916,10 @@ struct Core {
     operation: AsyncMutex<()>,
     remote: Mutex<Option<Remote>>,
     soloist: Mutex<Option<SoloistLocal>>,
+    /// What waits in Soloist's own queue. The daemon keeps entries across plays
+    /// and offers no removal, so each must be skipped before another track is
+    /// started: anything left would play at the next track end.
+    soloist_queue: Mutex<Vec<String>>,
     soloist_backend: AtomicBool,
     soloist_session: AtomicU64,
     changed: Notify,
@@ -918,6 +934,7 @@ impl Default for Core {
             operation: AsyncMutex::new(()),
             remote: Mutex::new(None),
             soloist: Mutex::new(None),
+            soloist_queue: Mutex::new(Vec::new()),
             soloist_backend: AtomicBool::new(false),
             soloist_session: AtomicU64::new(0),
             changed: Notify::new(),
@@ -1508,8 +1525,12 @@ impl Core {
             }
         }
         let result = match kind {
-            None if self.soloist_backend.load(Ordering::Relaxed) => self.run_soloist(host, action).await,
-            None => host.local(action).await,
+            // Held under the operation lock, so early commands keep their order.
+            None => match host.startup_restored().await {
+                Err(error) => Err(error),
+                Ok(()) if self.soloist_backend.load(Ordering::Relaxed) => self.run_soloist(host, action).await,
+                Ok(()) => host.local(action).await,
+            },
             Some(kind) => self.run_remote(host, kind, action).await,
         };
         if kind.is_none() && self.soloist_backend.load(Ordering::Relaxed) {
@@ -1568,6 +1589,12 @@ impl Core {
                 Some((remote.kind(), remote.state.output_device_id.clone()))
             } else { None }
         };
+        if target.is_none() {
+            if let Err(error) = host.startup_restored().await {
+                self.report_error(host, &error);
+                return Err(error);
+            }
+        }
         let soloist_local = target.is_none() && self.soloist_backend.load(Ordering::Relaxed);
         if soloist_local {
             return self.play_soloist_playlist_row(host, selection, index, context, start).await;
@@ -2873,6 +2900,8 @@ impl Core {
         let op = if select { EngineOp::SelectPausedRow(row) }
             else { EngineOp::Cursor { index: row, position_ms, preserve_playlist: true } };
         let view = host.engine(Some(op)).await?;
+        let leftovers = self.soloist_queue.lock().len();
+        let awaiting_item = awaiting_item || leftovers > 0;
         let history_ev = {
             let mut guard = self.soloist.lock();
             let soloist = guard.as_mut().ok_or(RELEASED)?;
@@ -2882,6 +2911,7 @@ impl Core {
             soloist.prequeued = None;
             soloist.tick_backoff_until = None;
             soloist.boundary_at = None;
+            soloist.idled_at = None;
             soloist.adopt_view(view, Remap::Keep);
             soloist.show_row(Some(row));
             soloist.state.position_ms = position_ms;
@@ -2900,7 +2930,11 @@ impl Core {
             if sync_session || sync_repeat {
                 self.soloist_send(host, SoloistCommand::SetRepeat(repeat.to_owned())).await?;
             }
+            for _ in 0..leftovers {
+                self.soloist_send(host, SoloistCommand::SkipNext).await?;
+            }
             self.soloist_send(host, SoloistCommand::PlayUri(uri.clone())).await?;
+            self.soloist_queue.lock().clear();
             Ok(())
         }
         .await;
@@ -3227,6 +3261,7 @@ impl Core {
         self.sync_soloist_session(host);
         enum Due {
             Prequeue(usize, String),
+            Hold,
             Advance,
             StartTimeout,
             None,
@@ -3240,7 +3275,13 @@ impl Core {
             } else if soloist.transition_at().is_some_and(|at| now >= at) {
                 Due::Advance
             } else if soloist.wake_at().is_some_and(|at| now >= at) {
-                soloist.prequeue_row().map_or(Due::None, |(row, uri)| Due::Prequeue(row, uri.to_owned()))
+                match soloist.prequeue_row() {
+                    // An entry of ours or another controller's plays first; one
+                    // added behind it would only outlive this handoff.
+                    Some((row, uri)) if self.soloist_queue.lock().is_empty() => Due::Prequeue(row, uri.to_owned()),
+                    Some(_) => Due::Hold,
+                    None => Due::None,
+                }
             } else {
                 Due::None
             }
@@ -3248,11 +3289,17 @@ impl Core {
         match due {
             Due::Prequeue(row, uri) => {
                 if self.soloist_send(host, SoloistCommand::AddToQueue(uri.clone())).await.is_ok() {
+                    self.soloist_queue.lock().push(uri.clone());
                     if let Some(soloist) = self.soloist.lock().as_mut() {
                         soloist.prequeued = Some((Some(row), uri));
                         soloist.tick_backoff_until = None;
                     }
                 } else if let Some(soloist) = self.soloist.lock().as_mut() {
+                    soloist.tick_backoff_until = Some(Instant::now() + SOLOIST_TICK_BACKOFF);
+                }
+            }
+            Due::Hold => {
+                if let Some(soloist) = self.soloist.lock().as_mut() {
                     soloist.tick_backoff_until = Some(Instant::now() + SOLOIST_TICK_BACKOFF);
                 }
             }
@@ -3296,6 +3343,7 @@ impl Core {
                 (false, soloist.history_pause())
             } else {
                 soloist.rebase();
+                soloist.idled_at = soloist.state.playing.then(Instant::now);
                 soloist.state.playing = false;
                 soloist.state.buffering = false;
                 soloist.loaded_row = None;
@@ -3311,7 +3359,26 @@ impl Core {
         self.changed.notify_one();
     }
 
+    /// A skip from another controller (a phone, say) with nothing queued ends
+    /// Soloist's one-track context: it goes idle, then parks at the start of
+    /// that context while still the active device. The queue is ours, so the
+    /// skip is ours to carry out.
+    fn soloist_skipped_elsewhere(&self, snap: &crate::soloist::SoloistSnapshot) -> bool {
+        if snap.status == "idle" {
+            return false;
+        }
+        let idled_at = self.soloist.lock().as_mut().and_then(|soloist| soloist.idled_at.take());
+        snap.status == "paused"
+            && snap.is_active
+            && snap.position.position_ms == 0
+            && idled_at.is_some_and(|at| at.elapsed() < SOLOIST_SKIP_SETTLE)
+    }
+
     async fn handle_soloist_event<H: Host>(&self, host: &H, event: SoloistEvent) {
+        if let SoloistEvent::QueueChanged { queued } = event {
+            *self.soloist_queue.lock() = queued;
+            return;
+        }
         if self.remote.lock().is_some() || !self.soloist_backend.load(Ordering::Relaxed) {
             return;
         }
@@ -3478,6 +3545,13 @@ impl Core {
                     self.soloist_idle(host);
                     return;
                 }
+                if self.soloist_skipped_elsewhere(&snap) {
+                    if let Err(error) = self.soloist_next(host).await {
+                        self.stop_soloist_with_error(host, &error).await;
+                    }
+                    self.changed.notify_one();
+                    return;
+                }
                 if snap.status == "paused" && self.soloist.lock().as_ref().is_some_and(|s| {
                     s.start.is_some() || s.boundary_at.is_some()
                 }) {
@@ -3582,13 +3656,14 @@ impl Core {
             if soloist.state.current_uri != uri && soloist.start.is_some() {
                 return None;
             }
+            let from_queue = self.soloist_queue.lock().first().is_some_and(|front| front == uri);
             let prequeued_match = soloist
                 .prequeued
                 .as_ref()
                 .is_some_and(|(_, pre_uri)| pre_uri == uri)
                 && (soloist.state.current_uri != uri
                     || (soloist.state.repeat != "track" && soloist.start.is_none() && boundary));
-            if prequeued_match {
+            let outcome = if prequeued_match {
                 let (next_row, _) = soloist.prequeued.take().unwrap();
                 if let Some(next_row) = next_row.filter(|&row| soloist.next_row() == Some(row) && soloist.state.repeat != "track") {
                     let finish_ev = soloist.history_finalize(true);
@@ -3628,14 +3703,21 @@ impl Core {
                     soloist.state.duration_ms = duration_ms;
                 }
                 Outcome::Matched(repeat_events)
-            } else if boundary {
+            } else if boundary || (playing && from_queue) {
+                // The track ended, or another controller skipped it, onto an
+                // entry that is not next here.
                 Outcome::TakeOverNext
             } else {
                 // Another Spotify client took control. Keep our queue staged
                 // without applying that client's transport to it.
                 let (_, history_ev) = soloist.reset_session();
                 Outcome::Released(history_ev)
+            };
+            // Soloist moved onto this entry; its queue event follows.
+            if from_queue && !matches!(outcome, Outcome::Matched(_)) {
+                self.soloist_queue.lock().remove(0);
             }
+            outcome
         };
         match outcome {
             Outcome::Matched(events) => {
@@ -3958,6 +4040,12 @@ impl Host for AppHost<'_> {
             priority_count: metadata.priority_count,
             repeat_current_on_eof: metadata.repeat_current_on_eof,
         })
+    }
+
+    async fn startup_restored(&self) -> Result<(), String> {
+        tokio::time::timeout(STARTUP_RESTORE_WAIT, self.host.startup_restore_settled())
+            .await
+            .map_err(|_| SIGNING_IN.to_owned())
     }
 
     async fn exclusions(&self, context: &str) -> Result<Vec<String>, String> {
@@ -4385,6 +4473,8 @@ mod tests {
         soloist_session: AtomicU64,
         snapshot_error: Mutex<Option<String>>,
         engine_observer: Mutex<Option<Arc<Core>>>,
+        /// `None` while the startup restore is pending.
+        startup_restored: tokio::sync::watch::Sender<Option<Result<(), String>>>,
     }
 
     impl Host for TestHost {
@@ -4443,6 +4533,11 @@ mod tests {
                 core.on_engine_state(self, view.state.as_ref().unwrap());
             }
             Ok(view)
+        }
+        async fn startup_restored(&self) -> Result<(), String> {
+            let mut restored = self.startup_restored.subscribe();
+            let restored = restored.wait_for(Option::is_some).await.unwrap();
+            restored.clone().unwrap()
         }
         async fn exclusions(&self, _context: &str) -> Result<Vec<String>, String> { Ok(self.engine.lock().excluded.iter().cloned().collect()) }
         async fn pause_engine(&self) -> Result<(), String> {
@@ -4525,7 +4620,8 @@ mod tests {
             soloist_logged_in: Mutex::new(Ok(())), soloist_commands: Mutex::new(Vec::new()),
             soloist_history: Mutex::new(Vec::new()),
             soloist_session: AtomicU64::new(0), snapshot_error: Mutex::new(None),
-            engine_observer: Mutex::new(None) };
+            engine_observer: Mutex::new(None),
+            startup_restored: tokio::sync::watch::Sender::new(Some(Ok(()))) };
         (Core::default(), host)
     }
 
@@ -5770,6 +5866,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn commands_given_before_the_startup_restore_wait_for_it_in_order() {
+        for soloist in [true, false] {
+            let (core, host) = fixture(2, false).await;
+            if soloist {
+                core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+            }
+            host.soloist_commands.lock().clear();
+            host.engine.lock().ops.clear();
+            host.startup_restored.send_replace(None);
+            {
+                let mut early = std::pin::pin!(async {
+                    tokio::join!(biased; core.run(&host, Action::Play), core.run(&host, Action::Pause))
+                });
+                assert!(tokio::time::timeout(Duration::from_millis(20), &mut early).await.is_err());
+                assert!(host.engine.lock().ops.is_empty() && !host.engine.lock().playing);
+                assert!(host.soloist_commands.lock().is_empty());
+                host.startup_restored.send_replace(Some(Ok(())));
+                let (play, pause) = early.await;
+                play.unwrap();
+                pause.unwrap();
+            }
+            if soloist {
+                let commands = host.soloist_commands.lock();
+                assert!(commands.contains(&SoloistCommand::PlayUri("spotify:track:t0".into())));
+                assert_eq!(commands.last(), Some(&SoloistCommand::Pause), "the later press wins");
+            }
+
+            // A sign-in that never finishes reports itself instead of a queue error.
+            host.startup_restored.send_replace(Some(Err(SIGNING_IN.into())));
+            assert_eq!(core.run(&host, Action::Play).await.unwrap_err(), SIGNING_IN);
+        }
+    }
+
+    #[tokio::test]
     async fn soloist_backend_can_be_selected_before_any_track_is_queued() {
         let (core, host) = fixture(0, false).await;
         core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
@@ -5904,8 +6034,104 @@ mod tests {
             // A delayed idle for t0 must not consume t1 too.
             core.handle_soloist_event(&host, SoloistEvent::PlaybackChanged { status: "idle".into() }).await;
             assert_eq!(core.snapshot().unwrap().current_index, Some(1));
-            assert_eq!(host.soloist_commands.lock().as_slice(), [SoloistCommand::PlayUri("spotify:track:t1".into())]);
+            // t0 restarted instead of handing off, so t1 is still waiting.
+            assert_eq!(host.soloist_commands.lock().as_slice(), [
+                SoloistCommand::SkipNext, SoloistCommand::PlayUri("spotify:track:t1".into()),
+            ]);
             assert!(core.snapshot().unwrap().playing);
+        }
+    }
+
+    fn soloist_queue(ids: &[&str]) -> SoloistEvent {
+        SoloistEvent::QueueChanged { queued: ids.iter().map(|id| format!("spotify:track:{id}")).collect() }
+    }
+
+    #[tokio::test]
+    async fn soloist_skip_after_prequeueing_leaves_nothing_to_play_at_the_next_track_end() {
+        let (core, host) = fixture(4, false).await;
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+        core.run(&host, Action::Play).await.unwrap();
+        core.handle_soloist_event(&host, soloist_snapshot("t0", 85_000)).await;
+        core.soloist_tick(&host).await;
+        host.soloist_commands.lock().clear();
+
+        // t1 is waiting in Soloist when the user skips to it, before the daemon
+        // has even confirmed the entry.
+        core.run(&host, Action::Next).await.unwrap();
+        assert_eq!(host.soloist_commands.lock().as_slice(), [
+            SoloistCommand::SkipNext, SoloistCommand::PlayUri("spotify:track:t1".into()),
+        ]);
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("t1") }).await;
+        core.handle_soloist_event(&host, soloist_queue(&[])).await;
+        core.handle_soloist_event(&host, soloist_snapshot("t1", 85_000)).await;
+        core.soloist_tick(&host).await;
+        assert_eq!(host.soloist_commands.lock().last(), Some(&SoloistCommand::AddToQueue("spotify:track:t2".into())));
+        host.soloist_commands.lock().clear();
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("t2") }).await;
+        assert_eq!(core.snapshot().unwrap().current_index, Some(2));
+        assert!(host.soloist_commands.lock().is_empty(), "the handoff stays gapless");
+    }
+
+    #[tokio::test]
+    async fn soloist_leftovers_from_an_earlier_session_are_skipped_before_a_start() {
+        let (core, host) = fixture(3, false).await;
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+        core.handle_soloist_event(&host, soloist_queue(&["old1", "old2"])).await;
+        core.run(&host, Action::Play).await.unwrap();
+        let sent = std::mem::take(&mut *host.soloist_commands.lock());
+        assert!(sent.ends_with(&[
+            SoloistCommand::SkipNext, SoloistCommand::SkipNext, SoloistCommand::PlayUri("spotify:track:t0".into()),
+        ]));
+        // The skipped entries pass by without disturbing the pending start.
+        for id in ["old1", "old2"] {
+            core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item(id) }).await;
+        }
+        core.handle_soloist_event(&host, soloist_queue(&[])).await;
+        assert!(core.snapshot().unwrap().buffering);
+        core.handle_soloist_event(&host, soloist_snapshot("t0", 0)).await;
+        assert_eq!(core.snapshot().unwrap().current_uri, "spotify:track:t0");
+        assert!(core.snapshot().unwrap().playing && !core.snapshot().unwrap().buffering);
+        assert!(host.soloist_commands.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn soloist_never_queues_behind_an_entry_it_did_not_add() {
+        let (core, host) = fixture(3, false).await;
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+        core.run(&host, Action::Play).await.unwrap();
+        core.handle_soloist_event(&host, soloist_snapshot("t0", 85_000)).await;
+        core.handle_soloist_event(&host, soloist_queue(&["phone"])).await;
+        host.soloist_commands.lock().clear();
+        core.soloist_tick(&host).await;
+        assert!(host.soloist_commands.lock().is_empty());
+
+        // Whether the track ends or a phone skips it, our next track follows.
+        core.handle_soloist_event(&host, soloist_position(40_000)).await;
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("phone") }).await;
+        assert_eq!(core.snapshot().unwrap().current_index, Some(1));
+        assert_eq!(host.soloist_commands.lock().last(), Some(&SoloistCommand::PlayUri("spotify:track:t1".into())));
+    }
+
+    #[tokio::test]
+    async fn soloist_skip_from_another_controller_moves_our_queue_but_a_transfer_away_does_not() {
+        for active in [true, false] {
+            let (core, host) = fixture(3, false).await;
+            core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+            core.run(&host, Action::Play).await.unwrap();
+            core.handle_soloist_event(&host, soloist_snapshot("t0", 40_000)).await;
+            host.soloist_commands.lock().clear();
+
+            let state = |status: &str| SoloistEvent::PlaybackState(crate::soloist::SoloistSnapshot {
+                status: status.into(), item: soloist_item("t0"), volume: 50, is_active: active, ..Default::default()
+            });
+            core.handle_soloist_event(&host, SoloistEvent::PlaybackChanged { status: "idle".into() }).await;
+            core.handle_soloist_event(&host, state("idle")).await;
+            core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("t0") }).await;
+            core.handle_soloist_event(&host, SoloistEvent::PlaybackChanged { status: "paused".into() }).await;
+            core.handle_soloist_event(&host, state("paused")).await;
+            let snapshot = core.snapshot().unwrap();
+            assert_eq!((snapshot.current_index, snapshot.playing), if active { (Some(1), true) } else { (Some(0), false) });
+            assert_eq!(host.soloist_commands.lock().len(), usize::from(active));
         }
     }
 
