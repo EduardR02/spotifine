@@ -29,6 +29,7 @@ rustls-tls-webpki-roots = ["librespot-core/rustls-tls-webpki-roots"]
 [lib]
 name = "librespot_audio"
 path = "src/lib.rs"
+doctest = false
 
 [dependencies.aes]
 version = "0.8"

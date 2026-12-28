@@ -16,6 +16,10 @@ name = "spotifine_lib"
 # `staticlib`/`cdylib` outputs exist for mobile and FFI consumers, and cost a
 # 142 MB static archive plus its link time on every build for nothing here.
 crate-type = ["rlib"]
+# No doc examples to run. Together with `test = false` on the binary this keeps
+# `cargo test` from compiling the whole shell a second time, as a plain library,
+# only to link test harnesses that hold no tests.
+doctest = false
 
 # The executable is what Task Manager, Activity Monitor and the installers
 # show, so it carries the product name as written: `Spotifine.exe` and
@@ -23,6 +27,7 @@ crate-type = ["rlib"]
 [[bin]]
 name = "Spotifine"
 path = "src/main.rs"
+test = false
 
 [build-dependencies]
 tauri-build = { version = "2", features = ["codegen"] }
@@ -50,6 +55,11 @@ url = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 renderer-engine = { path = "../engine" }
+
+# The engine's tests turn this on. Without it here, testing the shell alone
+# resolves tokio differently and rebuilds everything above it.
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
