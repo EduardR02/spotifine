@@ -54,12 +54,14 @@ jobs:
     name: Test native crates
     needs: prepare
     runs-on: ${{ inputs.runner }}
-    env:
-      # Keep the optimized test profile and its assertions; omit only debug symbols.
-      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned: a new stable release changes the cache key, and the next tag
+      # then compiles every dependency from nothing. Bump it on main, which
+      # reseeds the caches, and update the local toolchain to match.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.101.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ inputs.runner }}-test-${{ hashFiles('Cargo.toml', 'vendor/*/Cargo.toml') }}
@@ -83,7 +85,12 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned: a new stable release changes the cache key, and the next tag
+      # then compiles every dependency from nothing. Bump it on main, which
+      # reseeds the caches, and update the local toolchain to match.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.101.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ inputs.runner }}-release-shell-${{ hashFiles('Cargo.toml', 'vendor/*/Cargo.toml', 'bun.lock', '.github/tauri-ci.conf.json') }}
