@@ -44,14 +44,11 @@ codegen-units = 256
 [profile.local.package.spotifine]
 codegen-units = 256
 
-# Dependencies and the sample math (`renderer-dsp`, librespot) stay optimized:
-# unoptimized, one WSOLA search is orders of magnitude slower. The two large
-# crates are almost all control flow, whose tests gain nothing from it, so they
-# skip the optimizer and compile in seconds after an edit. Assertions and
-# overflow checks are on throughout.
-#
-# Debug info for everything cost more than codegen itself. Line tables for our
-# own code keep file and line numbers in a failing test's backtrace.
+# Dependencies and the sample math (`renderer-dsp`) stay optimized, or its tests
+# take half a minute. The two large crates are control flow: unoptimized, they
+# compile in seconds after an edit. Assertions and overflow checks stay on.
+# Line tables keep file and line numbers in backtraces; full debug info cost
+# more than codegen.
 [profile.test]
 opt-level = 2
 debug = false

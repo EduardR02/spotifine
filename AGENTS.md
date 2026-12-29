@@ -19,10 +19,15 @@ Common checks:
 bun run build
 cargo test --locked -p renderer-dsp -p renderer-engine -p librespot-audio -p spotifine -- --test-threads=1
 bun test
-bun tauri build
+bun run build:local   # quick installer for trying a change on this machine
+bun tauri build       # the release build
 ```
 
-Native tests run serially: the audio and cache epochs are process-global. Build the frontend before running `spotifine` tests or `bun tauri build`.
+Native tests run serially: the audio and cache epochs are process-global. Build the frontend before running `spotifine` tests; both installer commands do it themselves.
+
+`build:local` installs over the released app. It is optimized the same way but skips link-time optimization, so measure performance on a release build. Installers land in `target/local/bundle/nsis` and `target/release/bundle/nsis`.
+
+CI pins Rust 1.101.0 in `.github/workflows/desktop.yml`; keep the local toolchain on the same version. When bumping it, push to `main` before tagging, which refills the build caches.
 
 `dev/profile-app.ps1` measures the running app's own processes (CPU time and cycles, memory, I/O); its header explains the counters. Measure one controlled workload at a time; passive captures of normal use aren't comparable.
 
