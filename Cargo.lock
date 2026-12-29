@@ -4855,7 +4855,7 @@ dependencies = [
 
 [[package]]
 name = "spotifine"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "auto-launch 0.5.0",
  "base64 0.22.1",

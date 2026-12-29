@@ -1,5 +1,3 @@
-- **Fixed wrong songs at track ends on Spotify Soloist**: skipping near the end of a song could leave it in Soloist's hidden queue, so later track ends briefly (or fully) played a stale song. Spotifine now clears those leftovers before starting the next song.
-- **Skipping from your phone or another device** now moves Spotifine's queue forward on Soloist.
-- **Soloist streaming quality in Settings**: choose Normal, High, Very high, or Lossless without opening the Spotify app. **Volume normalization** now works for Soloist too, and Settings shows the quality that's actually streaming.
-- **Pressing play right after launch** now waits for your saved queue instead of failing.
-- **Playlist fixes**: new playlists get their name right away, and renaming one updates the sidebar and the open page immediately.
+- **Fixed songs playing out of order after a Daily Mix, Discover Weekly, or other Spotify-made playlist refreshes**: picking a song from the refreshed list now plays the new list from there. Before, Spotifine jumped into the old version of the list, so it seemed to skip songs.
+- **The window reopens where you left it**, with the same size and maximized state, and always on a screen that's connected.
+- **The Added column is hidden for playlists without dates**, such as Daily Mixes and Your Top Songs, instead of showing a row of dashes.
