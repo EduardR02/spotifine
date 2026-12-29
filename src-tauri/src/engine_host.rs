@@ -928,7 +928,10 @@ impl EngineHost {
                 if start.occurrences.as_ref().is_some_and(|ranks| ranks.len() != rows.len()) {
                     return Err("playlist occurrence count does not match queue rows".into());
                 }
-                if local && !start.automatic && !start.force_shuffle {
+                let regenerated = self.observed_state.lock().as_ref().is_some_and(|playing| {
+                    spotify_regenerated(playing, &rows, context, start.occurrences.is_none())
+                });
+                if local && !start.automatic && !start.force_shuffle && !regenerated {
                     let track = rows.get(index).ok_or("queue index is out of range")?;
                     let occurrence = start.occurrences.as_ref().map_or_else(
                         || rows[..index].iter().filter(|row| row.uri == track.uri && row.added_at == track.added_at).count(),
@@ -1903,6 +1906,29 @@ fn run_persistence_writer(
     }
 }
 
+/// Whether Spotify replaced its own playlist (a Daily Mix, Discover Weekly)
+/// since it was queued. Picking a row normally moves within the queue, which
+/// keeps its order through the listener's edits; here that queue is an old
+/// list, and what follows the picked song would not be what the page shows.
+/// `source_order` is false for a sorted view, whose order says nothing.
+fn spotify_regenerated(playing: &PlaybackState, rows: &[Track], context: &str, source_order: bool) -> bool {
+    if !context.starts_with("playlist:37i9dQZ") {
+        return false;
+    }
+    let queued: Vec<_> = playing.queue.iter().filter(|row| row.context == context)
+        .map(|row| (row.uri.as_str(), row.added_at)).collect();
+    if queued.is_empty() {
+        return false;
+    }
+    let shown: Vec<_> = rows.iter().map(|row| (row.uri.as_str(), row.added_at)).collect();
+    let known: HashSet<_> = queued.iter().copied().collect();
+    if shown.iter().any(|row| !known.contains(row)) {
+        return true;
+    }
+    let kept: HashSet<_> = shown.iter().copied().collect();
+    source_order && !playing.shuffle && queued.into_iter().filter(|row| kept.contains(row)).ne(shown)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1941,6 +1967,33 @@ mod tests {
         assert_eq!(snapshot.transport.current_index, Some(1));
         assert_eq!(snapshot.transport.position_ms, 0);
         assert!(snapshot.queue.iter().all(|t| !t.cached));
+    }
+
+    #[test]
+    fn a_row_of_a_regenerated_spotify_playlist_does_not_jump_into_the_old_queue() {
+        const MIX: &str = "playlist:37i9dQZF1E394WLKzbBmdD";
+        let rows = |ids: &[&str], context: &str| ids.iter().map(|id| Track {
+            context: context.into(), ..track(id, false)
+        }).collect::<Vec<_>>();
+        let playing = |ids: &[&str], context: &str, shuffle| PlaybackState {
+            queue: rows(ids, context).into(), shuffle, ..PlaybackState::default()
+        };
+        let old = playing(&["tokyo", "lying", "levitate", "asleep"], MIX, false);
+        let regenerated = |shown: &[&str], source_order| spotify_regenerated(&old, &rows(shown, MIX), MIX, source_order);
+        assert!(regenerated(&["lying", "asleep", "salt", "tokyo", "levitate"], true));
+        assert!(regenerated(&["salt", "lying"], false), "a new song shows it in any sort");
+        assert!(regenerated(&["lying", "asleep", "tokyo", "levitate"], true));
+        assert!(!regenerated(&["tokyo", "lying", "levitate", "asleep"], true));
+        assert!(!regenerated(&["asleep", "levitate", "lying", "tokyo"], false), "only sorted by the listener");
+
+        // A shuffled queue keeps its order while the songs are the same.
+        let shuffled = playing(&["tokyo", "lying"], MIX, true);
+        assert!(!spotify_regenerated(&shuffled, &rows(&["lying", "tokyo"], MIX), MIX, true));
+        // The listener's own playlists keep their queue through edits.
+        let own = playing(&["a", "b"], "playlist:mine", false);
+        assert!(!spotify_regenerated(&own, &rows(&["b", "c", "a"], "playlist:mine"), "playlist:mine", true));
+        // Another list is playing: there is no old queue to leave.
+        assert!(!spotify_regenerated(&own, &rows(&["b"], MIX), MIX, true));
     }
 
     #[test]
