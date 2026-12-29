@@ -14,13 +14,19 @@ exclude = ["vendor/librespot-audio", "vendor/librespot-playback"]
 librespot-audio = { path = "vendor/librespot-audio" }
 librespot-playback = { path = "vendor/librespot-playback" }
 
-# Release builds are what actually get run, so pay the compile time once for a
-# smaller, faster binary: cross-crate inlining, no parallel-codegen splits, and
-# no symbol table shipped.
+# Thin LTO still inlines across crates, but in parallel. With our two large
+# crates split into units as well, a release after an edit builds about four
+# times faster than with fat LTO, at the same audio speed, for 7 MB more.
 [profile.release]
-lto = true
+lto = "thin"
 codegen-units = 1
 strip = true
+
+[profile.release.package.renderer-engine]
+codegen-units = 16
+
+[profile.release.package.spotifine]
+codegen-units = 16
 
 # For trying a change in the installed app (`bun run build:local`): optimized
 # like a release, but incremental and without LTO. (`lto = false` would still
@@ -30,6 +36,13 @@ inherits = "release"
 lto = "off"
 codegen-units = 256
 incremental = true
+
+# The per-package values above are inherited too.
+[profile.local.package.renderer-engine]
+codegen-units = 256
+
+[profile.local.package.spotifine]
+codegen-units = 256
 
 # Dependencies and the sample math (`renderer-dsp`, librespot) stay optimized:
 # unoptimized, one WSOLA search is orders of magnitude slower. The two large
