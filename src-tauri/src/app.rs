@@ -1746,7 +1746,7 @@ fn persistent() -> bool {
     !crate::presentation::active()
 }
 
-fn write_json_cache<T: Serialize + ?Sized>(path: PathBuf, value: &T) {
+pub(crate) fn write_json_cache<T: Serialize + ?Sized>(path: PathBuf, value: &T) {
     if let Err(error) = write_json_atomic(path.clone(), value, false) {
         eprintln!("Spotifine: could not write cache {}: {error}", path.display());
     }

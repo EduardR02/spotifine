@@ -13,6 +13,7 @@ mod soloist_quality;
 #[cfg(windows)]
 mod tray;
 mod types;
+mod window_geometry;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -364,6 +365,7 @@ pub fn run() {
             #[cfg(windows)]
             let tray_ready = tray::setup(app.handle(), startup_settings.minimize_to_tray);
             if let Some(window) = app.get_webview_window("main") {
+                let restored = window_geometry::restore(&window);
                 #[cfg(windows)]
                 {
                     if startup_settings.start_minimized {
@@ -398,6 +400,7 @@ pub fn run() {
                         }
                     }
                 }
+                window_geometry::remember(window, restored);
             } else {
                 log::warn("could not find the main window at startup");
             }
