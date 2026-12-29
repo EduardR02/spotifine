@@ -276,7 +276,7 @@ fn ensure_cover_dir(parent: &Path) -> std::io::Result<()> {
 }
 
 fn record_cache_remove(removed_bytes: u64) {
-    let _ = ESTIMATED_CACHE_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+    let _ = ESTIMATED_CACHE_BYTES.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
         (current != UNINITIALIZED_CACHE_SIZE).then(|| current.saturating_sub(removed_bytes))
     });
 }
@@ -388,7 +388,7 @@ fn write_cover(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn maybe_schedule_prune(dir: PathBuf, written_bytes: u64) {
-    let needs_scan = match ESTIMATED_CACHE_BYTES.fetch_update(
+    let needs_scan = match ESTIMATED_CACHE_BYTES.try_update(
         Ordering::AcqRel,
         Ordering::Acquire,
         |current| {
