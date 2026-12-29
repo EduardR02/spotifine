@@ -444,10 +444,7 @@ pub fn run() {
                     if let Ok((memberships, tracks_index)) = loaded {
                         let managed = load_app.state::<Mutex<AppState>>();
                         let mut guard = managed.lock();
-                        if guard.account_generation == expected_generation && guard.me_id == account {
-                            guard.memberships = memberships;
-                            guard.tracks_index = tracks_index;
-                        }
+                        guard.finish_last_account(&account, expected_generation, memberships, tracks_index);
                     }
                 });
             }

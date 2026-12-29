@@ -500,19 +500,8 @@ impl AppState {
         }
     }
 
-    /// Selects the last signed-in account's disk cache for cold start before auth completes.
-    #[cfg(test)]
-    pub(crate) fn select_last_account(&mut self) -> bool {
-        // A presentation run shows no stored library, not even for a moment.
-        if crate::presentation::active() { return false; }
-        let Some(account) = load_last_account(&self.data_dir) else { return false };
-        self.select_library_account(&account);
-        self.playback.auth_state = "authenticating".to_owned();
-        self.playback.username = account;
-        true
-    }
-
-    /// Cold-start fast path: loads ONLY `playlist_list.json` synchronously for
+    /// Selects the last signed-in account before auth completes. Cold-start
+    /// fast path: loads ONLY `playlist_list.json` synchronously for
     /// first paint and returns the account/gate needed to load
     /// `playlist_membership.json` and `tracks/index.json` asynchronously via
     /// `spawn_blocking` in parallel with engine boot + WebView load.
@@ -531,6 +520,21 @@ impl AppState {
         self.playback.auth_state = "authenticating".to_owned();
         self.playback.username = account.clone();
         Some((account, self.account_generation, self.library_dir(), gate))
+    }
+
+    /// Completes a cold start with the rest of the account's library, unless
+    /// another account was selected while it loaded.
+    pub(crate) fn finish_last_account(
+        &mut self,
+        account: &str,
+        generation: u64,
+        memberships: Vec<MembershipEntry>,
+        tracks_index: Vec<PlaylistTracksIndexEntry>,
+    ) {
+        if self.account_generation == generation && self.me_id == account {
+            self.memberships = memberships;
+            self.tracks_index = tracks_index;
+        }
     }
 
     /// Names the selected account on a state that has no username of its own:
@@ -1966,6 +1970,13 @@ mod tests {
         files
     }
 
+    /// Starts the app the way `run` does, with the later disk load finished.
+    fn cold_start(state: &mut AppState) -> bool {
+        let Some((account, generation, dir, _)) = state.select_last_account_list_only() else { return false };
+        state.finish_last_account(&account, generation, load_membership(&dir), load_tracks_index(&dir));
+        true
+    }
+
     #[test]
     fn a_presentation_run_neither_shows_nor_changes_the_accounts_stored_state() {
         use crate::presentation::{tests::Installed, Item};
@@ -1982,7 +1993,7 @@ mod tests {
 
         let presenting = Installed::new("Alex Rivera", vec![Item::Playlist("configured".into())]);
         let mut state = AppState::new(root.clone());
-        assert!(!state.select_last_account(), "no stored library is shown, not even at first paint");
+        assert!(!cold_start(&mut state), "no stored library is shown, not even at first paint");
         assert!(state.playlists.is_empty() && state.me_id.is_empty());
         assert!(load_playback_snapshot_from(&root).is_some(), "the queue is still on disk");
         assert!(state.select_library_account("owner"));
@@ -2033,11 +2044,11 @@ mod tests {
     fn a_cold_start_shows_the_last_signed_in_library_at_once_and_offline_it_stays() {
         let root = std::env::temp_dir().join(format!("spotifine-cold-start-{}-{}", std::process::id(), now_secs()));
         library_fixture(&root, "account-a", "a-mix");
-        assert!(!AppState::new(root.clone()).select_last_account(), "nobody has signed in here yet");
+        assert!(!cold_start(&mut AppState::new(root.clone())), "nobody has signed in here yet");
         remember_last_account(&root, "account-a").unwrap();
 
         let mut state = AppState::new(root.clone());
-        assert!(state.select_last_account());
+        assert!(cold_start(&mut state));
         assert_eq!(state.me_id, "account-a");
         assert!(state.library_visible(), "shown before the engine says a word");
         assert!(!state.library_fresh, "a disk snapshot is never the fresh rootlist");
@@ -2072,13 +2083,15 @@ mod tests {
         library_fixture(&root, "account-b", "b-mix");
         remember_last_account(&root, "account-a").unwrap();
         let mut state = AppState::new(root.clone());
-        state.select_last_account();
+        // A library that finishes loading after the account changed is dropped.
+        let (account, generation, dir, _) = state.select_last_account_list_only().unwrap();
         assert_eq!(state.playlists[0].id, "a-mix");
 
         // B is signed in. The namespace switches before B's state is published,
         // and while A's identity is still the published one nothing is shown.
         assert!(state.select_library_account("account-b"));
         assert_eq!(state.playlists[0].id, "b-mix");
+        state.finish_last_account(&account, generation, load_membership(&dir), load_tracks_index(&dir));
         assert_eq!(state.tracks_index[0].id, "b-mix");
         assert_eq!(load_playlist_tracks_entry(&state.library_dir(), "b-mix").unwrap().tracks[0].id, "b-mix");
         assert!(!state.library_visible(), "B's rows never pair with A's identity");
@@ -2094,7 +2107,7 @@ mod tests {
         assert_eq!(reconnecting.username, "account-b");
 
         let mut restarted = AppState::new(root.clone());
-        restarted.select_last_account();
+        cold_start(&mut restarted);
         assert_eq!(restarted.me_id, "account-b", "the next cold start opens the last account");
         assert_eq!(restarted.playlists[0].id, "b-mix");
 
@@ -2106,7 +2119,7 @@ mod tests {
         remember_last_account(&root, "").unwrap();
         remember_last_account(&root, "").unwrap();
         let mut after_logout = AppState::new(root.clone());
-        assert!(!after_logout.select_last_account());
+        assert!(!cold_start(&mut after_logout));
         assert!(!after_logout.library_visible() && after_logout.playlists.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }

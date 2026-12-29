@@ -2873,7 +2873,10 @@ fn reconcile_held_entry(
     (HeldPlaylistUpdate { marked, exclusions_changed }, detail_changed)
 }
 
-#[cfg(test)]
+/// Lands an unchanged read on the entry its key vouches for: the held one, or
+/// `loaded` from disk. Returns that entry again only when more than its cache
+/// marks changed.
+#[allow(clippy::too_many_arguments)]
 fn adopt_held_playlist(
     state: &mut AppState,
     id: &str,
@@ -2882,20 +2885,32 @@ fn adopt_held_playlist(
     tracks_key: &str,
     cached_ids: &[String],
     excluded_track_ids: Vec<String>,
-) -> Option<HeldPlaylistUpdate> {
+    rows_complete: bool,
+    loaded: Option<PlaylistTracksEntry>,
+) -> Option<(HeldPlaylistUpdate, String, Option<PlaylistTracksEntry>)> {
     if !library_generation_is_current(state, generation)
         || !state.playlist_read_is_current(id, playlist_generation)
     {
         return None;
     }
-    let entry = state
-        .active_tracks
-        .as_mut()
-        .filter(|entry| entry.id == id && entry.tracks_key.as_deref() == Some(tracks_key))?;
-    let rows_complete = entry.rows_complete;
-    let (update, _) = reconcile_held_entry(entry, cached_ids, excluded_track_ids, rows_complete);
+    let (update, revision, changed) = if let Some(mut entry) = loaded {
+        let (update, changed) = reconcile_held_entry(&mut entry, cached_ids, excluded_track_ids, rows_complete);
+        (update, entry.revision.clone(), changed.then_some(entry))
+    } else {
+        let entry = state
+            .active_tracks
+            .as_mut()
+            .filter(|entry| entry.id == id && entry.tracks_key.as_deref() == Some(tracks_key))?;
+        let (update, changed) = reconcile_held_entry(entry, cached_ids, excluded_track_ids, rows_complete);
+        (update, entry.revision.clone(), changed.then(|| entry.clone()))
+    };
     apply_cache_marks(state, &update.marked, true);
-    Some(update)
+    if changed.is_some() {
+        if let Some(index_entry) = state.tracks_index.iter_mut().find(|item| item.id == id) {
+            index_entry.rows_complete = rows_complete;
+        }
+    }
+    Some((update, revision, changed))
 }
 
 fn library_generation_is_current(state: &AppState, generation: u64) -> bool {
@@ -3184,38 +3199,10 @@ async fn adopt_unchanged_playlist(
 
     let (update, dir, tracks_write, detail, revision) = {
         let mut guard = state.lock();
-        if !library_generation_is_current(&guard, generation)
-            || !guard.playlist_read_is_current(id, playlist_generation)
-        {
-            return None;
-        }
-        let (update, revision, entry_clone) = if let Some(mut entry) = loaded_from_disk {
-            let (update, detail_changed) = reconcile_held_entry(
-                &mut entry,
-                &cached_ids,
-                read.excluded_track_ids,
-                read.rows_complete,
-            );
-            (update, entry.revision.clone(), detail_changed.then_some(entry))
-        } else {
-            let entry = guard
-                .active_tracks
-                .as_mut()
-                .filter(|entry| entry.id == id && entry.tracks_key.as_deref() == Some(tracks_key))?;
-            let (update, detail_changed) = reconcile_held_entry(
-                entry,
-                &cached_ids,
-                read.excluded_track_ids,
-                read.rows_complete,
-            );
-            (update, entry.revision.clone(), detail_changed.then(|| entry.clone()))
-        };
-        apply_cache_marks(&mut guard, &update.marked, true);
-        if entry_clone.is_some() {
-            if let Some(index_entry) = guard.tracks_index.iter_mut().find(|item| item.id == id) {
-                index_entry.rows_complete = read.rows_complete;
-            }
-        }
+        let (update, revision, entry_clone) = adopt_held_playlist(
+            &mut guard, id, generation, playlist_generation, tracks_key,
+            &cached_ids, read.excluded_track_ids, read.rows_complete, loaded_from_disk,
+        )?;
         let tracks_write = entry_clone.as_ref().map(|entry| (entry.clone(), guard.tracks_index.clone()));
         let detail = entry_clone.map(|entry| playlist_detail_from_cache(&guard, entry));
         (update, guard.library_dir(), tracks_write, detail, revision)
@@ -3445,23 +3432,38 @@ mod tests {
 
         // Marks only: "a" is new (both of its rows), "b" was already marked,
         // and "c", which the engine did not name, is left as it was.
-        let update = adopt_held_playlist(&mut state, "p", generation, 0, "key",
-            &["a".into(), "b".into()], Vec::new()).unwrap();
+        let complete = state.active_tracks.as_ref().unwrap().rows_complete;
+        let adopt = |state: &mut AppState, key: &str, cached: &[String], excluded: Vec<String>| {
+            adopt_held_playlist(state, "p", generation, 0, key, cached, excluded, complete, None)
+        };
+        let (update, _, changed) = adopt(&mut state, "key", &["a".into(), "b".into()], Vec::new()).unwrap();
+        assert!(changed.is_none(), "marks alone are not written to disk");
         assert_eq!(update, HeldPlaylistUpdate { marked: vec!["a".into()], exclusions_changed: false });
         let marks: Vec<bool> = state.active_tracks.as_ref().unwrap().tracks.iter().map(|track| track.cached).collect();
         assert_eq!(marks, [true, true, true, false]);
-        assert_eq!(adopt_held_playlist(&mut state, "p", generation, 0, "key", &["a".into()], Vec::new()).unwrap(),
+        assert_eq!(adopt(&mut state, "key", &["a".into()], Vec::new()).unwrap().0,
             HeldPlaylistUpdate { marked: Vec::new(), exclusions_changed: false }, "nothing moved: nothing to send");
 
         // Exclusions are local, so no revision covers them.
-        let update = adopt_held_playlist(&mut state, "p", generation, 0, "key", &[], vec!["c".into()]).unwrap();
-        assert!(update.exclusions_changed);
+        let (update, _, changed) = adopt(&mut state, "key", &[], vec!["c".into()]).unwrap();
+        assert!(update.exclusions_changed && changed.is_some());
         assert_eq!(state.active_tracks.as_ref().unwrap().excluded_track_ids, ["c"]);
 
+        // An entry read back from disk is reconciled in place of the held one,
+        // and the index follows its completeness.
+        let held = state.active_tracks.take().unwrap();
+        let (update, _, changed) = adopt_held_playlist(&mut state, "p", generation, 0, "key",
+            &["c".into()], vec!["c".into()], !complete, Some(held.clone())).unwrap();
+        assert_eq!(update, HeldPlaylistUpdate { marked: vec!["c".into()], exclusions_changed: false });
+        assert_eq!(changed.unwrap().rows_complete, !complete);
+        assert_eq!(state.tracks_index.iter().find(|entry| entry.id == "p").unwrap().rows_complete, !complete);
+        assert!(state.active_tracks.is_none());
+        state.active_tracks = Some(held);
+
         // Another key's rows, or a read a newer one superseded, are not its to touch.
-        assert!(adopt_held_playlist(&mut state, "p", generation, 0, "other", &["c".into()], Vec::new()).is_none());
+        assert!(adopt(&mut state, "other", &["c".into()], Vec::new()).is_none());
         state.record_playlist_edit("p");
-        assert!(adopt_held_playlist(&mut state, "p", generation, 0, "key", &["c".into()], Vec::new()).is_none());
+        assert!(adopt(&mut state, "key", &["c".into()], Vec::new()).is_none());
         assert!(state.active_tracks.is_none());
     }
 

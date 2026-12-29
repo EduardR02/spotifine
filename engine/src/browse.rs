@@ -356,20 +356,6 @@ fn file_present(known: Option<&HashSet<FileId>>, cache: &Cache, file_id: FileId)
     }
 }
 
-/// Probes the app-owned audio cache (in-memory set when installed, `fs::exists`
-/// fallback otherwise) and records hits into the persistent cache index.
-#[cfg(test)]
-fn track_is_cached(id: &str, files: &[FileId], cache: &Cache) -> bool {
-    let found = librespot_audio::with_cached_files(cache, |known| {
-        files.iter().copied().find(|file_id| file_present(known, cache, *file_id))
-    });
-    let Some(file_id) = found else {
-        return false;
-    };
-    crate::cache_index::record(id, file_id);
-    true
-}
-
 type FileIds = Arc<Vec<FileId>>;
 type FileIndex = RwLock<HashMap<String, TrackFiles>>;
 
@@ -976,6 +962,23 @@ pub async fn fetch_tracks<'a>(
         .into_iter().map(|track| track.row).collect())
 }
 
+/// Marks rows whose own audio is in the cache (in-memory set when installed,
+/// `fs::exists` otherwise) and records the hits in the persistent cache index.
+fn mark_cached_rows(tracks: &mut [ResolvedTrack], cache: &Cache) {
+    let mut hits = Vec::new();
+    librespot_audio::with_cached_files(cache, |known| {
+        for track in tracks {
+            let hit = track.files[..track.metadata_files].iter().copied()
+                .find(|file_id| file_present(known, cache, *file_id));
+            track.row.cached = hit.is_some();
+            hits.extend(hit.map(|file_id| (track.row.id.clone(), file_id)));
+        }
+    });
+    for (id, file_id) in hits {
+        crate::cache_index::record(&id, file_id);
+    }
+}
+
 async fn fetch_tracks_with_policy<'a>(
     session: &Session,
     uris: impl IntoIterator<Item = &'a SpotifyUri>,
@@ -991,25 +994,7 @@ async fn fetch_tracks_with_policy<'a>(
         return Ok(tracks);
     };
     tokio::task::spawn_blocking(move || {
-        let mut hits = Vec::new();
-        librespot_audio::with_cached_files(&cache, |known| {
-            for track in &mut tracks {
-                let files = &track.files[..track.metadata_files];
-                if let Some(file_id) = files
-                    .iter()
-                    .copied()
-                    .find(|file_id| file_present(known, &cache, *file_id))
-                {
-                    track.row.cached = true;
-                    hits.push((track.row.id.clone(), file_id));
-                } else {
-                    track.row.cached = false;
-                }
-            }
-        });
-        for (id, file_id) in hits {
-            crate::cache_index::record(&id, file_id);
-        }
+        mark_cached_rows(&mut tracks, &cache);
         tracks
     }).await.map_err(|error| format!("track cache lookup failed: {error}"))
 }
@@ -6814,14 +6799,20 @@ mod tests {
         assert_eq!(cached_track_ids(&["3indexAAAAAAAAAAAAAAAA".into()], Some(&cache)), ["3indexAAAAAAAAAAAAAAAA"]);
         assert!(missing_cached_track_ids(&["3indexAAAAAAAAAAAAAAAA".into()], &cache).is_empty());
 
-        // track_is_cached records hits into cache_index.
+        // Resolved rows are marked from their own files, and hits enter cache_index.
         let idx_file = file_id(0x5c);
         let idx_path = cache.file_path(idx_file).unwrap();
         std::fs::create_dir_all(idx_path.parent().unwrap()).unwrap();
         std::fs::write(&idx_path, b"cached before index").unwrap();
         crate::cache_index::install(dir.0.join("audio-index.json"), HashSet::from([idx_file]));
         assert_eq!(crate::cache_index::cached_among(["4indexAAAAAAAAAAAAAAAA"], &cache), None);
-        assert!(track_is_cached("4indexAAAAAAAAAAAAAAAA", &[idx_file], &cache));
+        let resolved = |id: &str, metadata_files| ResolvedTrack {
+            row: TrackRef { id: id.into(), cached: metadata_files == 0, ..TrackRef::default() },
+            files: Arc::new(vec![idx_file]), metadata_files,
+        };
+        let mut rows = [resolved("4indexAAAAAAAAAAAAAAAA", 1), resolved("5indexAAAAAAAAAAAAAAAA", 0)];
+        mark_cached_rows(&mut rows, &cache);
+        assert!(rows[0].row.cached && !rows[1].row.cached, "a file learned from elsewhere is not the row's own");
         assert_eq!(crate::cache_index::cached_among(["4indexAAAAAAAAAAAAAAAA"], &cache), Some(vec!["4indexAAAAAAAAAAAAAAAA".into()]));
         crate::cache_index::uninstall();
 

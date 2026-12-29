@@ -5550,29 +5550,8 @@ fn find_wrapping(len: usize, start: usize, mut pred: impl FnMut(usize) -> bool) 
     (start..len).find(|&i| pred(i)).or_else(|| (0..start.min(len)).find(|&i| pred(i)))
 }
 
-#[cfg(test)]
-fn first_automatic_from(queue: &[TrackRef], start: usize, store: &TrackEditStore) -> Option<usize> {
-    (start..queue.len()).find(|&i| automatic_track_eligible(store, &queue[i]))
-}
-
 fn first_automatic_wrapping(queue: &[TrackRef], start: usize, store: &TrackEditStore) -> Option<usize> {
     find_wrapping(queue.len(), start, |i| automatic_track_eligible(store, &queue[i]))
-}
-
-#[cfg(test)]
-fn sequential_automatic_index(
-    queue: &[TrackRef],
-    current: usize,
-    repeat: RepeatMode,
-    store: &TrackEditStore,
-) -> Option<usize> {
-    if repeat == RepeatMode::Context {
-        find_wrapping(queue.len(), current.saturating_add(1), |i| {
-            automatic_track_eligible(store, &queue[i])
-        })
-    } else {
-        first_automatic_from(queue, current.saturating_add(1), store)
-    }
 }
 
 fn first_available_from(queue: &[TrackRef], start: usize) -> Option<usize> {
@@ -5624,9 +5603,9 @@ mod tests {
         QueueKind, QueueNavigation, RECONNECT_BACKOFF_MAX, RECONNECT_BACKOFF_MIN,
         TRACK_CHANGE_BURST_WINDOW, TRACK_CHANGE_MIN_INTERVAL, UNAVAILABLE_BURST_WINDOW,
         UNAVAILABLE_STOP_LIMIT, VOLUME_PERSIST_QUIET, audio_unavailable_is_news,
-        automatic_track_eligible, first_automatic_from, first_automatic_wrapping,
+        automatic_track_eligible, first_automatic_wrapping,
         first_available_from, first_available_wrapping, remap_current_index_after_move,
-        sequential_automatic_index, with_preview_edit,
+        with_preview_edit,
     };
     use crate::audio::{self, OutputError};
     use crate::auth::{PREMIUM_REQUIRED_MESSAGE, PlaybackError, create_playback, percent_to_volume};
@@ -7969,7 +7948,6 @@ mod tests {
 
         // Ordered Next, natural EOF, repeat-context wrap, and shuffle pool all skip excluded rows.
         let mut engine = engine_with_queue(store_with_exclusions(&[("playlist", QUEUE_IDS[1])]), playlist_queue(&QUEUE_IDS[..3]), 0);
-        assert_eq!(sequential_automatic_index(&engine.state.queue, 0, RepeatMode::Off, &engine.track_edits), Some(2));
         assert!(engine.advance(false).is_err() && engine.state.current_index == Some(2));
         engine.state.current_index = Some(0);
         engine.history.clear();
@@ -7982,7 +7960,6 @@ mod tests {
 
         let mut wrap = engine_with_queue(store_with_exclusions(&[("playlist", QUEUE_IDS[0])]), playlist_queue(&QUEUE_IDS[..3]), 2);
         wrap.state.repeat = RepeatMode::Context;
-        assert_eq!(sequential_automatic_index(&wrap.state.queue, 2, RepeatMode::Context, &wrap.track_edits), Some(1));
         assert_eq!(wrap.take_next_index_with_skip(false, false), Some(1));
 
         // Repeat-one continues a manually started excluded current; toggling current exclusion does not pause.
@@ -7999,9 +7976,7 @@ mod tests {
         // All-excluded queues have no automatic target; playlist exclusions stay isolated per playlist.
         let all_ex = store_with_exclusions(&[("playlist", QUEUE_IDS[0]), ("playlist", QUEUE_IDS[1])]);
         let two = playlist_queue(&QUEUE_IDS[..2]);
-        assert_eq!(first_automatic_from(&two, 0, &all_ex), None);
         assert_eq!(first_automatic_wrapping(&two, 1, &all_ex), None);
-        assert_eq!(sequential_automatic_index(&two, 0, RepeatMode::Context, &all_ex), None);
         let mut all_eng = engine_with_queue(all_ex, two, 0);
         all_eng.state.repeat = RepeatMode::Context;
         assert_eq!(all_eng.take_next_index_with_skip(false, false), None);
@@ -8015,7 +7990,6 @@ mod tests {
         assert!(!automatic_track_eligible(&isolated_store, &mixed[0]));
         assert!(automatic_track_eligible(&isolated_store, &mixed[1]));
         assert!(automatic_track_eligible(&isolated_store, &mixed[2]));
-        assert_eq!(first_automatic_from(&mixed, 0, &isolated_store), Some(1));
     }
 
     #[test]
