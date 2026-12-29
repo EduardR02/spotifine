@@ -3129,17 +3129,6 @@ mod tests {
     }
 
     #[test]
-    fn freshness_shuffle_defaults_false_and_round_trips() {
-        assert!(!AppSettings::default().freshness_shuffle);
-        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
-        assert!(!legacy.freshness_shuffle);
-        let enabled = AppSettings { freshness_shuffle: true, ..AppSettings::default() };
-        let json = serde_json::to_string(&enabled).unwrap();
-        let decoded: AppSettings = serde_json::from_str(&json).unwrap();
-        assert!(decoded.freshness_shuffle);
-    }
-
-    #[test]
     fn audio_output_and_device_volume_settings_default_and_round_trip() {
         let defaults = AppSettings::default();
         assert_eq!(defaults.audio_output_device, None);

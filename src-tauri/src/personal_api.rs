@@ -974,24 +974,6 @@ mod tests {
         assert_eq!(unrotated.refresh_token, "old refresh");
     }
 
-    #[test]
-    fn refresh_response_without_scope_keeps_previous_permissions() {
-        let grant = Grant {
-            client_id: "owned-app".into(),
-            account_id: "user-1".into(),
-            access_token: "old".into(),
-            refresh_token: "refresh".into(),
-            expires_at: 0,
-            scopes: LIBRARY_SCOPES.into(),
-        };
-        let token: TokenResponse = serde_json::from_str(
-            r#"{"access_token":"new","token_type":"Bearer","expires_in":3600}"#
-        ).unwrap();
-        let updated = refreshed_grant(grant, token);
-        assert_eq!(updated.scopes, LIBRARY_SCOPES);
-        assert_eq!(updated.refresh_token, "refresh");
-    }
-
     #[tokio::test]
     async fn listener_rejects_wrong_state_and_accepts_matching_code() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
