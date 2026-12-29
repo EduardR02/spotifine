@@ -62,6 +62,8 @@
   const pl = $derived(detail.playlist);
   const artSize = $derived(detailArtSize(ui.paneWidth));
   const tracks = $derived(pl?.tracks ?? []);
+  // Spotify gives no dates for some lists it makes, such as Daily Mixes.
+  const hasAddedDates = $derived(tracks.some((track) => track.added_at));
   const editable = $derived(!!pl?.owner_id && !!session.username && pl.owner_id === session.username);
 
   const sortState = $state({ key: "order", direction: "asc" });
@@ -812,7 +814,7 @@
         {playFrom}
         playlistId={editable ? pl.id : null}
         queueContext={`playlist:${pl?.id ?? ""}`}
-        showAdded
+        showAdded={hasAddedDates}
         sortKey={sortState.key}
         sortDirection={sortState.direction}
         onSort={toggleSort}
